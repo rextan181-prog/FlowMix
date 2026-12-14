@@ -4,6 +4,8 @@
 
 **[Скачать последнюю версию](https://github.com/rextan181-prog/FlowMix/releases/latest)** · Новости и бета: [Telegram @FlowM1x](https://t.me/FlowM1x)
 
+![FlowMix: каналы приложений, шины устройств и авто-приглушение](docs/screenshot.png)
+
 ## Возможности
 
 - **Громкость каждого приложения.** У каждой программы своя громкость и mute, и её можно вывести на своё устройство (наушники, колонки).
@@ -35,6 +37,7 @@
   Get-FileHash .\FlowMix_2.1.0_x64-setup.exe -Algorithm SHA256
   ```
 
+- **Проверка антивирусами.** [Отчёт VirusTotal для 2.1.0](https://www.virustotal.com/gui/file/139616d3bb6c02be1457afd5ed12813fa716c7938bc22c34da1743f62bd8e84d): 64 из 68 антивирусов ничего не нашли, среди них Microsoft Defender, Kaspersky, ESET, Bitdefender, Dr.Web. Четыре сработавших (Arctic Wolf, DeepInstinct, SecureAge, Trapmine) — это эвристики на машинном обучении. Они часто помечают новые установщики без подписи кода.
 - **Нет телеметрии, аккаунтов и рекламы.** Сама программа в интернет не ходит. Сеть нужна только в двух случаях, и оба включаешь ты:
   - кнопка «Установить» в разделе эквалайзера скачивает официальный установщик Equalizer APO с SourceForge и запускает его;
   - пульт с телефона открывает порт 7420 в локальной сети. По умолчанию он выключен, вход только по PIN.
@@ -46,6 +49,8 @@
   - установщик регистрирует расширение `.flowmix`.
 
 При первом запуске Windows SmartScreen может показать предупреждение: у установщика пока нет платной подписи кода. Чтобы запустить, нажми «Подробнее», затем «Выполнить в любом случае».
+
+Нашёл проблему с безопасностью? Смотри [SECURITY.md](SECURITY.md).
 
 ## Сборка из исходников
 
@@ -73,7 +78,7 @@ FlowMix is a free, open-source per-app volume mixer for Windows 10/11. Its featu
 - **Scenes:** scenes that switch themselves, plus scene sharing.
 - **Controls:** hotkeys with OSD, MIDI, and a phone remote.
 
-Release installers are built by GitHub Actions from this repository and carry a build-provenance attestation (`gh attestation verify`). There is no telemetry.
+Release installers are built by GitHub Actions from this repository and carry a build-provenance attestation (`gh attestation verify`). There is no telemetry. [VirusTotal report for 2.1.0](https://www.virustotal.com/gui/file/139616d3bb6c02be1457afd5ed12813fa716c7938bc22c34da1743f62bd8e84d): 64 of 68 engines are clean, including Microsoft Defender, Kaspersky, ESET and Bitdefender. The 4 hits are machine-learning heuristics that often flag new unsigned installers. Security issues: see [SECURITY.md](SECURITY.md).
 
 ## Лицензия
 
