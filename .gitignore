@@ -1,0 +1,24 @@
+# Dependencies and build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local-only material (promo videos, voice-over, render scripts)
+promo/
+
+# Editor / agent / OS files
+.claude/
+.vscode/
+.idea/
+*.log
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Secrets never belong in the repo
+.env
+.env.*
+*.pfx
+*.p12
+*.key

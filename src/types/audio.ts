@@ -1,0 +1,352 @@
+export type DeviceFlow = "render" | "capture";
+
+export interface AudioDevice {
+  id: string;
+  name: string;
+  flow: DeviceFlow;
+  is_default: boolean;
+  volume: number;
+  muted: boolean;
+  sample_rate_hz?: number;
+  bits_per_sample?: number;
+  is_float?: boolean;
+  channels?: number;
+}
+
+export interface AudioSessionItem {
+  session_id: string;
+  pid: number;
+  display_name: string;
+  volume: number;
+  muted: boolean;
+  is_ducked: boolean;
+  is_system_sounds: boolean;
+  device_id: string;
+  device_name: string;
+  short_device_name: string;
+  is_active_session: boolean;
+}
+
+export interface AppChannelGroup {
+  group_id: string;
+  app_key: string;
+  exe_path: string;
+  app_name: string;
+  icon_base64: string | null;
+  device_id: string;
+  device_name: string;
+  short_device_name: string;
+  device_count: number;
+  is_default_device: boolean;
+  is_active: boolean;
+  is_pinned: boolean;
+  is_locked: boolean;
+  is_system_service: boolean;
+  is_muted: boolean;
+  is_soloed: boolean;
+  is_ducked: boolean;
+  dca_group?: string | null;
+  is_peak_guarded?: boolean;
+  peak_guard_active?: boolean;
+  volume: number;
+  balance: number;
+  sessions: AudioSessionItem[];
+}
+
+export interface AudioSnapshot {
+  outputs: AudioDevice[];
+  inputs: AudioDevice[];
+  default_output_id: string | null;
+  default_input_id: string | null;
+  master_volume: number;
+  master_muted: boolean;
+  default_input_muted: boolean;
+  groups: AppChannelGroup[];
+  active_profile_id: string | null;
+  ducking_active: boolean;
+  per_app_routing_supported: boolean;
+  com_apartment: string;
+  sleep_fade_remaining_sec?: number | null;
+}
+
+export interface MeterFrame {
+  master_peak: number;
+  mic_peak: number;
+  trigger_peak: number;
+  ducking_active: boolean;
+  groups: Record<string, number>;
+  app_peaks: Record<string, number>;
+  output_peaks: Record<string, number>;
+  input_peaks: Record<string, number>;
+  sessions: Record<string, number>;
+}
+
+export interface DuckingConfig {
+  enabled: boolean;
+  trigger_app_key: string;
+  target_app_keys: string[];
+  duck_mode?: "targets" | "all_except";
+  whitelist_app_keys?: string[];
+  threshold: number;
+  duck_level: number;
+  release_hold_ms: number;
+  fade_ms: number;
+}
+
+export type HotkeyAction =
+  | { type: "mute_app"; app_key: string; app_name?: string | null }
+  | { type: "active_window_mute" }
+  | { type: "active_window_volume_delta"; delta: number }
+  | { type: "toggle_output_device" }
+  | { type: "toggle_mic_mute" }
+  | { type: "apply_profile"; profile_id: string };
+
+export interface HotkeyBinding {
+  id: string;
+  modifiers: number;
+  vk: number;
+  shortcut_label: string;
+  action: HotkeyAction;
+  enabled: boolean;
+  registration_error?: string | null;
+}
+
+export interface PinnedAppConfig {
+  app_key: string;
+  exe_path: string;
+  app_name: string;
+  volume: number;
+  muted: boolean;
+  icon_base64: string | null;
+}
+
+export interface ProfileAppSetting {
+  app_key: string;
+  exe_path: string;
+  app_name: string;
+  volume: number;
+  muted: boolean;
+  balance?: number;
+}
+
+export interface PeakGuardConfig {
+  enabled: boolean;
+  ceiling: number;
+  app_keys: string[];
+}
+
+export interface RemoteServerConfig {
+  enabled: boolean;
+  port: number;
+  pin: string;
+}
+
+export interface RemoteStatus {
+  running: boolean;
+  port: number;
+  urls: string[];
+  pin_required: boolean;
+  error?: string | null;
+  qr_svgs?: Record<string, string>;
+}
+
+export interface AudioMirrorConfig {
+  enabled: boolean;
+  source_device_id: string | null;
+  target_device_id: string | null;
+  gain: number;
+}
+
+export interface AudioMirrorStatus {
+  active: boolean;
+  error?: string | null;
+}
+
+export interface HoldDuckShortcut {
+  enabled: boolean;
+  modifiers: number;
+  vk: number;
+  shortcut_label: string;
+}
+
+export interface ScheduleRule {
+  id: string;
+  time_hhmm: string;
+  profile_id: string;
+  enabled: boolean;
+}
+
+export interface ScheduleConfig {
+  enabled: boolean;
+  rules: ScheduleRule[];
+}
+
+export interface SidetoneConfig {
+  enabled: boolean;
+  input_device_id: string | null;
+  output_device_id: string | null;
+  gain: number;
+  gate_threshold: number;
+}
+
+export interface SidetoneStatus {
+  active: boolean;
+  gate_open: boolean;
+  error?: string | null;
+}
+
+export interface HudConfig {
+  enabled: boolean;
+  x?: number | null;
+  y?: number | null;
+  opacity: number;
+  click_through: boolean;
+}
+
+export interface EqBandConfig {
+  kind: "LSC" | "PK" | "HSC";
+  freq_hz: number;
+  gain_db: number;
+  q: number;
+  enabled: boolean;
+}
+
+export interface EqApoStatus {
+  installed: boolean;
+  writable: boolean;
+  config_path: string;
+  presets: string[];
+  active_preset?: string | null;
+  active_device_apo_enabled?: boolean | null;
+  error?: string | null;
+}
+
+export interface EqApoActionResult {
+  action: string;
+  target: string;
+}
+
+export interface AudioProfile {
+  id: string;
+  name: string;
+  is_builtin: boolean;
+  output_device_id: string | null;
+  input_device_id: string | null;
+  master_volume: number;
+  master_muted: boolean;
+  app_settings: ProfileAppSetting[];
+  ducking: DuckingConfig;
+  eq_apo_preset?: string | null;
+  eq_bands?: EqBandConfig[];
+  eq_auto_preamp?: boolean;
+}
+
+export interface ToggleDevicesConfig {
+  device_a_id: string | null;
+  device_b_id: string | null;
+}
+
+export interface AutoSceneRule {
+  id: string;
+  exe_name: string;
+  profile_id: string;
+  enabled: boolean;
+}
+
+export interface AutoSceneConfig {
+  enabled: boolean;
+  rules: AutoSceneRule[];
+  active_rule_id: string | null;
+}
+
+export interface RunningProcessInfo {
+  exe_name: string;
+  display_name: string;
+}
+
+export interface HiddenAppConfig {
+  app_key: string;
+  app_name: string;
+}
+
+export type AppLanguage = "en" | "ru";
+
+export type MidiKind = "cc" | "note";
+
+export type MidiAction =
+  | { type: "app_volume"; app_key: string; app_name?: string | null }
+  | { type: "active_window_volume" }
+  | { type: "master_volume" }
+  | { type: "mute_app"; app_key: string; app_name?: string | null }
+  | { type: "toggle_mic_mute" }
+  | { type: "apply_profile"; profile_id: string };
+
+export interface MidiBinding {
+  id: string;
+  device_name?: string | null;
+  channel: number;
+  kind: MidiKind;
+  number: number;
+  action: MidiAction;
+  enabled: boolean;
+}
+
+export interface MidiConfig {
+  enabled: boolean;
+  bindings: MidiBinding[];
+}
+
+export interface MidiDeviceInfo {
+  id: number;
+  name: string;
+}
+
+export interface MidiActivityEvent {
+  device_name: string;
+  channel: number;
+  kind: MidiKind;
+  number: number;
+  value: number;
+  timestamp_ms: number;
+}
+
+export interface AppConfig {
+  active_profile_id: string | null;
+  profiles: AudioProfile[];
+  pinned_apps: PinnedAppConfig[];
+  ducking: DuckingConfig;
+  hotkeys: HotkeyBinding[];
+  toggle_devices: ToggleDevicesConfig;
+  auto_scenes: AutoSceneConfig;
+  hide_system_apps: boolean;
+  hidden_apps: HiddenAppConfig[];
+  locked_apps: string[];
+  channel_order: string[];
+  language?: AppLanguage;
+  start_minimized?: boolean;
+  device_aliases?: Record<string, string>;
+  midi?: MidiConfig;
+  dca_groups?: Record<string, string>;
+  peak_guard?: PeakGuardConfig;
+  remote?: RemoteServerConfig;
+  auto_restore_output?: boolean;
+  mirror?: AudioMirrorConfig;
+  hold_duck?: HoldDuckShortcut;
+  schedule?: ScheduleConfig;
+  onboarding_completed?: boolean;
+  sidetone?: SidetoneConfig;
+  hud?: HudConfig;
+  eq_apo_enabled?: boolean;
+  safe_new_app_ceiling?: number | null;
+}
+
+export interface OsdPayload {
+  title: string;
+  subtitle: string;
+  volume: number;
+  muted: boolean;
+  show_bar: boolean;
+  icon_base64: string | null;
+  kind: string;
+  timestamp_ms: number;
+}

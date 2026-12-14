@@ -1,0 +1,80 @@
+# FlowMix
+
+Микшер громкости по приложениям для Windows 10/11. Музыка сама становится тише, когда говорят в Discord. Есть эквалайзер, сцены, горячие клавиши и пульт с телефона. Бесплатно, код открыт.
+
+**[Скачать последнюю версию](https://github.com/rextan181-prog/FlowMix/releases/latest)** · Новости и бета: [Telegram @FlowM1x](https://t.me/FlowM1x)
+
+## Возможности
+
+- **Громкость каждого приложения.** У каждой программы своя громкость и mute, и её можно вывести на своё устройство (наушники, колонки).
+- **Авто-приглушение.** Пока говорят в Discord или Telegram, музыка и игра звучат тише. Разговор закончился — громкость возвращается.
+- **Ear Guard.** Мягкий лимитер срезает внезапные громкие звуки: скримеры, саундборды.
+- **Эквалайзер.** Параметрический EQ через [Equalizer APO](https://sourceforge.net/projects/equalizerapo/).
+- **Сцены.** Gaming, Focus и Media переключаются сами, по запущенным программам. Сценой можно поделиться кодом или файлом `.flowmix`.
+- **Горячие клавиши и OSD.** Например, Ctrl + клавиши громкости меняют громкость активного окна.
+- **Ещё:**
+  - MIDI-контроллеры;
+  - пульт с телефона в локальной сети;
+  - прослушивание своего микрофона;
+  - дублирование звука на второе устройство.
+
+## Почему это не вирус
+
+Программа меняет громкость других приложений и живёт в трее, поэтому вопрос честный. Проверить можно вот что.
+
+- **Весь код открыт.** Он лежит в этом репозитории, лицензия GPL-3.0.
+- **Установщик собирает GitHub, а не мой компьютер.** Каждый релиз собирается в GitHub Actions из кода с тегом версии ([workflow](.github/workflows/release.yml)). GitHub выдаёт на установщик аттестацию, и по ней видно, что он собран именно из этого репозитория:
+
+  ```powershell
+  gh attestation verify .\FlowMix_2.1.0_x64-setup.exe --repo rextan181-prog/FlowMix
+  ```
+
+  Ещё можно сверить SHA-256 с файлом `SHA256SUMS.txt` в релизе:
+
+  ```powershell
+  Get-FileHash .\FlowMix_2.1.0_x64-setup.exe -Algorithm SHA256
+  ```
+
+- **Нет телеметрии, аккаунтов и рекламы.** Сама программа в интернет не ходит. Сеть нужна только в двух случаях, и оба включаешь ты:
+  - кнопка «Установить» в разделе эквалайзера скачивает официальный установщик Equalizer APO с SourceForge и запускает его;
+  - пульт с телефона открывает порт 7420 в локальной сети. По умолчанию он выключен, вход только по PIN.
+- **Что программа меняет в системе:**
+  - настройки и логи хранит в `%APPDATA%\com.flowmix.desktop`;
+  - автозапуск, если его включить, добавляет запись в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`;
+  - кнопка «Выключить в Windows» (встроенное приглушение звука во время звонков) меняет ту же настройку, что вкладка «Связь» в панели «Звук»;
+  - эквалайзер пишет свой блок в `config.txt` Equalizer APO между метками `FLOWMIX MANAGED EQ`;
+  - установщик регистрирует расширение `.flowmix`.
+
+При первом запуске Windows SmartScreen может показать предупреждение: у установщика пока нет платной подписи кода. Чтобы запустить, нажми «Подробнее», затем «Выполнить в любом случае».
+
+## Сборка из исходников
+
+Понадобятся:
+- Windows 10/11;
+- [Node.js](https://nodejs.org/) (LTS);
+- [Rust](https://rustup.rs/) (stable, MSVC);
+- Visual Studio Build Tools с компонентом «Разработка классических приложений на C++».
+
+```powershell
+npm ci
+npm run tauri build
+```
+
+Установщик появится в `src-tauri\target\release\bundle\nsis\`. Для разработки: `npm run tauri dev`.
+
+**Стек:** Tauri 2, Rust (WASAPI через крейт [`windows`](https://crates.io/crates/windows)), React, TypeScript, Tailwind CSS.
+
+## English
+
+FlowMix is a free, open-source per-app volume mixer for Windows 10/11. Its features:
+- **Auto-ducking:** music gets quieter while someone talks on Discord.
+- **Ear Guard:** a peak limiter for sudden loud sounds.
+- **EQ:** a parametric equalizer through Equalizer APO.
+- **Scenes:** scenes that switch themselves, plus scene sharing.
+- **Controls:** hotkeys with OSD, MIDI, and a phone remote.
+
+Release installers are built by GitHub Actions from this repository and carry a build-provenance attestation (`gh attestation verify`). There is no telemetry.
+
+## Лицензия
+
+GPL-3.0-or-later, см. [LICENSE](LICENSE).

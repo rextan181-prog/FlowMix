@@ -1,0 +1,75 @@
+name: Release
+
+# Push a tag like v2.1.0 to build the installer on GitHub's servers from that exact commit,
+# attach a build-provenance attestation and publish it as a GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match tauri.conf.json version $version"
+          }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Build installer
+        run: npm run tauri build
+
+      - name: Collect installer and SHA-256
+        id: collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          Copy-Item $exe.FullName out/
+          $hash = (Get-FileHash "out/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($exe.Name)" | Out-File -Encoding ascii out/SHA256SUMS.txt
+          "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          "sha=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/${{ steps.collect.outputs.name }}
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          Установщик собран GitHub Actions из коммита ${{ github.sha }}.
+
+          **SHA-256:** ``${{ steps.collect.outputs.sha }}``
+
+          Проверить, что файл собран из этого репозитория:
+          ``````powershell
+          gh attestation verify .\${{ steps.collect.outputs.name }} --repo ${{ github.repository }}
+          ``````
+          "@
+          gh release create "${{ github.ref_name }}" out/* --title "FlowMix ${{ github.ref_name }}" --notes $notes

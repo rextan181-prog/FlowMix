@@ -1,0 +1,739 @@
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::cell::Cell;
+use std::collections::HashMap;
+
+/// Current on-disk `config.json` schema version (bumped on breaking migrations).
+pub const CONFIG_VERSION: u32 = 2;
+
+thread_local! {
+    static DROPPED_CONFIG_ITEMS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Resets the per-thread counter of config list entries skipped by [`lenient_vec`].
+pub fn reset_dropped_config_items() {
+    DROPPED_CONFIG_ITEMS.with(|c| c.set(0));
+}
+
+/// Number of config list entries skipped by [`lenient_vec`] since the last reset on this thread.
+pub fn dropped_config_items() -> usize {
+    DROPPED_CONFIG_ITEMS.with(|c| c.get())
+}
+
+/// Deserializes a list while skipping individual malformed entries (instead of failing the whole
+/// `config.json`). Skipped entries are counted so the loader can keep a copy of the original file.
+pub fn lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let items = match raw {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Null => return Ok(Vec::new()),
+        other => {
+            tracing::warn!("config: expected a list, got {other}; using an empty list");
+            DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1));
+            return Ok(Vec::new());
+        }
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_value::<T>(item) {
+            Ok(v) => out.push(v),
+            Err(err) => {
+                tracing::warn!("config: skipped malformed entry: {err}");
+                DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_eq_kind() -> String {
+    "PK".to_string()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceFlow {
+    Render,
+    Capture,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub flow: DeviceFlow,
+    pub is_default: bool,
+    pub volume: f32,
+    pub muted: bool,
+    #[serde(default)]
+    pub sample_rate_hz: u32,
+    #[serde(default)]
+    pub bits_per_sample: u16,
+    #[serde(default)]
+    pub is_float: bool,
+    #[serde(default)]
+    pub channels: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSessionItem {
+    pub session_id: String,
+    pub pid: u32,
+    pub display_name: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub is_ducked: bool,
+    pub is_system_sounds: bool,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default)]
+    pub short_device_name: String,
+    pub is_active_session: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppChannelGroup {
+    /// Canonical channel key (`app_key` for active cross-device apps, `app_key::pinned` when offline)
+    pub group_id: String,
+    pub app_key: String,
+    pub exe_path: String,
+    pub app_name: String,
+    pub icon_base64: Option<String>,
+    pub device_id: String,
+    pub device_name: String,
+    pub short_device_name: String,
+    #[serde(default)]
+    pub device_count: usize,
+    pub is_default_device: bool,
+    pub is_active: bool,
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_locked: bool,
+    #[serde(default)]
+    pub is_system_service: bool,
+    pub is_muted: bool,
+    pub is_soloed: bool,
+    pub is_ducked: bool,
+    #[serde(default)]
+    pub dca_group: Option<String>,
+    #[serde(default)]
+    pub is_peak_guarded: bool,
+    #[serde(default)]
+    pub peak_guard_active: bool,
+    pub volume: f32,
+    #[serde(default)]
+    pub balance: f32,
+    pub sessions: Vec<AudioSessionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSnapshot {
+    pub outputs: Vec<AudioDevice>,
+    pub inputs: Vec<AudioDevice>,
+    pub default_output_id: Option<String>,
+    pub default_input_id: Option<String>,
+    pub master_volume: f32,
+    pub master_muted: bool,
+    #[serde(default)]
+    pub default_input_muted: bool,
+    pub groups: Vec<AppChannelGroup>,
+    pub active_profile_id: Option<String>,
+    pub ducking_active: bool,
+    pub per_app_routing_supported: bool,
+    pub com_apartment: String,
+    #[serde(default)]
+    pub sleep_fade_remaining_sec: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeterFrame {
+    pub master_peak: f32,
+    pub mic_peak: f32,
+    pub trigger_peak: f32,
+    pub ducking_active: bool,
+    /// Keyed by `group_id` for channel strip peak meters
+    pub groups: HashMap<String, f32>,
+    /// Keyed by `app_key`
+    pub app_peaks: HashMap<String, f32>,
+    /// Keyed by `output::{device_id}`
+    #[serde(default)]
+    pub output_peaks: HashMap<String, f32>,
+    /// Keyed by `input::{device_id}`
+    #[serde(default)]
+    pub input_peaks: HashMap<String, f32>,
+    /// Keyed by `session_id`
+    pub sessions: HashMap<String, f32>,
+}
+
+fn default_duck_mode() -> String {
+    "targets".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DuckingConfig {
+    pub enabled: bool,
+    /// "__mic__", "input::{device_id}", "output::{device_id}", or canonical app_key
+    pub trigger_app_key: String,
+    pub target_app_keys: Vec<String>,
+    /// "targets" (only selected apps) | "all_except" (duck all except trigger, system sounds & whitelist)
+    #[serde(default = "default_duck_mode")]
+    pub duck_mode: String,
+    #[serde(default)]
+    pub whitelist_app_keys: Vec<String>,
+    /// Linear peak threshold (0.01..=1.0), default 0.05 (5%)
+    pub threshold: f32,
+    /// Target perceptual volume during ducking (0.0..=1.0), default 0.20 (20%)
+    pub duck_level: f32,
+    /// Release hold time after trigger drops below threshold (ms), default 1500
+    pub release_hold_ms: u64,
+    /// Smooth fade duration (ms), default 250
+    pub fade_ms: u64,
+}
+
+impl Default for DuckingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger_app_key: "__mic__".to_string(),
+            target_app_keys: Vec::new(),
+            duck_mode: "targets".to_string(),
+            whitelist_app_keys: Vec::new(),
+            threshold: 0.05,
+            duck_level: 0.20,
+            release_hold_ms: 1500,
+            fade_ms: 250,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HotkeyAction {
+    MuteApp { app_key: String, app_name: Option<String> },
+    ActiveWindowMute,
+    ActiveWindowVolumeDelta { delta: i32 },
+    ToggleOutputDevice,
+    ToggleMicMute,
+    ApplyProfile { profile_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub id: String,
+    /// Modifiers bitmask: 1=ALT, 2=CTRL, 4=SHIFT, 8=WIN
+    #[serde(default)]
+    pub modifiers: u32,
+    /// Win32 virtual key code
+    pub vk: u32,
+    /// Human-readable combo label, e.g. "Alt + M"
+    #[serde(default)]
+    pub shortcut_label: String,
+    pub action: HotkeyAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub registration_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedAppConfig {
+    pub app_key: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default = "default_one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub icon_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HiddenAppConfig {
+    pub app_key: String,
+    #[serde(default)]
+    pub app_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileAppSetting {
+    pub app_key: String,
+    #[serde(default)]
+    pub exe_path: String,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default = "default_one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub balance: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeakGuardConfig {
+    pub enabled: bool,
+    pub ceiling: f32,
+    #[serde(default)]
+    pub app_keys: Vec<String>,
+}
+
+impl Default for PeakGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ceiling: 0.82,
+            app_keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteServerConfig {
+    pub enabled: bool,
+    pub port: u16,
+    #[serde(default)]
+    pub pin: String,
+}
+
+impl Default for RemoteServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 7420,
+            pin: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteStatus {
+    pub running: bool,
+    pub port: u16,
+    pub urls: Vec<String>,
+    pub pin_required: bool,
+    pub error: Option<String>,
+    #[serde(default)]
+    pub qr_svgs: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioMirrorConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_device_id: Option<String>,
+    #[serde(default)]
+    pub target_device_id: Option<String>,
+    #[serde(default = "default_mirror_gain")]
+    pub gain: f32,
+}
+
+fn default_mirror_gain() -> f32 {
+    1.0
+}
+
+impl Default for AudioMirrorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source_device_id: None,
+            target_device_id: None,
+            gain: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AudioMirrorStatus {
+    pub active: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct HoldDuckShortcut {
+    pub enabled: bool,
+    pub modifiers: u32,
+    pub vk: u32,
+    #[serde(default)]
+    pub shortcut_label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleRule {
+    pub id: String,
+    pub time_hhmm: String,
+    pub profile_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ScheduleConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub rules: Vec<ScheduleRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EqBandConfig {
+    #[serde(default = "default_eq_kind")]
+    pub kind: String, // "LSC" | "PK" | "HSC"
+    pub freq_hz: f32,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default = "default_one")]
+    pub q: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_builtin: bool,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
+    #[serde(default = "default_one")]
+    pub master_volume: f32,
+    #[serde(default)]
+    pub master_muted: bool,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub app_settings: Vec<ProfileAppSetting>,
+    #[serde(default)]
+    pub ducking: DuckingConfig,
+    #[serde(default)]
+    pub eq_apo_preset: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub eq_bands: Vec<EqBandConfig>,
+    #[serde(default = "default_true")]
+    pub eq_auto_preamp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidetoneConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub input_device_id: Option<String>,
+    #[serde(default)]
+    pub output_device_id: Option<String>,
+    #[serde(default = "default_sidetone_gain")]
+    pub gain: f32,
+    #[serde(default = "default_sidetone_gate")]
+    pub gate_threshold: f32,
+}
+
+fn default_sidetone_gain() -> f32 {
+    0.55
+}
+
+fn default_sidetone_gate() -> f32 {
+    0.025
+}
+
+impl Default for SidetoneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            input_device_id: None,
+            output_device_id: None,
+            gain: 0.55,
+            gate_threshold: 0.025,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SidetoneStatus {
+    pub active: bool,
+    pub gate_open: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudConfig {
+    pub enabled: bool,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default = "default_hud_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub click_through: bool,
+}
+
+fn default_hud_opacity() -> f32 {
+    0.94
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            x: None,
+            y: None,
+            opacity: 0.94,
+            click_through: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EqApoStatus {
+    pub installed: bool,
+    pub writable: bool,
+    pub config_path: String,
+    pub presets: Vec<String>,
+    pub active_preset: Option<String>,
+    #[serde(default)]
+    pub active_device_apo_enabled: Option<bool>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ToggleDevicesConfig {
+    pub device_a_id: Option<String>,
+    pub device_b_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AutoSceneRule {
+    pub id: String,
+    pub exe_name: String,
+    pub profile_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoSceneConfig {
+    pub enabled: bool,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub rules: Vec<AutoSceneRule>,
+    #[serde(default)]
+    pub active_rule_id: Option<String>,
+}
+
+impl Default for AutoSceneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: Vec::new(),
+            active_rule_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningProcessInfo {
+    pub exe_name: String,
+    pub display_name: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_lang() -> String {
+    "en".to_string()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MidiKind {
+    Cc,
+    Note,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MidiAction {
+    AppVolume {
+        app_key: String,
+        app_name: Option<String>,
+    },
+    ActiveWindowVolume,
+    MasterVolume,
+    MuteApp {
+        app_key: String,
+        app_name: Option<String>,
+    },
+    ToggleMicMute,
+    ApplyProfile {
+        profile_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiBinding {
+    pub id: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    pub channel: u8,
+    pub kind: MidiKind,
+    pub number: u8,
+    pub action: MidiAction,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MidiConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub bindings: Vec<MidiBinding>,
+}
+
+impl Default for MidiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bindings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiDeviceInfo {
+    pub id: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiActivityEvent {
+    pub device_name: String,
+    pub channel: u8,
+    pub kind: MidiKind,
+    pub number: u8,
+    pub value: u8,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub config_version: u32,
+    pub active_profile_id: Option<String>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub profiles: Vec<AudioProfile>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub pinned_apps: Vec<PinnedAppConfig>,
+    pub ducking: DuckingConfig,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub hotkeys: Vec<HotkeyBinding>,
+    pub toggle_devices: ToggleDevicesConfig,
+    #[serde(default)]
+    pub auto_scenes: AutoSceneConfig,
+    #[serde(default = "default_true")]
+    pub hide_system_apps: bool,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub hidden_apps: Vec<HiddenAppConfig>,
+    #[serde(default)]
+    pub locked_apps: Vec<String>,
+    #[serde(default)]
+    pub channel_order: Vec<String>,
+    #[serde(default = "default_lang")]
+    pub language: String,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub device_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub midi: MidiConfig,
+    #[serde(default)]
+    pub dca_groups: HashMap<String, String>,
+    #[serde(default)]
+    pub peak_guard: PeakGuardConfig,
+    #[serde(default)]
+    pub remote: RemoteServerConfig,
+    #[serde(default = "default_true")]
+    pub auto_restore_output: bool,
+    #[serde(default)]
+    pub mirror: AudioMirrorConfig,
+    #[serde(default)]
+    pub hold_duck: HoldDuckShortcut,
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub sidetone: SidetoneConfig,
+    #[serde(default)]
+    pub hud: HudConfig,
+    #[serde(default)]
+    pub eq_apo_enabled: bool,
+    #[serde(default)]
+    pub safe_new_app_ceiling: Option<f32>,
+}
+
+impl Default for AppConfig {
+    /// Fresh-install configuration. Note: `onboarding_completed` keeps its field-level
+    /// `default_true` for legacy files that predate onboarding, while fresh installs start `false`.
+    fn default() -> Self {
+        Self {
+            config_version: CONFIG_VERSION,
+            active_profile_id: Some("gaming".to_string()),
+            profiles: crate::profiles::default_profiles(),
+            pinned_apps: Vec::new(),
+            ducking: DuckingConfig::default(),
+            hotkeys: Vec::new(),
+            toggle_devices: ToggleDevicesConfig::default(),
+            auto_scenes: AutoSceneConfig::default(),
+            hide_system_apps: true,
+            hidden_apps: Vec::new(),
+            locked_apps: Vec::new(),
+            channel_order: Vec::new(),
+            language: "en".to_string(),
+            start_minimized: false,
+            device_aliases: HashMap::new(),
+            midi: MidiConfig::default(),
+            dca_groups: HashMap::new(),
+            peak_guard: PeakGuardConfig::default(),
+            remote: RemoteServerConfig::default(),
+            auto_restore_output: true,
+            mirror: AudioMirrorConfig::default(),
+            hold_duck: HoldDuckShortcut::default(),
+            schedule: ScheduleConfig::default(),
+            onboarding_completed: false,
+            sidetone: SidetoneConfig::default(),
+            hud: HudConfig::default(),
+            eq_apo_enabled: false,
+            safe_new_app_ceiling: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OsdPayload {
+    pub title: String,
+    pub subtitle: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub show_bar: bool,
+    pub icon_base64: Option<String>,
+    pub kind: String,
+    pub timestamp_ms: u64,
+}
