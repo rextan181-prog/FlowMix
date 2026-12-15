@@ -12,7 +12,7 @@ use crate::volume_journal::{JournalWriter, VolumeJournal};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,6 +48,10 @@ const CLSID_POLICY_CONFIG_VISTA_CLIENT: GUID =
     GUID::from_u128(0x294935ce_f637_4e7c_a41b_ab255460b862);
 const DEVINTERFACE_AUDIO_RENDER_GUID: &str = "{e6327cad-dcec-4949-ae8a-991e976a79d2}";
 /// Error returned by the active-window hotkeys when the foreground app plays no audio.
+/// Hash of the device list, formats and default/communications ids; changes on plug/unplug,
+/// Bluetooth profile switches and default-device changes. Read by Audio Doctor's watcher.
+pub static DEVICE_SIGNATURE: AtomicU64 = AtomicU64::new(0);
+
 pub const NO_FOREGROUND_SESSION: &str = "Foreground window has no audio session";
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
@@ -527,7 +531,6 @@ pub enum AudioCommand {
     },
     SetDefaultDevice {
         device_id: String,
-        #[allow(dead_code)]
         flow: DeviceFlow,
         resp: oneshot::Sender<Result<AudioSnapshot, String>>,
     },
@@ -1305,6 +1308,20 @@ struct AttenuatedSession {
     applied_volume: f32,
 }
 
+/// Whether Auto-Ducking that just `started` deserves the hint: only after 30 s without ducking
+/// (a new conversation, not the next phrase of a running call) and at most once per 30 s.
+fn duck_hint_due(
+    now: Instant,
+    last_active: Option<Instant>,
+    last_shown: Option<Instant>,
+    started: bool,
+) -> bool {
+    const QUIET: Duration = Duration::from_secs(30);
+    started
+        && last_active.is_none_or(|t| now.duration_since(t) >= QUIET)
+        && last_shown.is_none_or(|t| now.duration_since(t) >= QUIET)
+}
+
 /// Volume actually written to Windows for a session whose user-chosen level is `user`:
 /// `user → ducking → × peak-guard gain`. Never louder than `user`.
 fn effective_volume(
@@ -1394,6 +1411,9 @@ struct WasapiRuntime {
     route_cache: HashMap<u32, (Instant, Option<String>)>,
     /// When the user was last told that Ear Guard (Peak Guard) pulled an app down.
     ear_guard_notified: HashMap<String, Instant>,
+    /// Last moment Auto-Ducking was active, and when its "what just happened" hint was shown.
+    duck_last_active: Option<Instant>,
+    duck_hint_shown: Option<Instant>,
 }
 
 impl WasapiRuntime {
@@ -1496,12 +1516,24 @@ impl WasapiRuntime {
             emitted_icon_keys: HashSet::new(),
             route_cache: HashMap::new(),
             ear_guard_notified: HashMap::new(),
+            duck_last_active: None,
+            duck_hint_shown: None,
         };
         rt.reconnect_endpoints_if_changed(true);
         rt.refresh_devices_and_sessions();
         rt.preferred_output_id = rt.active_render_id.clone();
         rt.prev_output_ids = rt.outputs.iter().map(|d| d.id.clone()).collect();
         rt
+    }
+
+    fn device_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for d in self.outputs.iter().chain(self.inputs.iter()) {
+            (&d.id, d.sample_rate_hz, d.channels).hash(&mut h);
+        }
+        (&self.active_render_id, &self.active_capture_id).hash(&mut h);
+        h.finish()
     }
 
     fn is_ui_visible(&self) -> bool {
@@ -1629,6 +1661,7 @@ impl WasapiRuntime {
             self.active_capture_id.as_deref(),
             &mut self.device_format_cache,
         );
+        DEVICE_SIGNATURE.store(self.device_signature(), Ordering::Relaxed);
 
         if let Some(ref vol) = self.render_volume {
             match unsafe { vol.GetMasterVolumeLevelScalar() } {
@@ -2318,6 +2351,74 @@ impl WasapiRuntime {
     /// No meters, no ducking, no limiter, nothing on screen: poll slowly.
     /// Apps Peak Guard has just started pulling down that the user has not been told about in the
     /// last few minutes: (app_key, app_name, gain).
+    /// One OSD hint when Auto-Ducking starts a new conversation: which app went down, by how much
+    /// and why. Silent during a running call (ducking flips with every phrase) and for the manual
+    /// hold key, and never more often than every 30 s.
+    fn take_duck_hint(&mut self, ducking_changed: bool) -> Option<serde_json::Value> {
+        let now = Instant::now();
+        let due = duck_hint_due(
+            now,
+            self.duck_last_active,
+            self.duck_hint_shown,
+            ducking_changed && self.ducking.is_ducking && !self.ducking.manual_hold,
+        );
+        if self.ducking.is_ducking {
+            self.duck_last_active = Some(now);
+        }
+        if !due {
+            return None;
+        }
+
+        let level = self.ducking.config.duck_level.clamp(0.0, 1.0);
+        let mut apps: Vec<(&str, &str, f32)> = Vec::new();
+        for sess in &self.sessions {
+            if sess.is_system_sounds
+                || sess.muted
+                || !self.ducking.is_app_ducked(&sess.app_key)
+                || apps.iter().any(|(k, _, _)| *k == sess.app_key)
+            {
+                continue;
+            }
+            let (base, target) = (sess.volume.clamp(0.0, 1.0), sess.volume.clamp(0.0, 1.0).min(level));
+            if base <= 0.01 || base - target < 0.005 {
+                continue;
+            }
+            let db = 20.0 * (ui_to_linear(target).max(1e-4) / ui_to_linear(base)).log10();
+            apps.push((&sess.app_key, &sess.app_name, db));
+        }
+        apps.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let (_, app_name, db) = *apps.first()?;
+
+        let trigger = self.ducking.config.trigger_app_key.as_str();
+        let (trigger_kind, trigger_name) = if trigger == "__mic__" || trigger.starts_with("input::") {
+            ("mic", String::new())
+        } else if let Some(dev_id) = trigger.strip_prefix("output::") {
+            let name = self
+                .outputs
+                .iter()
+                .find(|d| d.id == dev_id)
+                .map(|d| crate::icon_extractor::clean_device_display_name(&d.name))
+                .unwrap_or_default();
+            ("device", name)
+        } else {
+            let name = self
+                .sessions
+                .iter()
+                .find(|s| s.app_key == trigger)
+                .map(|s| s.app_name.clone())
+                .unwrap_or_else(|| trigger.trim_end_matches(".exe").to_string());
+            ("app", name)
+        };
+        self.duck_hint_shown = Some(now);
+        Some(serde_json::json!({
+            "app_name": app_name,
+            "more": apps.len() - 1,
+            "db": db,
+            "trigger_kind": trigger_kind,
+            "trigger_name": trigger_name,
+        }))
+    }
+
     fn take_ear_guard_notices(&mut self) -> Vec<(String, String, f32)> {
         /// Below this gain (about -1 dB) the reduction is worth a notice.
         const NOTICE_GAIN: f32 = 0.89;
@@ -2629,8 +2730,12 @@ impl WasapiRuntime {
         }
     }
 
-    fn set_default_device(&mut self, device_id: &str) -> Result<(), String> {
-        self.preferred_output_id = Some(device_id.to_string());
+    fn set_default_device(&mut self, device_id: &str, flow: DeviceFlow) -> Result<(), String> {
+        // Only an output may become the auto-restore target: a microphone id here would never be
+        // found among the outputs and would silently switch auto-restore off.
+        if flow == DeviceFlow::Render {
+            self.preferred_output_id = Some(device_id.to_string());
+        }
         set_default_endpoint_policy(device_id)?;
         self.reconnect_endpoints_if_changed(true);
         self.refresh_devices_and_sessions();
@@ -3339,11 +3444,11 @@ pub fn spawn_audio_engine(
                             }
                             AudioCommand::SetDefaultDevice {
                                 device_id,
-                                flow: _,
+                                flow,
                                 resp,
                             } => {
                                 let res = runtime
-                                    .set_default_device(&device_id)
+                                    .set_default_device(&device_id, flow)
                                     .map(|_| runtime.build_snapshot());
                                 topology_changed_by_cmd = true;
                                 let _ = resp.send(res);
@@ -3635,7 +3740,7 @@ pub fn spawn_audio_engine(
                                     device_b_id.as_deref(),
                                 );
                                 if let Some(dev_id) = target {
-                                    let res = runtime.set_default_device(&dev_id).map(|_| {
+                                    let res = runtime.set_default_device(&dev_id, DeviceFlow::Render).map(|_| {
                                         let dev = runtime.outputs.iter().find(|d| d.id == dev_id);
                                         let name = dev
                                             .map(|d| d.name.clone())
@@ -3711,7 +3816,7 @@ pub fn spawn_audio_engine(
                                 );
                                 if let Some(target_id) = target {
                                     let res = runtime
-                                        .set_default_device(&target_id)
+                                        .set_default_device(&target_id, DeviceFlow::Render)
                                         .map(|_| runtime.build_snapshot());
                                     topology_changed_by_cmd = true;
                                     let _ = resp.send(res);
@@ -3783,6 +3888,7 @@ pub fn spawn_audio_engine(
                         );
                         let guard_changed = runtime.peak_guard.step(dt, &meter_frame.app_peaks);
                         runtime.apply_gain_stack();
+                        let duck_hint = runtime.take_duck_hint(ducking_changed);
                         let ear_guard_notices = if runtime.peak_guard.any_clamping() {
                             runtime.take_ear_guard_notices()
                         } else {
@@ -3790,6 +3896,9 @@ pub fn spawn_audio_engine(
                         };
 
                         if let Some(ref app) = app_handle {
+                            if let Some(hint) = duck_hint {
+                                let _ = app.emit("audio://duck-hint", hint);
+                            }
                             for (app_key, app_name, gain) in ear_guard_notices {
                                 let _ = app.emit(
                                     "audio://ear-guard",
@@ -4230,6 +4339,20 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duck_hint_only_at_the_start_of_a_conversation() {
+        let t0 = Instant::now();
+        let s = |secs: u64| t0 + Duration::from_secs(secs);
+        assert!(duck_hint_due(t0, None, None, true), "first ducking ever");
+        assert!(!duck_hint_due(t0, None, None, false), "nothing started");
+        // Next phrase of the same call: ducking was active 3 s ago.
+        assert!(!duck_hint_due(s(40), Some(s(37)), Some(t0), true));
+        // A new conversation after a minute of quiet.
+        assert!(duck_hint_due(s(100), Some(s(60)), Some(t0), true));
+        // Quiet long enough, but the hint itself was shown 10 s ago.
+        assert!(!duck_hint_due(s(100), Some(s(60)), Some(s(90)), true));
+    }
 
     #[test]
     fn gain_stack_combines_ducking_and_peak_guard_without_touching_user_level() {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Layers, Mic, MicOff, ShieldCheck, Speaker, Volume2, VolumeX } from "lucide-react";
+import { ArrowDownWideNarrow, Layers, Mic, MicOff, ShieldCheck, Speaker, Volume2, VolumeX } from "lucide-react";
 import type { OsdPayload } from "../types/audio";
 
 export function OsdOverlay() {
@@ -25,6 +25,7 @@ export function OsdOverlay() {
   const pct = Math.round(Math.max(0, Math.min(1, payload.volume)) * 100);
   const isGuard = payload.kind === "guard";
   const isInfo = payload.kind === "info";
+  const isDuck = payload.kind === "duck";
   const accentColor = isInfo
     ? "#F59E0B"
     : payload.muted
@@ -52,6 +53,8 @@ export function OsdOverlay() {
           <ShieldCheck className="w-4 h-4 text-studio-green" />
         ) : isInfo ? (
           <VolumeX className="w-4 h-4 text-studio-warn" />
+        ) : isDuck ? (
+          <ArrowDownWideNarrow className="w-4 h-4 text-studio-accent" />
         ) : payload.kind === "mic" ? (
           payload.muted ? (
             <MicOff className="w-4 h-4 text-studio-danger" />
@@ -71,12 +74,12 @@ export function OsdOverlay() {
 
       {/* Text + Bar */}
       <div className="flex-1 min-w-0 flex flex-col justify-center gap-1">
-        {isGuard || isInfo ? (
+        {isGuard || isInfo || isDuck ? (
           <>
             <span className="text-[11px] font-semibold text-studio-text truncate">{payload.title}</span>
             <span
               className={`text-[10px] leading-tight line-clamp-2 ${
-                isInfo ? "text-studio-warn" : "text-studio-green"
+                isInfo ? "text-studio-warn" : isDuck ? "text-studio-accent" : "text-studio-green"
               }`}
             >
               {payload.subtitle}

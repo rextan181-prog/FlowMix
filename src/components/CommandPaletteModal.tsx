@@ -7,7 +7,8 @@ import type {
   AudioProfile,
   DeviceFlow,
 } from "../types/audio";
-import { getDeviceDisplayName, t } from "../lib/i18n";
+import { getDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getGuide } from "../lib/helpGuide";
 
 interface CommandItem {
   id: string;
@@ -39,6 +40,8 @@ interface CommandPaletteModalProps {
   onToggleDucking: () => void;
   onToggleHud: () => void;
   onOpenSettings: () => void;
+  /** Opens the guide on an article (null = the first one). */
+  onOpenHelp: (articleId: string | null) => void;
 }
 
 export function CommandPaletteModal({
@@ -62,6 +65,7 @@ export function CommandPaletteModal({
   onToggleDucking,
   onToggleHud,
   onOpenSettings,
+  onOpenHelp,
 }: CommandPaletteModalProps) {
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -110,8 +114,8 @@ export function CommandPaletteModal({
     for (const g of groups.filter((x) => !x.is_system_service)) {
       out.push({
         id: `app:${g.app_key}`,
-        group: "Mixer",
-        label: `${g.is_muted ? "Unmute" : "Mute"} ${g.app_name}`,
+        group: tr(language, "Mixer", "Микшер"),
+        label: `${g.is_muted ? tr(language, "Unmute", "Включить звук:") : tr(language, "Mute", "Выключить звук:")} ${g.app_name}`,
         badge: g.is_muted ? t(language, "muted") : `${Math.round(g.volume * 100)}%`,
         icon: "app",
         run: () => onToggleAppMute(g.app_key, !g.is_muted),
@@ -120,45 +124,64 @@ export function CommandPaletteModal({
     out.push(
       {
         id: "tool:mic",
-        group: "Controls",
+        group: tr(language, "Controls", "Управление"),
         label: inputMuted ? t(language, "micOff") : t(language, "mic"),
-        badge: "TOGGLE",
+        badge: tr(language, "TOGGLE", "ВКЛ/ВЫКЛ"),
         icon: "tool",
         run: onToggleInputMute,
       },
       {
         id: "tool:master",
-        group: "Controls",
-        label: `${t(language, "master")} ${masterMuted ? "Unmute" : t(language, "mute")}`,
-        badge: "TOGGLE",
+        group: tr(language, "Controls", "Управление"),
+        label: `${t(language, "master")}: ${masterMuted ? tr(language, "unmute", "включить звук") : tr(language, "mute", "выключить звук")}`,
+        badge: tr(language, "TOGGLE", "ВКЛ/ВЫКЛ"),
         icon: "tool",
         run: onToggleMasterMute,
       },
       {
         id: "tool:duck",
-        group: "Controls",
-        label: `Auto-Ducking (${duckingEnabled ? "ON" : "OFF"})`,
-        badge: "TOGGLE",
+        group: tr(language, "Controls", "Управление"),
+        label: `Auto-Ducking (${duckingEnabled ? tr(language, "on", "вкл") : tr(language, "off", "выкл")})`,
+        badge: tr(language, "TOGGLE", "ВКЛ/ВЫКЛ"),
         icon: "tool",
         run: onToggleDucking,
       },
       {
         id: "tool:hud",
-        group: "Controls",
-        label: `Mini-HUD Overlay (${hudEnabled ? "Visible" : "Hidden"})`,
-        badge: "WINDOW",
+        group: tr(language, "Controls", "Управление"),
+        label: `${tr(language, "Mini-HUD", "Мини-HUD")} (${hudEnabled ? tr(language, "shown", "показан") : tr(language, "hidden", "скрыт")})`,
+        badge: tr(language, "WINDOW", "ОКНО"),
         icon: "tool",
         run: onToggleHud,
       },
       {
         id: "tool:settings",
-        group: "Controls",
+        group: tr(language, "Controls", "Управление"),
         label: t(language, "settings"),
-        badge: "MODAL",
+        badge: tr(language, "WINDOW", "ОКНО"),
         icon: "tool",
         run: onOpenSettings,
+      },
+      {
+        id: "tool:help",
+        group: tr(language, "Controls", "Управление"),
+        label: t(language, "helpBtn"),
+        badge: "F1",
+        icon: "tool",
+        run: () => onOpenHelp(null),
       }
     );
+    // Guide article titles, so typing "equalizer" or "profile" in Ctrl+K also finds the how-to.
+    for (const a of getGuide(language).articles) {
+      out.push({
+        id: `help:${a.id}`,
+        group: t(language, "helpBtn"),
+        label: a.title,
+        badge: "?",
+        icon: "tool",
+        run: () => onOpenHelp(a.id),
+      });
+    }
     return out;
   }, [
     language,
@@ -179,6 +202,7 @@ export function CommandPaletteModal({
     onToggleDucking,
     onToggleHud,
     onOpenSettings,
+    onOpenHelp,
   ]);
 
   const filtered = useMemo(() => {

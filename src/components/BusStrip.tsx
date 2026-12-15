@@ -159,6 +159,7 @@ export function BusStrip({
       {/* Fader + 60 FPS Device Meter */}
       <div className="flex-1 min-h-0 max-h-[120px] flex items-center justify-center gap-1.5 my-0.5">
         <VerticalStudioFader
+          language={language}
           value={device.volume}
           muted={device.muted}
           accentColor={accentColor}

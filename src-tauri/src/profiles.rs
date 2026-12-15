@@ -455,6 +455,16 @@ impl ProfileStore {
         self.save()
     }
 
+    pub fn set_check_updates(&mut self, enabled: bool) -> Result<(), String> {
+        self.config.check_updates = enabled;
+        self.save()
+    }
+
+    pub fn set_doctor_ignored_apps(&mut self, apps: Vec<String>) -> Result<(), String> {
+        self.config.doctor_ignored_apps = apps;
+        self.save()
+    }
+
     pub fn set_hud(&mut self, hud: HudConfig) -> Result<(), String> {
         self.config.hud = hud;
         self.save()

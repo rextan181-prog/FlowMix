@@ -687,6 +687,13 @@ pub struct AppConfig {
     pub eq_apo_enabled: bool,
     #[serde(default)]
     pub safe_new_app_ceiling: Option<f32>,
+    /// `app_key`s whose low volume Audio Doctor should not mention ("don't remind me").
+    #[serde(default)]
+    pub doctor_ignored_apps: Vec<String>,
+    /// Look for a new release on GitHub at startup and once a day. On by default; the user can
+    /// turn it off in Settings ("Check for updates").
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
 }
 
 impl Default for AppConfig {
@@ -722,6 +729,8 @@ impl Default for AppConfig {
             hud: HudConfig::default(),
             eq_apo_enabled: false,
             safe_new_app_ceiling: None,
+            doctor_ignored_apps: Vec::new(),
+            check_updates: true,
         }
     }
 }

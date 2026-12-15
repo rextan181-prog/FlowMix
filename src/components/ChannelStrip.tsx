@@ -17,8 +17,8 @@ import {
 import type { AppChannelGroup, AppLanguage, AudioDevice } from "../types/audio";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 import { HorizontalStudioFader, VerticalStudioFader } from "./StudioFader";
-import { formatPercent, linearToDbString } from "../lib/meterStore";
-import { getDeviceDisplayName, getShortDeviceDisplayName, t } from "../lib/i18n";
+import { appVolumeDbString, formatPercent } from "../lib/meterStore";
+import { getDeviceDisplayName, getShortDeviceDisplayName, t, tr } from "../lib/i18n";
 import { useAppIcon } from "../lib/iconStore";
 import type { ReactNode } from "react";
 
@@ -226,7 +226,7 @@ export function ChannelStrip({
             <button
               type="button"
               onClick={() => onTogglePin(group.app_key, !group.is_pinned)}
-              title={group.is_pinned ? "Unpin app" : "Pin app across sessions & scenes"}
+              title={group.is_pinned ? t(language, "unpinApp") : t(language, "pinToAll")}
               className={`p-0.5 rounded border transition-colors ${
                 group.is_pinned
                   ? "bg-studio-active border-studio-accent text-studio-accent"
@@ -241,7 +241,7 @@ export function ChannelStrip({
               <button
                 type="button"
                 onClick={() => onToggleLock(group.app_key, false)}
-                title="Unlock volume"
+                title={t(language, "unlockVol")}
                 className="p-0.5 rounded border bg-studio-warn/15 border-studio-warn/70 text-studio-warn"
               >
                 <Lock className="w-2.5 h-2.5" />
@@ -293,7 +293,7 @@ export function ChannelStrip({
                 onDragStart();
               }}
               onDragEnd={onDragEnd}
-              title="Drag to reorder channel"
+              title={tr(language, "Drag to reorder channel", "Перетащите, чтобы поменять порядок")}
               className="p-0.5 text-studio-dim hover:text-studio-muted cursor-grab active:cursor-grabbing"
             >
               <GripHorizontal className="w-3 h-3" />
@@ -304,7 +304,7 @@ export function ChannelStrip({
               <button
                 type="button"
                 onClick={openSessionsPopover}
-                title={`Click to view ${group.sessions.length} streams/devices for ${group.app_name}`}
+                title={tr(language, `Show ${group.sessions.length} streams of ${group.app_name}`, `Показать потоки ${group.app_name}: ${group.sessions.length}`)}
                 className={`flex items-center gap-0.5 px-1 py-0.5 text-[9px] mono-num border rounded transition-colors ${
                   sessionsOpen
                     ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
@@ -468,7 +468,7 @@ export function ChannelStrip({
                 setSessionsOpen(false);
                 setRouteMenuOpen((o) => !o);
               }}
-              title={`Output: ${group.device_name} (Click to route ${group.app_name})`}
+              title={tr(language, `Output: ${group.device_name}. Click to route ${group.app_name}`, `Вывод: ${group.device_name}. Нажмите, чтобы направить ${group.app_name} в другое устройство`)}
               className={`max-w-full inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm border text-[9px] mono-num truncate transition-colors ${
                 group.is_default_device && group.device_count <= 1
                   ? "bg-studio-bg border-studio-border text-studio-muted hover:border-studio-accent hover:text-studio-text"
@@ -562,11 +562,13 @@ export function ChannelStrip({
         {/* The fader shrinks (116 → 64 px) when the window is short instead of clipping M/S. */}
         <div className="flex-1 min-h-0 max-h-[120px] flex items-center justify-center gap-2 my-0.5">
           <VerticalStudioFader
+            language={language}
             value={group.volume}
             muted={group.is_muted}
             disabled={group.is_locked}
             accentColor={group.is_ducked ? "#F59E0B" : "#38BDF8"}
             compactHeight
+            scale="app"
             onChange={(v) => onAppVolume(group.app_key, v)}
           />
           <PeakMeterCanvas
@@ -626,7 +628,7 @@ export function ChannelStrip({
                     {formatPercent(group.volume)}
                   </div>
                   <div className="text-[9px] mono-num text-studio-muted">
-                    {group.is_muted ? t(language, "muted") : linearToDbString(group.volume)}
+                    {group.is_muted ? t(language, "muted") : appVolumeDbString(group.volume)}
                   </div>
                 </div>
                 <div className={`text-right leading-none ${simple ? "hidden" : ""}`}>

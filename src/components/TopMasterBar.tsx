@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   ArrowLeftRight,
+  CircleHelp,
   Command,
   Cpu,
   Mic,
@@ -16,6 +18,7 @@ import {
   Share2,
   Speaker,
   Square,
+  Stethoscope,
   Trash2,
   Undo2,
   Volume2,
@@ -34,6 +37,7 @@ import {
   getDeviceDisplayName,
   isBluetoothHfpDevice,
   t,
+  tr,
 } from "../lib/i18n";
 
 function formatCountdown(sec: number): string {
@@ -68,6 +72,9 @@ interface TopMasterBarProps {
   onToggleHud: () => void;
   onOpenCommandPalette: () => void;
   onOpenSettings: () => void;
+  doctorProblems: number;
+  onOpenDoctor: () => void;
+  onOpenHelp: () => void;
 }
 
 export function TopMasterBar({
@@ -96,7 +103,17 @@ export function TopMasterBar({
   onToggleHud,
   onOpenCommandPalette,
   onOpenSettings,
+  doctorProblems,
+  onOpenDoctor,
+  onOpenHelp,
 }: TopMasterBarProps) {
+  // The real version from tauri.conf.json, so the badge stays right after an update.
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  useEffect(() => {
+    void getVersion()
+      .then(setAppVersion)
+      .catch(() => {});
+  }, []);
   const [creatingProfile, setCreatingProfile] = useState(false);
   const [newProfileName, setNewProfileName] = useState("");
   const [maximized, setMaximized] = useState(false);
@@ -176,24 +193,30 @@ export function TopMasterBar({
           </span>
           <div className="flex items-center gap-1 text-[10px] mono-num text-studio-muted">
             <span className="w-1.5 h-1.5 rounded-full bg-studio-green inline-block" />
-            <span>{t(language, "ready")}</span>
+            <span>
+              {appVersion ? `v${appVersion} · ` : ""}
+              {t(language, "ready")}
+            </span>
           </div>
 
-          {outTelemetry && (
-            <div
-              title={
-                hfpWarning
-                  ? t(language, "hfpWarningTip")
-                  : `${activeOutputName} (${outTelemetry})`
-              }
-              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num ${
-                hfpWarning
-                  ? "bg-studio-warn/15 border-studio-warn text-studio-warn font-semibold"
-                  : "bg-studio-strip border-studio-border text-studio-dim"
-              }`}
+          {outTelemetry && hfpWarning && (
+            <button
+              type="button"
+              data-no-window-drag="true"
+              onClick={onOpenDoctor}
+              title={`${t(language, "hfpWarningTip")} → ${t(language, "doctorTitle")}`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num bg-studio-warn/15 border-studio-warn text-studio-warn font-semibold hover:bg-studio-warn/25"
             >
-              {hfpWarning && <AlertTriangle className="w-2.5 h-2.5 shrink-0" />}
-              <span>{hfpWarning ? `${t(language, "hfpWarningBadge")} ${outTelemetry}` : outTelemetry}</span>
+              <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+              <span>{`${t(language, "hfpWarningBadge")} ${outTelemetry}`}</span>
+            </button>
+          )}
+          {outTelemetry && !hfpWarning && (
+            <div
+              title={`${activeOutputName} (${outTelemetry})`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num bg-studio-strip border-studio-border text-studio-dim"
+            >
+              <span>{outTelemetry}</span>
             </div>
           )}
 
@@ -224,12 +247,42 @@ export function TopMasterBar({
         <div data-no-window-drag="true" className="flex items-center gap-1">
           <button
             type="button"
+            onClick={onOpenDoctor}
+            title={t(language, "doctorBtnTip")}
+            className={`relative inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] transition-colors ${
+              doctorProblems > 0
+                ? "border-studio-warn bg-studio-warn/15 text-studio-warn hover:bg-studio-warn/25"
+                : "border-studio-border bg-studio-strip text-studio-muted hover:text-studio-text hover:border-studio-accent"
+            }`}
+          >
+            <Stethoscope className="w-3 h-3" />
+            <span className="hidden lg:inline">{t(language, "doctorBtn")}</span>
+            {doctorProblems > 0 && (
+              <span className="min-w-[14px] h-[14px] px-1 rounded-full bg-studio-danger text-white text-[9px] font-bold leading-[14px] text-center mono-num">
+                {doctorProblems}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenCommandPalette}
             title={`${t(language, "cmdPaletteBtn")} (Ctrl+K)`}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-studio-border bg-studio-strip text-[10px] mono-num text-studio-muted hover:text-studio-accent hover:border-studio-accent"
           >
             <Command className="w-2.5 h-2.5" />
             <span className="hidden md:inline">Ctrl+K</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenHelp}
+            title={t(language, "helpBtnTip")}
+            aria-label={t(language, "helpBtn")}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-studio-border bg-studio-strip text-[10px] text-studio-muted hover:text-studio-accent hover:border-studio-accent"
+          >
+            <CircleHelp className="w-3 h-3" />
+            <span className="hidden xl:inline">{t(language, "helpBtn")}</span>
           </button>
 
           <button
@@ -338,7 +391,7 @@ export function TopMasterBar({
           <button
             type="button"
             onClick={() => void getCurrentWindow().minimize()}
-            aria-label="Minimize"
+            aria-label={tr(language, "Minimize", "Свернуть")}
             className="w-7 h-6 flex items-center justify-center rounded-sm text-studio-muted hover:text-studio-text hover:bg-studio-active"
           >
             <Minus className="w-3.5 h-3.5" />
@@ -354,8 +407,8 @@ export function TopMasterBar({
           <button
             type="button"
             onClick={() => void getCurrentWindow().close()}
-            aria-label="Minimize to tray"
-            title="Minimize to tray"
+            aria-label={tr(language, "Minimize to tray", "Свернуть в трей")}
+            title={tr(language, "Minimize to tray", "Свернуть в трей")}
             className="w-7 h-6 flex items-center justify-center rounded-sm text-studio-muted hover:text-white hover:bg-studio-danger"
           >
             <X className="w-3.5 h-3.5" />
@@ -378,7 +431,7 @@ export function TopMasterBar({
               value={snapshot?.default_output_id ?? ""}
               onChange={(e) => onSelectDevice(e.target.value, "render")}
               title={activeOutputObj ? activeOutputObj.name : activeOutputName}
-              aria-label="Default Output Device"
+              aria-label={tr(language, "Default output device", "Устройство вывода")}
               className="bg-transparent text-xs text-studio-text focus:outline-none w-full truncate cursor-pointer"
             >
               {outputs.length === 0 && <option value="">No outputs</option>}
@@ -398,7 +451,7 @@ export function TopMasterBar({
               type="button"
               onClick={onToggleOutputPair}
               title={t(language, "swapOutputsTip")}
-              aria-label="Swap Output A and B"
+              aria-label={t(language, "swapOutputsTip")}
               className="inline-flex items-center gap-1 px-1.5 py-1 rounded border border-studio-border bg-studio-bg text-[10px] mono-num text-studio-muted hover:text-studio-accent hover:border-studio-accent transition-colors shrink-0"
             >
               <ArrowLeftRight className="w-3 h-3" />
@@ -424,7 +477,7 @@ export function TopMasterBar({
                   value={snapshot?.default_input_id ?? ""}
                   onChange={(e) => onSelectDevice(e.target.value, "capture")}
                   title={activeInputObj ? activeInputObj.name : activeInputName}
-                  aria-label="Default Input Device"
+                  aria-label={tr(language, "Default input device", "Устройство ввода")}
                   className="bg-transparent text-xs text-studio-text focus:outline-none w-full truncate cursor-pointer"
                 >
                   {inputs.length === 0 && <option value="">No inputs</option>}
@@ -470,7 +523,7 @@ export function TopMasterBar({
           <button
             type="button"
             onClick={() => onMasterMute(!masterMuted)}
-            title="Mute Master Output"
+            title={tr(language, "Mute master output", "Выключить общий звук")}
             className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
               masterMuted
                 ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
@@ -535,7 +588,7 @@ export function TopMasterBar({
                   <button
                     type="button"
                     onClick={() => onDeleteProfile(p.id)}
-                    title={`Delete ${p.name}`}
+                    title={tr(language, `Delete ${p.name}`, `Удалить ${p.name}`)}
                     className="ml-0.5 p-1 text-studio-dim hover:text-studio-danger border border-studio-border rounded bg-studio-bg"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -549,7 +602,7 @@ export function TopMasterBar({
             <button
               type="button"
               onClick={onSaveActiveProfile}
-              title="Update active profile with current device, volumes, and ducking settings"
+              title={tr(language, "Update the active profile with the current devices, volumes and ducking", "Обновить активный профиль: текущие устройства, громкости и приглушение")}
               className="flex items-center gap-1 px-2 py-1 text-xs bg-studio-bg border border-studio-border rounded text-studio-muted hover:text-studio-text hover:border-studio-accent"
             >
               <Save className="w-3 h-3" />

@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
+  CircleHelp,
   Cpu,
   Keyboard,
   LayoutGrid,
@@ -28,6 +29,7 @@ import type {
   ToggleDevicesConfig,
 } from "../types/audio";
 import { t } from "../lib/i18n";
+import type { DockTab } from "../lib/helpGuide";
 import { AutoDuckingPanel } from "./AutoDuckingPanel";
 import { HotkeysPanel } from "./HotkeysPanel";
 import { AutoScenesPanel } from "./AutoScenesPanel";
@@ -79,6 +81,10 @@ interface StudioDockProps {
   onInstallEqApo: () => Promise<EqApoActionResult>;
   onOpenEqApoConfigurator: () => Promise<EqApoActionResult>;
   onTestOsd: () => void;
+  /** Bumping `seq` opens `tab` and scrolls the dock into view (the guide's "Show me"). */
+  focusTab?: { tab: DockTab; seq: number } | null;
+  /** The "?" in the tab header: opens the guide article for the current tab. */
+  onHelp?: (tab: DockTab) => void;
 }
 
 export function StudioDock({
@@ -120,10 +126,22 @@ export function StudioDock({
   onInstallEqApo,
   onOpenEqApoConfigurator,
   onTestOsd,
+  focusTab,
+  onHelp,
 }: StudioDockProps) {
-  const [chosenTab, setTab] = useState<"ducking" | "hotkeys" | "rules" | "midi" | "matrix" | "eq">("ducking");
+  const [chosenTab, setTab] = useState<DockTab>("ducking");
   const tab = simpleMode && chosenTab !== "ducking" && chosenTab !== "eq" ? "ducking" : chosenTab;
   const [collapsed, setCollapsed] = useState(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!focusTab) return;
+    setTab(focusTab.tab);
+    setCollapsed(false);
+    // Wait a frame so a dock that was hidden (compact view) is laid out before scrolling to it.
+    const id = requestAnimationFrame(() => sectionRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }));
+    return () => cancelAnimationFrame(id);
+  }, [focusTab]);
 
   if (compactMode) {
     return null;
@@ -134,7 +152,7 @@ export function StudioDock({
   const activeMidiCount = midiConfig.bindings.filter((b) => b.enabled).length;
 
   return (
-    <section className="bg-studio-strip border-t border-studio-border shrink-0">
+    <section ref={sectionRef} className="bg-studio-strip border-t border-studio-border shrink-0">
       {/* Tab Header */}
       <div className="px-3 py-1.5 flex items-center justify-between border-b border-studio-border/80">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -273,14 +291,27 @@ export function StudioDock({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setCollapsed((c) => !c)}
-          className="flex items-center gap-1 px-2 py-1 text-[11px] text-studio-muted hover:text-studio-text"
-        >
-          <span>{collapsed ? t(language, "dockExpand") : t(language, "dockCollapse")}</span>
-          {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {onHelp && (
+            <button
+              type="button"
+              onClick={() => onHelp(tab)}
+              title={t(language, "dockHelpTip")}
+              aria-label={t(language, "dockHelpTip")}
+              className="w-6 h-6 flex items-center justify-center rounded text-studio-muted hover:text-studio-accent hover:bg-studio-active"
+            >
+              <CircleHelp className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            className="flex items-center gap-1 px-2 py-1 text-[11px] text-studio-muted hover:text-studio-text"
+          >
+            <span>{collapsed ? t(language, "dockExpand") : t(language, "dockCollapse")}</span>
+            {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          </button>
+        </div>
       </div>
 
       {!collapsed && (

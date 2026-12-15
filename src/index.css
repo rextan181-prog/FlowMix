@@ -35,6 +35,11 @@
     font-family: "Inter", "Segoe UI", system-ui, sans-serif;
   }
 
+  /* Icons are not files: dragging one must not start a browser drag-and-drop. */
+  img {
+    -webkit-user-drag: none;
+  }
+
   .mono-num {
     font-family: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;

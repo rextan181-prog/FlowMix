@@ -10,6 +10,8 @@ import type {
   AudioSnapshot,
   AutoSceneConfig,
   DeviceFlow,
+  DoctorReport,
+  UpdateInfo,
   DuckingConfig,
   EqApoActionResult,
   EqApoStatus,
@@ -29,7 +31,7 @@ import type {
 } from "./types/audio";
 import { meterStore } from "./lib/meterStore";
 import { playMicCue } from "./lib/audioCue";
-import { normalizeLang } from "./lib/i18n";
+import { normalizeLang, t } from "./lib/i18n";
 import { TopMasterBar } from "./components/TopMasterBar";
 import { MixerGrid } from "./components/MixerGrid";
 import { StudioDock } from "./components/StudioDock";
@@ -45,6 +47,10 @@ import {
 import { OsdOverlay } from "./components/OsdOverlay";
 import { TrayFlyout } from "./components/TrayFlyout";
 import { SceneShareModal, type SceneShareTab } from "./components/SceneShareModal";
+import { AudioDoctorPanel, doctorText } from "./components/AudioDoctorPanel";
+import { HelpPanel } from "./components/HelpPanel";
+import { UpdateBanner } from "./components/Updates";
+import { DOCK_TAB_ARTICLE, type DockTab, type HelpTarget } from "./lib/helpGuide";
 import { MiniHud } from "./components/MiniHud";
 
 type UndoEntry =
@@ -55,6 +61,17 @@ type UndoEntry =
   | { kind: "master_mute"; value: boolean };
 
 const VIEW_MODE_KEY = "flowmix.viewMode";
+/** Problem keys Audio Doctor already announced with the banner; the badge still counts them. */
+const DOCTOR_SEEN_KEY = "flowmix.doctor.seen";
+
+function readDoctorSeen(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(DOCTOR_SEEN_KEY) ?? "[]");
+    return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 function MainMixerApp() {
   const [snapshot, setSnapshot] = useState<AudioSnapshot | null>(null);
@@ -82,6 +99,14 @@ function MainMixerApp() {
   const [share, setShare] = useState<{ tab: SceneShareTab; text: string | null } | null>(null);
   const openShare = (tab: SceneShareTab, text: string | null = null) => setShare({ tab, text });
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [doctorOpen, setDoctorOpen] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [doctorSeen, setDoctorSeen] = useState<string[]>(readDoctorSeen);
+  // Help panel: null = closed; `article` is the one to open on (null = the first).
+  const [help, setHelp] = useState<{ article: string | null } | null>(null);
+  const [dockFocus, setDockFocus] = useState<{ tab: DockTab; seq: number } | null>(null);
+  // A newer release found on GitHub; "Later" hides it until the next check finds it again.
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [eqApoStatus, setEqApoStatus] = useState<EqApoStatus | null>(null);
   const [undoDepth, setUndoDepth] = useState(0);
   const prevMicMutedRef = useRef<boolean | null>(null);
@@ -161,6 +186,14 @@ function MainMixerApp() {
     const unlistenConfig = listen<AppConfig>("config://updated", (e) => {
       setConfig(e.payload);
     });
+    const unlistenDoctor = listen<DoctorReport>("doctor://findings", (e) => {
+      setDoctorReport(e.payload);
+    });
+    const unlistenDoctorOpen = listen("doctor://open", () => setDoctorOpen(true));
+    const unlistenUpdate = listen<UpdateInfo>("update://available", (e) => setUpdateInfo(e.payload));
+    void invoke<DoctorReport>("run_audio_doctor")
+      .then(setDoctorReport)
+      .catch(() => {});
     const unlistenMic = listen<boolean>("audio://mic-mute", (e) => {
       if (prevMicMutedRef.current !== null && prevMicMutedRef.current !== e.payload) {
         playMicCue(e.payload);
@@ -172,9 +205,12 @@ function MainMixerApp() {
     });
 
     return () => {
+      void unlistenUpdate.then((u) => u());
       void unlistenMeters.then((u) => u());
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
+      void unlistenDoctor.then((u) => u());
+      void unlistenDoctorOpen.then((u) => u());
       void unlistenMic.then((u) => u());
     };
   }, [loadInitial]);
@@ -417,6 +453,11 @@ function MainMixerApp() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F1") {
+        e.preventDefault();
+        setHelp((h) => (h ? null : { article: null }));
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((o) => !o);
@@ -616,6 +657,12 @@ function MainMixerApp() {
     });
     setConfig(cfg);
     return status;
+  };
+
+  const handleSetCheckUpdates = async (enabled: boolean) => {
+    setConfig((prev) => (prev ? { ...prev, check_updates: enabled } : prev));
+    const cfg = await invoke<AppConfig>("set_check_updates", { enabled });
+    setConfig(cfg);
   };
 
   const handleSaveAutoRestore = async (enabled: boolean) => {
@@ -918,6 +965,34 @@ function MainMixerApp() {
 
   const language = normalizeLang(config?.language);
   const deviceAliases = config?.device_aliases ?? {};
+  const doctorProblemFindings = (doctorReport?.findings ?? []).filter((f) => f.severity === "problem");
+  const doctorBannerFinding = doctorProblemFindings.find((f) => !doctorSeen.includes(f.key)) ?? null;
+  const markDoctorSeen = () => {
+    const next = Array.from(new Set([...doctorSeen, ...doctorProblemFindings.map((f) => f.key)])).slice(-50);
+    localStorage.setItem(DOCTOR_SEEN_KEY, JSON.stringify(next));
+    setDoctorSeen(next);
+  };
+  const openDoctor = () => {
+    markDoctorSeen();
+    setDoctorOpen(true);
+  };
+  /** The guide's "Show me": close help and bring up the part of the window the article is about. */
+  const handleHelpNavigate = (target: HelpTarget) => {
+    setHelp(null);
+    if (target === "settings") {
+      setSettingsOpen(true);
+    } else if (target === "doctor") {
+      openDoctor();
+    } else if (target === "share") {
+      openShare("share");
+    } else {
+      const tab = target.slice("dock:".length) as DockTab;
+      // Hotkeys, rules, MIDI and the matrix exist only in Studio view, and compact view hides the dock.
+      if (simpleMode && tab !== "ducking" && tab !== "eq") toggleSimpleMode();
+      if (compactMode) void handleToggleCompact();
+      setDockFocus((prev) => ({ tab, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  };
   const activeAutoRuleExe =
     config?.auto_scenes?.rules.find((r) => r.id === config?.auto_scenes?.active_rule_id)
       ?.exe_name ?? null;
@@ -950,7 +1025,28 @@ function MainMixerApp() {
         onToggleHud={() => void handleToggleHud()}
         onOpenCommandPalette={() => setPaletteOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
+        doctorProblems={doctorReport?.problems ?? 0}
+        onOpenDoctor={openDoctor}
+        onOpenHelp={() => setHelp({ article: null })}
       />
+
+      {updateInfo && <UpdateBanner language={language} info={updateInfo} onDismiss={() => setUpdateInfo(null)} />}
+
+      {doctorBannerFinding && !doctorOpen && (
+        <div className="bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
+          <span className="min-w-0 break-words">
+            {t(language, "doctorBanner").replace("{title}", doctorText(language, doctorBannerFinding).title)}
+          </span>
+          <span className="flex items-center gap-3 shrink-0">
+            <button type="button" onClick={openDoctor} className="font-semibold underline">
+              {t(language, "doctorOpen")}
+            </button>
+            <button type="button" onClick={markDoctorSeen} className="underline">
+              {language === "ru" ? "Скрыть" : "Dismiss"}
+            </button>
+          </span>
+        </div>
+      )}
 
       {noticeMsg && (
         <div className="bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
@@ -1053,8 +1149,26 @@ function MainMixerApp() {
           onInstallEqApo={handleInstallEqApo}
           onOpenEqApoConfigurator={handleOpenEqApoConfigurator}
           onTestOsd={handleTestOsd}
+          focusTab={dockFocus}
+          onHelp={(tab) => setHelp({ article: DOCK_TAB_ARTICLE[tab] })}
         />
       )}
+
+      <AudioDoctorPanel
+        open={doctorOpen}
+        language={language}
+        report={doctorReport}
+        onReport={setDoctorReport}
+        onClose={() => setDoctorOpen(false)}
+      />
+
+      <HelpPanel
+        open={help !== null}
+        language={language}
+        articleId={help?.article ?? null}
+        onNavigate={handleHelpNavigate}
+        onClose={() => setHelp(null)}
+      />
 
       <SceneShareModal
         open={share !== null}
@@ -1126,6 +1240,9 @@ function MainMixerApp() {
           setSnapshot(snap);
           setConfig(cfg);
         }}
+        checkUpdates={config?.check_updates ?? true}
+        onSetCheckUpdates={handleSetCheckUpdates}
+        onUpdateFound={setUpdateInfo}
       />
 
       <CommandPaletteModal
@@ -1151,6 +1268,7 @@ function MainMixerApp() {
         }}
         onToggleHud={() => void handleToggleHud()}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenHelp={(article) => setHelp({ article })}
       />
 
       {config && (

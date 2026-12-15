@@ -1,3 +1,4 @@
+mod audio_doctor;
 mod audio_engine;
 mod audio_mirror;
 mod auto_scenes;
@@ -16,6 +17,7 @@ mod qrcode;
 mod remote_server;
 mod sidetone;
 mod scene_share;
+mod updater;
 mod volume_journal;
 mod windows_audio_settings;
 
@@ -1482,6 +1484,14 @@ fn build_tray_menu(
     }
 
     let show_item = MenuItemBuilder::with_id("show", if ru { "Показать FlowMix" } else { "Show FlowMix" }).build(app)?;
+    let doctor_label = {
+        let base = if ru { "Починить звук" } else { "Fix My Sound" };
+        match audio_doctor::PROBLEM_COUNT.load(Ordering::Relaxed) {
+            0 => base.to_string(),
+            n => format!("{base} ({n})"),
+        }
+    };
+    let doctor_item = MenuItemBuilder::with_id("doctor", doctor_label).build(app)?;
     let duck_item = CheckMenuItemBuilder::with_id(
         "ducking:toggle",
         if ru { "Auto-Ducking (Приглушение)" } else { "Auto-Ducking" },
@@ -1508,6 +1518,7 @@ fn build_tray_menu(
 
     MenuBuilder::new(app)
         .item(&show_item)
+        .item(&doctor_item)
         .separator()
         .item(&duck_item)
         .item(&unmute_item)
@@ -2036,6 +2047,11 @@ fn acquire_single_instance_or_focus_existing(scene_waiting: bool) -> Option<Sing
 
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// True once `graceful_shutdown` has run (the audio engine is stopped).
+pub(crate) fn shutdown_started() -> bool {
+    SHUTDOWN_STARTED.load(Ordering::Acquire)
+}
+
 /// Stops every subsystem and puts app volumes back (ducking / peak guard / solo), then flushes
 /// the crash journal. Idempotent and callable from any non-async thread: tray Quit,
 /// `RunEvent::Exit`, and Windows logoff / shutdown (`WM_ENDSESSION`).
@@ -2089,6 +2105,27 @@ async fn open_logs_folder() -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Pages the in-app guide may open in the browser: FlowMix's own channel and repository only, so a
+/// link in the webview can never make Windows launch an arbitrary URL or file.
+const HELP_LINK_PREFIXES: [&str; 2] = ["https://t.me/FlowM1x", "https://github.com/rextan181-prog/FlowMix"];
+
+fn is_allowed_help_link(url: &str) -> bool {
+    !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
+        && HELP_LINK_PREFIXES
+            .iter()
+            .any(|p| url == *p || url.starts_with(&format!("{p}/")))
+}
+
+#[tauri::command]
+async fn open_help_link(url: String) -> Result<(), String> {
+    if !is_allowed_help_link(&url) {
+        return Err("This link cannot be opened from FlowMix".to_string());
+    }
+    tokio::task::spawn_blocking(move || eq_apo::shell_execute("open", &url, None, None))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Plain-text diagnostics report that beta testers can paste into a bug report.
@@ -2211,6 +2248,259 @@ async fn disable_windows_ducking() -> Result<String, String> {
         .map(|state| state.as_str().to_string())
 }
 
+/// Sent by the audio engine when Auto-Ducking starts a new conversation.
+#[derive(Debug, serde::Deserialize)]
+struct DuckHint {
+    app_name: String,
+    more: usize,
+    db: f32,
+    trigger_kind: String,
+    trigger_name: String,
+}
+
+/// "Spotify −24 dB: voice in Discord" — answers "what just turned my music down?".
+fn duck_hint_text(hint: &DuckHint, ru: bool) -> String {
+    let apps = if hint.more > 0 {
+        format!("{} +{}", hint.app_name, hint.more)
+    } else {
+        hint.app_name.clone()
+    };
+    let db = format!("−{:.0}", hint.db.abs());
+    let reason = match (hint.trigger_kind.as_str(), ru) {
+        ("mic", true) => "вы говорите".to_string(),
+        ("mic", false) => "you're talking".to_string(),
+        ("device", true) => format!("звук в {}", hint.trigger_name),
+        ("device", false) => format!("sound on {}", hint.trigger_name),
+        (_, true) => format!("говорят в {}", hint.trigger_name),
+        (_, false) => format!("voice in {}", hint.trigger_name),
+    };
+    if ru {
+        format!("{apps} {db} дБ: {reason}")
+    } else {
+        format!("{apps} {db} dB: {reason}")
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct DoctorReport {
+    findings: Vec<audio_doctor::DoctorFinding>,
+    problems: usize,
+    ignored_apps: usize,
+}
+
+/// Runs every Audio Doctor check against fresh state; updates the tray label and tells the UI.
+async fn refresh_doctor(app: &AppHandle, st: &InnerAppState) -> Result<DoctorReport, String> {
+    let snap = st.audio.get_snapshot().await?;
+    let cfg = st.store.lock().config.clone();
+    let eq_enabled = cfg.eq_apo_enabled;
+    let active_out = snap.default_output_id.clone();
+    let (win_ducking, eq_attached) = tokio::task::spawn_blocking(move || {
+        let ducking = windows_audio_settings::communications_ducking().as_str();
+        let attached = if eq_enabled {
+            let dir = eq_apo::default_eq_apo_dir();
+            eq_apo::probe_eq_apo_dir_for_device(&dir, active_out.as_deref()).active_device_apo_enabled
+        } else {
+            None
+        };
+        (ducking, attached)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let findings = audio_doctor::run_checks(&audio_doctor::DoctorInputs {
+        snapshot: &snap,
+        aliases: &cfg.device_aliases,
+        ignored_apps: &cfg.doctor_ignored_apps,
+        windows_ducking: win_ducking,
+        flowmix_ducking_enabled: cfg.ducking.enabled,
+        eq_enabled,
+        eq_device_attached: eq_attached,
+    });
+    let problems = audio_doctor::problem_count(&findings);
+    let previous = audio_doctor::PROBLEM_COUNT.swap(problems, Ordering::Relaxed);
+    if previous != problems {
+        rebuild_tray_menu(app, &cfg, &snap.outputs);
+    }
+    let report = DoctorReport {
+        findings,
+        problems,
+        ignored_apps: cfg.doctor_ignored_apps.len(),
+    };
+    let _ = app.emit("doctor://findings", &report);
+    Ok(report)
+}
+
+#[tauri::command]
+async fn run_audio_doctor(app: AppHandle, state: State<'_, AppState>) -> Result<DoctorReport, String> {
+    let st = state.ready().await?;
+    refresh_doctor(&app, st).await
+}
+
+/// Applies one fix, but only if a fresh check still offers it: a stale card (the user already
+/// fixed it in Windows, the device was unplugged) must not act on old ids.
+#[tauri::command]
+async fn apply_doctor_fix(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    fix: audio_doctor::DoctorFix,
+) -> Result<DoctorReport, String> {
+    use audio_doctor::DoctorFix;
+    let st = state.ready().await?;
+    let current = refresh_doctor(&app, st).await?;
+    if !current.findings.iter().any(|f| f.fix.as_ref() == Some(&fix)) {
+        return Ok(current);
+    }
+    tracing::info!("audio doctor fix: {fix:?}");
+    match &fix {
+        DoctorFix::DisableWindowsDucking => {
+            tokio::task::spawn_blocking(windows_audio_settings::disable_communications_ducking)
+                .await
+                .map_err(|e| e.to_string())??;
+        }
+        DoctorFix::SetDefaultInput { device_id } => {
+            let snap = st.audio.set_default_device(device_id.clone(), DeviceFlow::Capture).await?;
+            let _ = app.emit("audio://sessions", &snap);
+        }
+        DoctorFix::RestoreAppVolume { app_key } => {
+            let snap = st.audio.get_snapshot().await?;
+            if let Some(g) = snap.groups.iter().find(|g| &g.app_key == app_key) {
+                if g.is_muted {
+                    st.audio.set_app_mute(app_key.clone(), false).await?;
+                }
+                if g.volume <= 0.10 {
+                    st.audio.set_app_volume(app_key.clone(), 1.0).await?;
+                }
+            }
+        }
+        DoctorFix::RaiseMaster => {
+            let snap = st.audio.get_snapshot().await?;
+            if snap.master_muted {
+                st.audio.set_master_mute(false).await?;
+            }
+            if snap.master_volume < 0.30 {
+                st.audio.set_master_volume(0.30).await?;
+                st.last_tray_master_pct.store(30, Ordering::Release);
+                sync_tray_tooltip(&app);
+            }
+        }
+        DoctorFix::OpenEqApoConfigurator => {
+            tokio::task::spawn_blocking(eq_apo::open_equalizer_apo_configurator)
+                .await
+                .map_err(|e| e.to_string())??;
+        }
+    }
+    if let Ok(snap) = st.audio.get_snapshot().await {
+        let _ = app.emit("audio://sessions", &snap);
+    }
+    refresh_doctor(&app, st).await
+}
+
+/// Manual "Check for updates": `None` means FlowMix is up to date.
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<Option<updater::UpdateInfo>, String> {
+    updater::check(&app).await
+}
+
+/// "Update now": downloads, verifies and runs the installer; FlowMix exits and the installer
+/// starts the new version.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install(app).await
+}
+
+#[tauri::command]
+async fn set_check_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AppConfig, String> {
+    let st = state.ready().await?;
+    st.store.lock().set_check_updates(enabled)?;
+    let cfg = st.sync_shared_config();
+    let _ = app.emit("config://updated", &cfg);
+    Ok(cfg)
+}
+
+/// Background check, if the user keeps it on: 30 s after start, then once a day (FlowMix often
+/// runs in the tray for weeks). A found update is announced once per version.
+fn spawn_update_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        use std::time::Duration;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let mut announced: Option<String> = None;
+        loop {
+            let enabled = match app.try_state::<AppState>().and_then(|s| s.try_get()) {
+                Some(st) => st.store.lock().config.check_updates,
+                None => false,
+            };
+            if enabled {
+                match updater::check(&app).await {
+                    Ok(Some(info)) if announced.as_deref() != Some(info.version.as_str()) => {
+                        tracing::info!("update available: {}", info.version);
+                        announced = Some(info.version.clone());
+                        let _ = app.emit("update://available", &info);
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::info!("update check skipped: {err}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
+}
+
+/// "Don't remind me" for an app kept quiet on purpose; `None` clears the whole list.
+#[tauri::command]
+async fn set_doctor_app_ignored(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    app_key: Option<String>,
+) -> Result<DoctorReport, String> {
+    let st = state.ready().await?;
+    {
+        let mut store = st.store.lock();
+        let mut list = store.config.doctor_ignored_apps.clone();
+        match app_key {
+            Some(key) if !list.contains(&key) => list.push(key),
+            Some(_) => {}
+            None => list.clear(),
+        }
+        store.set_doctor_ignored_apps(list)?;
+    }
+    let cfg = st.sync_shared_config();
+    let _ = app.emit("config://updated", &cfg);
+    refresh_doctor(&app, st).await
+}
+
+/// Re-checks when devices change (plug, Bluetooth profile switch, new default) and every two
+/// minutes for things Windows does not announce (its ducking setting, Equalizer APO).
+fn spawn_doctor_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        use std::time::{Duration, Instant};
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut last_sig = 0u64;
+        let mut last_run: Option<Instant> = None;
+        loop {
+            let sig = audio_engine::DEVICE_SIGNATURE.load(Ordering::Relaxed);
+            let periodic = last_run.is_none_or(|t| t.elapsed() >= Duration::from_secs(120));
+            if sig != last_sig || periodic {
+                if sig != last_sig && last_run.is_some() {
+                    // A Bluetooth switch arrives as several steps; check once it settled.
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                last_sig = audio_engine::DEVICE_SIGNATURE.load(Ordering::Relaxed);
+                last_run = Some(Instant::now());
+                if let Some(st) = app.try_state::<AppState>().and_then(|s| s.try_get()) {
+                    if let Err(err) = refresh_doctor(&app, &st).await {
+                        tracing::debug!("audio doctor check failed: {err}");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init();
@@ -2222,6 +2512,8 @@ pub fn run() {
 
     let result = tauri::Builder::default()
         .manage(AppState::new())
+        .manage(updater::UpdateState::default())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let app_data_dir = app
                 .path()
@@ -2380,6 +2672,34 @@ pub fn run() {
                 });
             }
 
+            {
+                use tauri::Listener;
+                let app_for_duck = app.handle().clone();
+                app.handle().listen("audio://duck-hint", move |event| {
+                    let Ok(hint) = serde_json::from_str::<DuckHint>(event.payload()) else {
+                        return;
+                    };
+                    let app = app_for_duck.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let Some(st) = app.try_state::<AppState>().and_then(|s| s.try_get()) else {
+                            return;
+                        };
+                        let ru = st.shared_config.lock().language == "ru";
+                        let payload = OsdPayload {
+                            title: if ru { "Авто-приглушение" } else { "Auto-Ducking" }.to_string(),
+                            subtitle: duck_hint_text(&hint, ru),
+                            volume: 0.0,
+                            muted: false,
+                            show_bar: false,
+                            icon_base64: None,
+                            kind: "duck".to_string(),
+                            timestamp_ms: now_epoch_ms(),
+                        };
+                        show_osd_overlay(&app, &st.osd_seq, payload).await;
+                    });
+                });
+            }
+
             let initial_snap = tauri::async_runtime::block_on(audio.get_snapshot()).ok();
             let initial_outputs = initial_snap
                 .as_ref()
@@ -2475,6 +2795,9 @@ pub fn run() {
                     let id = event.id().as_ref().to_string();
                     if id == "show" {
                         show_main_window(app);
+                    } else if id == "doctor" {
+                        show_main_window(app);
+                        let _ = app.emit("doctor://open", ());
                     } else if id == "ducking:toggle" {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
@@ -2567,6 +2890,8 @@ pub fn run() {
             }
 
             apply_hud_window_state(app.handle(), &synced_cfg.hud);
+            spawn_doctor_watcher(app.handle().clone());
+            spawn_update_watcher(app.handle().clone());
 
             // Opening a .flowmix file always shows the window: the import asks for confirmation.
             let start_minimized = !scene_waiting
@@ -2633,6 +2958,10 @@ pub fn run() {
             take_incoming_scene,
             disable_windows_ducking,
             open_logs_folder,
+            open_help_link,
+            check_for_update,
+            install_update,
+            set_check_updates,
             get_diagnostics,
             set_default_device,
             set_app_output_device,
@@ -2669,6 +2998,9 @@ pub fn run() {
             get_eq_apo_status,
             install_eq_apo,
             open_eq_apo_configurator,
+            run_audio_doctor,
+            apply_doctor_fix,
+            set_doctor_app_ignored,
             set_eq_apo_enabled,
             set_profile_eq_preset,
             set_profile_eq_bands,
@@ -2715,6 +3047,45 @@ pub fn run() {
             }
         }),
         Err(err) => write_crash_log_and_alert(&format!("FlowMix failed to start: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod help_link_tests {
+    use super::is_allowed_help_link;
+
+    #[test]
+    fn only_flowmix_pages_open() {
+        assert!(is_allowed_help_link("https://t.me/FlowM1x"));
+        assert!(is_allowed_help_link("https://github.com/rextan181-prog/FlowMix/issues"));
+        assert!(is_allowed_help_link("https://github.com/rextan181-prog/FlowMix/blob/main/docs/guide.ru.md"));
+        assert!(!is_allowed_help_link("https://github.com/rextan181-prog/FlowMixEvil"));
+        assert!(!is_allowed_help_link("https://t.me/FlowM1xx"));
+        assert!(!is_allowed_help_link("https://example.com/https://t.me/FlowM1x"));
+        assert!(!is_allowed_help_link("C:\\Windows\\System32\\calc.exe"));
+        assert!(!is_allowed_help_link("https://t.me/FlowM1x/ \"--x\""));
+    }
+}
+
+#[cfg(test)]
+mod duck_hint_tests {
+    use super::{duck_hint_text, DuckHint};
+
+    fn hint(kind: &str, name: &str, more: usize) -> DuckHint {
+        DuckHint {
+            app_name: "Spotify".into(),
+            more,
+            db: -24.2,
+            trigger_kind: kind.into(),
+            trigger_name: name.into(),
+        }
+    }
+
+    #[test]
+    fn reads_like_a_sentence() {
+        assert_eq!(duck_hint_text(&hint("app", "Discord", 0), true), "Spotify −24 дБ: говорят в Discord");
+        assert_eq!(duck_hint_text(&hint("mic", "", 2), false), "Spotify +2 −24 dB: you're talking");
+        assert_eq!(duck_hint_text(&hint("device", "Speakers", 0), false), "Spotify −24 dB: sound on Speakers");
     }
 }
 

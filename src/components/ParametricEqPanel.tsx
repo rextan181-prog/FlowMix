@@ -16,7 +16,7 @@ import type {
   EqApoStatus,
   EqBandConfig,
 } from "../types/audio";
-import { t } from "../lib/i18n";
+import { t, tr } from "../lib/i18n";
 
 export const DEFAULT_6_BANDS: EqBandConfig[] = [
   { kind: "LSC", freq_hz: 65, gain_db: 0, q: 0.71, enabled: true },
@@ -705,7 +705,7 @@ export function ParametricEqPanel({
           setLocalBands(next);
           commitDebounced(next, autoPreamp, true);
         }}
-        title="Drag points for Freq/Gain · Wheel over point adjusts Q · Double-click resets band"
+        title={tr(language, "Drag a point: frequency and gain · Wheel over a point: Q · Double-click: reset band", "Тяните точку: частота и усиление · Колесо над точкой: добротность Q · Двойной клик: сброс полосы")}
         className="w-full h-[126px] border border-studio-border rounded-sm cursor-crosshair touch-none"
       />
 

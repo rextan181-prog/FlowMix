@@ -10,7 +10,7 @@ import type {
   ToggleDevicesConfig,
 } from "../types/audio";
 import { captureKeyboardEvent } from "../lib/hotkeys";
-import { getDeviceDisplayName, t } from "../lib/i18n";
+import { getDeviceDisplayName, t, tr } from "../lib/i18n";
 
 interface HotkeysPanelProps {
   language: AppLanguage;
@@ -387,7 +387,7 @@ export function HotkeysPanel({
                         type="button"
                         onClick={() => removeBinding(b.id)}
                         className="p-1 text-studio-dim hover:text-studio-danger"
-                        title="Remove hotkey"
+                        title={tr(language, "Remove hotkey", "Удалить хоткей")}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

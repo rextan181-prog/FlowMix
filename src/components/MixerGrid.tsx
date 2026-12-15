@@ -22,7 +22,7 @@ import type {
 } from "../types/audio";
 import { ChannelStrip } from "./ChannelStrip";
 import { BusStrip } from "./BusStrip";
-import { t } from "../lib/i18n";
+import { t, tr } from "../lib/i18n";
 
 interface MixerGridProps {
   language: AppLanguage;
@@ -252,7 +252,7 @@ export function MixerGrid({
           <button
             type="button"
             onClick={() => onToggleHideSystem(!hideSystemApps)}
-            title="Filter out background system/driver services"
+            title={tr(language, "Hide background system and driver services", "Скрыть фоновые службы системы и драйверов")}
             className={`inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors ${
               hideSystemApps
                 ? "bg-studio-active border-studio-accent/60 text-studio-accent"
@@ -514,7 +514,7 @@ export function MixerGrid({
                 <button
                   type="button"
                   onClick={() => scrollRibbonHorizontally(-260)}
-                  aria-label="Scroll Left"
+                  aria-label={tr(language, "Scroll left", "Прокрутить влево")}
                   className="pointer-events-auto ml-0.5 w-5 h-10 rounded-sm bg-studio-strip/95 border border-studio-border text-studio-muted hover:text-studio-accent hover:border-studio-accent flex items-center justify-center shadow-lg"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
@@ -527,7 +527,7 @@ export function MixerGrid({
                 <button
                   type="button"
                   onClick={() => scrollRibbonHorizontally(260)}
-                  aria-label="Scroll Right"
+                  aria-label={tr(language, "Scroll right", "Прокрутить вправо")}
                   className="pointer-events-auto mr-0.5 w-5 h-10 rounded-sm bg-studio-strip/95 border border-studio-border text-studio-muted hover:text-studio-accent hover:border-studio-accent flex items-center justify-center shadow-lg"
                 >
                   <ChevronRight className="w-3.5 h-3.5" />

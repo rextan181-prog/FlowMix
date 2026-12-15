@@ -1,4 +1,6 @@
 import React, { useRef, useState } from "react";
+import type { AppLanguage } from "../types/audio";
+import { tr } from "../lib/i18n";
 
 interface VerticalStudioFaderProps {
   value: number;
@@ -8,7 +10,27 @@ interface VerticalStudioFaderProps {
   compactHeight?: boolean;
   onChange: (vol: number) => void;
   resetValue?: number;
+  /** "app": perceptual app slider (gain = value², see `appVolumeDbString`); "device": endpoint. */
+  scale?: "app" | "device";
+  language?: AppLanguage;
 }
+
+/** dB marks at the slider position where the app's real gain (value²) has that level. */
+const APP_TICKS = [
+  { label: "0", norm: 1.0 },
+  { label: "-6", norm: 10 ** (-6 / 40) },
+  { label: "-12", norm: 10 ** (-12 / 40) },
+  { label: "-24", norm: 10 ** (-24 / 40) },
+  { label: "-∞", norm: 0.0 },
+];
+
+const DEVICE_TICKS = [
+  { label: "0", norm: 1.0 },
+  { label: "-6", norm: 0.875 },
+  { label: "-12", norm: 0.75 },
+  { label: "-24", norm: 0.5 },
+  { label: "-∞", norm: 0.0 },
+];
 
 export function VerticalStudioFader({
   value,
@@ -18,6 +40,8 @@ export function VerticalStudioFader({
   compactHeight = false,
   onChange,
   resetValue = 1.0,
+  scale = "device",
+  language = "en",
 }: VerticalStudioFaderProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -67,21 +91,15 @@ export function VerticalStudioFader({
       }}
       title={
         disabled
-          ? "Channel Locked (unlock to adjust volume)"
-          : "Drag to adjust, wheel to nudge, double-click to reset"
+          ? tr(language, "Channel locked: unlock it to change the volume", "Канал заблокирован: разблокируйте, чтобы менять громкость")
+          : tr(language, "Drag or turn the wheel · Double-click: reset", "Тяните или крутите колесо · Двойной клик: сброс")
       }
       className={`relative w-9 ${compactHeight ? "h-full min-h-[64px] max-h-[116px]" : "h-44"} flex items-center justify-center touch-none ${
         disabled ? "cursor-not-allowed opacity-85" : "cursor-ns-resize"
       }`}
     >
       <div className="absolute inset-y-2 left-0 w-4 pointer-events-none">
-        {[
-          { label: "0", norm: 1.0 },
-          { label: "-6", norm: 0.875 },
-          { label: "-12", norm: 0.75 },
-          { label: "-24", norm: 0.5 },
-          { label: "-∞", norm: 0.0 },
-        ].map((tick) => (
+        {(scale === "app" ? APP_TICKS : DEVICE_TICKS).map((tick) => (
           <div
             key={tick.label}
             style={{ bottom: `${tick.norm * 100}%` }}

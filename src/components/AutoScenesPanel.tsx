@@ -11,7 +11,7 @@ import type {
   ScheduleConfig,
   ScheduleRule,
 } from "../types/audio";
-import { t } from "../lib/i18n";
+import { t, tr } from "../lib/i18n";
 
 interface AutoScenesPanelProps {
   language: AppLanguage;
@@ -208,7 +208,7 @@ export function AutoScenesPanel({
           <button
             type="button"
             onClick={() => void refreshProcesses()}
-            title="Refresh running process list"
+            title={tr(language, "Refresh running process list", "Обновить список процессов")}
             className="p-1 bg-studio-strip border border-studio-border rounded text-studio-muted hover:text-studio-text"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingProcs ? "animate-spin" : ""}`} />
@@ -326,7 +326,7 @@ export function AutoScenesPanel({
                         type="button"
                         onClick={() => deleteRule(r.id)}
                         className="p-1 text-studio-dim hover:text-studio-danger"
-                        title="Delete rule"
+                        title={tr(language, "Delete rule", "Удалить правило")}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

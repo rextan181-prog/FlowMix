@@ -83,6 +83,22 @@ export function linearToDbString(vol: number): string {
   return `${db.toFixed(1)} dB`;
 }
 
+/**
+ * dB of an app channel. App volumes use a perceptual slider: Windows receives `ui²`
+ * (`ui_to_linear` in audio_engine.rs), so the real gain is 20·log10(ui²) = 40·log10(ui).
+ * 35% → −18.2 dB, i.e. "12" in the Windows volume mixer.
+ */
+export function appVolumeDbString(ui: number): string {
+  if (ui <= 0.0005) {
+    return "-INF";
+  }
+  const db = 40 * Math.log10(Math.min(1, ui));
+  if (db >= -0.05) {
+    return "0.0 dB";
+  }
+  return `${db.toFixed(1)} dB`;
+}
+
 export function formatPercent(vol: number): string {
   return `${Math.round(Math.max(0, Math.min(1, vol)) * 100)}%`;
 }

@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v2.1.0 to build the installer on GitHub's servers from that exact commit,
+# Push a tag like v2.2.0 to build the installer on GitHub's servers from that exact commit,
 # attach a build-provenance attestation and publish it as a GitHub Release.
 on:
   push:
@@ -37,8 +37,20 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
+      - name: Updater signing key must be set
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if (-not $env:KEY) { throw "Add the TAURI_SIGNING_PRIVATE_KEY secret: without it FlowMix cannot verify updates" }
+
+      # tauri.release.conf.json turns on the signed updater artifacts (setup.exe + .sig). Local
+      # builds skip it, so they need no private key.
       - name: Build installer
-        run: npm run tauri build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --config src-tauri/tauri.release.conf.json
 
       - name: Collect installer and SHA-256
         id: collect
@@ -49,6 +61,21 @@ jobs:
           Copy-Item $exe.FullName out/
           $hash = (Get-FileHash "out/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
           "$hash  $($exe.Name)" | Out-File -Encoding ascii out/SHA256SUMS.txt
+
+          # latest.json is what installed copies of FlowMix read to find this release.
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $signature = (Get-Content "$($exe.FullName).sig" -Raw).Trim()
+          [ordered]@{
+            version   = $version
+            notes     = "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url       = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($exe.Name)"
+              }
+            }
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM out/latest.json
           "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
           "sha=$hash" >> $env:GITHUB_OUTPUT
 

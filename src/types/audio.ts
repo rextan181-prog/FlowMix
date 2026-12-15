@@ -338,6 +338,40 @@ export interface AppConfig {
   hud?: HudConfig;
   eq_apo_enabled?: boolean;
   safe_new_app_ceiling?: number | null;
+  doctor_ignored_apps?: string[];
+  /** Look for a new release on GitHub at startup and once a day (default on). */
+  check_updates?: boolean;
+}
+
+export type DoctorSeverity = "problem" | "info";
+
+export type DoctorFix =
+  | { kind: "disable_windows_ducking" }
+  | { kind: "set_default_input"; device_id: string }
+  | { kind: "restore_app_volume"; app_key: string }
+  | { kind: "raise_master" }
+  | { kind: "open_eq_apo_configurator" };
+
+export interface DoctorFinding {
+  id:
+    | "master_silent"
+    | "win_comms_ducking"
+    | "bt_hands_free"
+    | "eq_apo_not_attached"
+    | "stuck_app_volume";
+  key: string;
+  severity: DoctorSeverity;
+  subject: string;
+  target: string | null;
+  fix: DoctorFix | null;
+  hint: string | null;
+  ignore_key: string | null;
+}
+
+export interface DoctorReport {
+  findings: DoctorFinding[];
+  problems: number;
+  ignored_apps: number;
 }
 
 export interface OsdPayload {
@@ -349,4 +383,12 @@ export interface OsdPayload {
   icon_base64: string | null;
   kind: string;
   timestamp_ms: number;
+}
+
+/** A newer FlowMix release found on GitHub (`check_for_update`, `update://available`). */
+export interface UpdateInfo {
+  version: string;
+  current_version: string;
+  date: string | null;
+  url: string;
 }

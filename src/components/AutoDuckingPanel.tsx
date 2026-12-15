@@ -11,7 +11,7 @@ import type {
 import { HorizontalStudioFader } from "./StudioFader";
 import { meterStore } from "../lib/meterStore";
 import { captureKeyboardEvent } from "../lib/hotkeys";
-import { getDeviceDisplayName, t } from "../lib/i18n";
+import { getDeviceDisplayName, t, tr } from "../lib/i18n";
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -577,7 +577,7 @@ export function AutoDuckingPanel({
                   onSaveHoldDuck({ enabled: false, modifiers: 0, vk: 0, shortcut_label: "" })
                 }
                 className="p-0.5 text-studio-dim hover:text-studio-danger"
-                title="Clear Hold-to-Duck"
+                title={tr(language, "Clear Hold-to-Duck", "Сбросить клавишу удержания")}
               >
                 <X className="w-3 h-3" />
               </button>

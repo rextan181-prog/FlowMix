@@ -35,10 +35,12 @@ import type {
   RemoteStatus,
   SidetoneConfig,
   SidetoneStatus,
+  UpdateInfo,
 } from "../types/audio";
 import { HorizontalStudioFader } from "./StudioFader";
 import { EqApoActionButtons } from "./ParametricEqPanel";
-import { getDeviceDisplayName, t } from "../lib/i18n";
+import { UpdateSettingsSection } from "./Updates";
+import { getDeviceDisplayName, t, tr } from "../lib/i18n";
 import { CHAT_OR_BROWSER_EXE, EAR_GUARD_CEILING } from "../lib/appClasses";
 
 interface SettingsModalProps {
@@ -79,6 +81,9 @@ interface SettingsModalProps {
   onOpenEqApoConfigurator: () => Promise<EqApoActionResult>;
   onSaveSafeNewAppCeiling: (ceiling: number | null) => Promise<void>;
   onConfigImported: (snap: AudioSnapshot, cfg: AppConfig) => void;
+  checkUpdates: boolean;
+  onSetCheckUpdates: (enabled: boolean) => Promise<void>;
+  onUpdateFound: (info: UpdateInfo) => void;
 }
 
 export function SettingsModal({
@@ -115,6 +120,9 @@ export function SettingsModal({
   onOpenEqApoConfigurator,
   onSaveSafeNewAppCeiling,
   onConfigImported,
+  checkUpdates,
+  onSetCheckUpdates,
+  onUpdateFound,
 }: SettingsModalProps) {
   const [autostart, setAutostart] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -392,6 +400,13 @@ export function SettingsModal({
               />
             </label>
           </section>
+
+          <UpdateSettingsSection
+            language={language}
+            checkUpdates={checkUpdates}
+            onSetCheckUpdates={onSetCheckUpdates}
+            onUpdateFound={onUpdateFound}
+          />
 
           {/* Peak Guard (Anti-Scream Limiter) */}
           {/* Ear Guard = safe start for new apps + peak limiter */}
@@ -1139,7 +1154,7 @@ export function SettingsModal({
                           void commitPrefs(language, localMin, localAliases);
                         }
                       }}
-                      placeholder="Custom alias..."
+                      placeholder={tr(language, "Custom name...", "Своё имя...")}
                       className="w-36 bg-studio-bg border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text focus:outline-none focus:border-studio-accent"
                     />
                     {aliasVal && (
@@ -1151,7 +1166,7 @@ export function SettingsModal({
                           setLocalAliases(next);
                           void commitPrefs(language, localMin, next);
                         }}
-                        title="Clear alias"
+                        title={tr(language, "Clear name", "Убрать имя")}
                         className="p-1 text-studio-dim hover:text-studio-text"
                       >
                         <RotateCcw className="w-3 h-3" />

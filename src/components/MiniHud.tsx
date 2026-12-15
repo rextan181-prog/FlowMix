@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import type { AppConfig, AudioSnapshot, MeterFrame } from "../types/audio";
 import { meterStore } from "../lib/meterStore";
-import { normalizeLang, t } from "../lib/i18n";
+import { normalizeLang, t, tr } from "../lib/i18n";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 
 export function MiniHud() {
@@ -172,7 +172,7 @@ export function MiniHud() {
       {/* Drag Grip */}
       <div
         onMouseDown={(e) => void handleDragStart(e)}
-        title="Drag Mini-HUD"
+        title={tr(lang, "Drag Mini-HUD", "Перетащить мини-HUD")}
         className="w-3.5 h-7 flex items-center justify-center text-studio-muted hover:text-studio-text cursor-grab active:cursor-grabbing shrink-0"
       >
         <GripVertical className="w-3.5 h-3.5" />
@@ -182,7 +182,7 @@ export function MiniHud() {
       <button
         type="button"
         onClick={() => void handleCycleScene()}
-        title="Cycle Active Scene"
+        title={tr(lang, "Next scene", "Следующая сцена")}
         className="h-7 px-1.5 rounded-sm bg-studio-strip border border-studio-border hover:border-studio-accent flex items-center gap-1 min-w-[68px] max-w-[82px] shrink-0 transition-colors"
       >
         <Layers className="w-3 h-3 text-studio-accent shrink-0" />
@@ -240,7 +240,7 @@ export function MiniHud() {
       {/* Master % + Wheel + Mute + Meter */}
       <div
         onWheel={handleMasterWheel}
-        title="Click: Mute Master · Scroll: Adjust Volume"
+        title={tr(lang, "Click: mute master · Wheel: volume", "Клик: мут мастера · Колесо: громкость")}
         className="flex-1 min-w-0 h-7 px-1.5 rounded-sm bg-studio-strip border border-studio-border flex items-center gap-1 overflow-hidden"
       >
         <button

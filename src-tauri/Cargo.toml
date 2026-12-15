@@ -1,6 +1,6 @@
 [package]
 name = "flowmix"
-version = "2.1.0"
+version = "2.2.0"
 description = "FlowMix — Professional Windows Audio Mixer, Router, Auto-Ducking & OSD Utility"
 authors = ["FlowMix"]
 license = "GPL-3.0-or-later"
@@ -25,6 +25,7 @@ parking_lot = "0.12"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 tracing-appender = "0.2"
+tauri-plugin-updater = "2"
 
 [dependencies.windows]
 version = "0.62"

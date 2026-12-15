@@ -13,7 +13,7 @@ import type {
   MidiDeviceInfo,
   MidiKind,
 } from "../types/audio";
-import { t } from "../lib/i18n";
+import { t, tr } from "../lib/i18n";
 
 interface MidiPanelProps {
   language: AppLanguage;
@@ -236,7 +236,7 @@ export function MidiPanel({
             <button
               type="button"
               onClick={() => void refreshDevices()}
-              title="Rescan Windows MIDI devices"
+              title={tr(language, "Rescan MIDI devices", "Найти MIDI-устройства заново")}
               className="text-studio-muted hover:text-studio-text ml-1"
             >
               <RefreshCw className="w-3 h-3" />

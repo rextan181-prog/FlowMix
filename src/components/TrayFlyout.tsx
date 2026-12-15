@@ -21,6 +21,7 @@ import {
   getShortDeviceDisplayName,
   normalizeLang,
   t,
+  tr,
 } from "../lib/i18n";
 import { HorizontalStudioFader } from "./StudioFader";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
@@ -211,7 +212,7 @@ export function TrayFlyout() {
           <button
             type="button"
             onClick={() => void handleToggleDucking()}
-            title="Toggle Auto-Ducking"
+            title={tr(language, "Toggle Auto-Ducking", "Вкл/выкл Auto-Ducking")}
             className={`px-1.5 py-1 rounded text-[9px] mono-num font-semibold border transition-colors ${
               duckEnabled
                 ? "bg-studio-green/15 border-studio-green text-studio-green"
@@ -258,7 +259,7 @@ export function TrayFlyout() {
             <select
               value={snapshot?.default_output_id ?? ""}
               onChange={(e) => void handleSelectOutput(e.target.value)}
-              aria-label="Tray Output Selector"
+              aria-label={tr(language, "Output device", "Устройство вывода")}
               className="bg-transparent text-xs text-studio-text focus:outline-none w-full truncate cursor-pointer"
             >
               {outputs.length === 0 && <option value="">No outputs</option>}
