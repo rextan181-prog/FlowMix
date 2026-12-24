@@ -2,9 +2,11 @@ mod audio_doctor;
 mod audio_engine;
 mod audio_mirror;
 mod auto_scenes;
+mod autoeq;
 mod autostart;
 mod ducking_engine;
 mod eq_apo;
+mod eq_sync;
 mod file_dialog;
 mod hotkeys;
 mod icon_extractor;
@@ -13,17 +15,21 @@ mod midi_engine;
 mod models;
 mod peak_guard;
 mod profiles;
+mod profile_switch;
 mod qrcode;
 mod remote_server;
 mod sidetone;
 mod scene_share;
 mod updater;
+mod tray_menu_gate;
+mod webview_guard;
 mod volume_journal;
 mod windows_audio_settings;
 
 use audio_engine::{spawn_audio_engine, AudioHandle, AudioProbeReport, ComHealthReport};
 use audio_mirror::{spawn_audio_mirror, AudioMirrorHandle};
 use auto_scenes::{list_user_processes, spawn_auto_scene_watcher, AutoSceneHandle};
+use eq_sync::Change as EqChange;
 use hotkeys::{show_osd_overlay, spawn_hotkey_manager, HotkeyHandle};
 use midi_engine::{list_midi_input_devices, spawn_midi_engine, MidiHandle};
 use models::{
@@ -54,6 +60,8 @@ struct InnerAppState {
     mirror: AudioMirrorHandle,
     sidetone: SidetoneHandle,
     store: Arc<Mutex<ProfileStore>>,
+    eq: tokio::sync::Mutex<eq_sync::Runtime>,
+    profile_switch: profile_switch::Coordinator,
     shared_config: Arc<Mutex<AppConfig>>,
     osd_seq: Arc<AtomicU64>,
     flyout_last_hidden_ms: Arc<AtomicU64>,
@@ -65,6 +73,7 @@ struct InnerAppState {
 impl InnerAppState {
     fn sync_shared_config(&self) -> AppConfig {
         let mut cfg = self.store.lock().config.clone();
+        cfg.app_meter_config_generation = self.audio.app_meter_config_generation(&cfg.ducking);
         let errors = self.hotkeys.get_registration_errors();
         for hk in &mut cfg.hotkeys {
             hk.registration_error = errors.get(&hk.id).cloned().flatten();
@@ -549,22 +558,14 @@ async fn set_sidetone_config(
 }
 
 #[tauri::command]
-async fn get_eq_apo_status(state: State<'_, AppState>) -> Result<EqApoStatus, String> {
-    let active_out = if let Ok(st) = state.ready().await {
-        st.audio
-            .get_snapshot()
-            .await
-            .ok()
-            .and_then(|s| s.default_output_id)
-    } else {
-        None
-    };
-    tokio::task::spawn_blocking(move || {
-        let dir = eq_apo::default_eq_apo_dir();
-        eq_apo::probe_eq_apo_dir_for_device(&dir, active_out.as_deref())
-    })
-    .await
-    .map_err(|e| e.to_string())
+async fn get_eq_apo_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    resync: Option<bool>,
+) -> Result<EqApoStatus, String> {
+    let st = state.ready().await?;
+    let change = if resync == Some(true) { EqChange::Sync } else { EqChange::Probe };
+    eq_sync::run(&app, st, change).await
 }
 
 #[tauri::command]
@@ -581,37 +582,15 @@ async fn open_eq_apo_configurator() -> Result<eq_apo::EqApoActionResult, String>
         .map_err(|e| e.to_string())?
 }
 
-/// Writes (or clears) the managed EQ block for write generation `generation` and returns the
-/// probed status. A write failure is surfaced in `status.error` instead of being swallowed, so the
-/// UI never claims an EQ is active when Equalizer APO's config could not be written.
-fn write_eq_and_probe(
-    generation: Option<u64>,
-    preset: Option<String>,
-    bands: Vec<EqBandConfig>,
-    auto_preamp: bool,
-    active_out: Option<String>,
-) -> EqApoStatus {
-    let dir = eq_apo::default_eq_apo_dir();
-    if let Some(gen) = generation {
-        match eq_apo::apply_profile_if_latest(
-            gen,
-            &dir,
-            preset.as_deref(),
-            &bands,
-            auto_preamp,
-            active_out.as_deref(),
-        ) {
-            Ok(Some(status)) => return status,
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!("Equalizer APO write failed: {err}");
-                let mut status = eq_apo::probe_eq_apo_dir_for_device(&dir, active_out.as_deref());
-                status.error = Some(err);
-                return status;
-            }
-        }
-    }
-    eq_apo::probe_eq_apo_dir_for_device(&dir, active_out.as_deref())
+#[tauri::command]
+async fn set_headphone_eq(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    action: eq_sync::HeadphoneAction,
+) -> Result<(AppConfig, EqApoStatus), String> {
+    let st = state.ready().await?;
+    eq_sync::edit(&app, st, EqChange::Headphones(device_id, action)).await
 }
 
 #[tauri::command]
@@ -621,36 +600,7 @@ async fn set_eq_apo_enabled(
     enabled: bool,
 ) -> Result<(AppConfig, EqApoStatus), String> {
     let st = state.ready().await?;
-    let active_out = st
-        .audio
-        .get_snapshot()
-        .await
-        .ok()
-        .and_then(|s| s.default_output_id);
-    let (generation, active_preset, eq_bands, auto_preamp) = {
-        let mut store = st.store.lock();
-        store.set_eq_apo_enabled(enabled)?;
-        let (preset, bands, pre) = if enabled {
-            store
-                .config
-                .active_profile_id
-                .as_ref()
-                .and_then(|aid| store.config.profiles.iter().find(|p| &p.id == aid))
-                .map(|p| (p.eq_apo_preset.clone(), p.eq_bands.clone(), p.eq_auto_preamp))
-                .unwrap_or((None, Vec::new(), true))
-        } else {
-            (None, Vec::new(), true)
-        };
-        (eq_apo::next_write_generation(), preset, bands, pre)
-    };
-    let status = tokio::task::spawn_blocking(move || {
-        write_eq_and_probe(Some(generation), active_preset, eq_bands, auto_preamp, active_out)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let cfg = st.sync_shared_config();
-    let _ = app.emit("config://updated", &cfg);
-    Ok((cfg, status))
+    eq_sync::edit(&app, st, EqChange::Master(enabled)).await
 }
 
 #[tauri::command]
@@ -661,35 +611,7 @@ async fn set_profile_eq_preset(
     preset: Option<String>,
 ) -> Result<(AppConfig, EqApoStatus), String> {
     let st = state.ready().await?;
-    let active_out = st
-        .audio
-        .get_snapshot()
-        .await
-        .ok()
-        .and_then(|s| s.default_output_id);
-    let (generation, clean_preset, eq_bands, auto_preamp) = {
-        let mut store = st.store.lock();
-        store.set_profile_eq_preset(&profile_id, preset)?;
-        let (clean, bands, pre) = store
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .map(|p| (p.eq_apo_preset.clone(), p.eq_bands.clone(), p.eq_auto_preamp))
-            .unwrap_or((None, Vec::new(), true));
-        let active = store.config.active_profile_id.as_deref() == Some(profile_id.as_str());
-        let generation =
-            (active && store.config.eq_apo_enabled).then(eq_apo::next_write_generation);
-        (generation, clean, bands, pre)
-    };
-    let status = tokio::task::spawn_blocking(move || {
-        write_eq_and_probe(generation, clean_preset, eq_bands, auto_preamp, active_out)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let cfg = st.sync_shared_config();
-    let _ = app.emit("config://updated", &cfg);
-    Ok((cfg, status))
+    eq_sync::edit(&app, st, EqChange::Preset(profile_id, preset)).await
 }
 
 #[tauri::command]
@@ -701,33 +623,7 @@ async fn set_profile_eq_bands(
     eq_auto_preamp: bool,
 ) -> Result<(AppConfig, EqApoStatus), String> {
     let st = state.ready().await?;
-    let active_out = st
-        .audio
-        .get_snapshot()
-        .await
-        .ok()
-        .and_then(|s| s.default_output_id);
-    let (generation, clean_preset, saved_bands, saved_preamp) = {
-        let mut store = st.store.lock();
-        let updated = store.set_profile_eq_bands(&profile_id, eq_bands, eq_auto_preamp)?;
-        let active = store.config.active_profile_id.as_deref() == Some(profile_id.as_str());
-        let generation =
-            (active && store.config.eq_apo_enabled).then(eq_apo::next_write_generation);
-        (
-            generation,
-            updated.eq_apo_preset,
-            updated.eq_bands,
-            updated.eq_auto_preamp,
-        )
-    };
-    let status = tokio::task::spawn_blocking(move || {
-        write_eq_and_probe(generation, clean_preset, saved_bands, saved_preamp, active_out)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    let cfg = st.sync_shared_config();
-    let _ = app.emit("config://updated", &cfg);
-    Ok((cfg, status))
+    eq_sync::edit(&app, st, EqChange::Bands(profile_id, eq_bands, eq_auto_preamp)).await
 }
 
 #[tauri::command]
@@ -756,6 +652,13 @@ async fn set_hud_config(
     let st = state.ready().await?;
     let next_hud = {
         let mut store = st.store.lock();
+        // The position belongs to the window (saved when it is dragged). A window's copy of the
+        // config can be older than the last drag, and must not move the HUD back.
+        let hud = HudConfig {
+            x: store.config.hud.x,
+            y: store.config.hud.y,
+            ..hud
+        };
         store.set_hud(hud)?;
         store.config.hud.clone()
     };
@@ -859,6 +762,7 @@ async fn set_schedule_config(
     schedule: ScheduleConfig,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     {
         let mut store = st.store.lock();
         store.set_schedule(schedule)?;
@@ -1006,19 +910,69 @@ async fn hide_flyout(app: AppHandle) -> Result<(), String> {
 async fn set_ducking_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: DuckingConfig,
+    mut config: DuckingConfig,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
-    st.audio.set_ducking_config(config.clone()).await?;
-    {
-        let mut store = st.store.lock();
-        store.set_ducking(config)?;
+    // Serialize with profile activation and tray edits. Persist opt-in
+    // before ever starting the selected application measurement.
+    let _serial = st.profile_switch.serial.lock().await;
+    let previous = st.store.lock().config.ducking.clone();
+    config.restrict_consent(&previous);
+    st.store.lock().set_ducking(config.clone())?;
+    if let Err(err) = st.audio.set_ducking_config(config).await {
+        st.store.lock().set_ducking(previous).map_err(|rollback| format!("{err}; settings rollback failed: {rollback}"))?;
+        return Err(err);
     }
     let cfg = st.sync_shared_config();
     if let Ok(snap) = st.audio.get_snapshot().await {
         rebuild_tray_menu(&app, &cfg, &snap.outputs);
     }
     let _ = app.emit("config://updated", &cfg);
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn set_isolated_app_meter(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_app_key: String,
+    expected_config_generation: String,
+    enabled: bool,
+) -> Result<AppConfig,String> {
+    let st = state.ready().await?;
+    let _serial = st.profile_switch.serial.lock().await;
+    let previous = st.store.lock().config.ducking.clone();
+    if shutdown_started() || previous.trigger_app_key != expected_app_key
+        || st.audio.app_meter_config_generation(&previous).as_deref() != Some(expected_config_generation.as_str())
+        || !previous.has_app_source() || (enabled && !previous.enabled) {
+        return Err("The selected app meter context changed; reselect and confirm again".into());
+    }
+    let mut next=previous.clone();
+    next.isolated_app_meter=enabled;
+    if !enabled {
+        // Stop measurement before any fallible disk operation. Revocation
+        // is not rolled back even if saving is impossible this session.
+        let stopped = st.audio.set_ducking_config(next).await;
+        let saved = st.store.lock().revoke_isolated_app_meter();
+        let cfg = st.sync_shared_config();
+        let _ = app.emit("config://updated",&cfg);
+        if let Err(err) = stopped {
+            return Err(format!("Could not confirm app measurement stopped: {err}. Close FlowMix to stop measurement.{}",
+                if saved.is_err() { " The permission change could not be saved; retry before restarting." } else { " Permission was revoked in settings." }));
+        }
+        if let Err(err) = saved {
+            return Err(format!("App measurement stopped for this session, but permission revocation could not be saved: {err}. Retry saving settings before restarting FlowMix; the old permission may still be on disk."));
+        }
+        return Ok(cfg);
+    }
+    // Granting, unlike revoking, is never allowed before durable persistence.
+    st.store.lock().set_ducking(next.clone())?;
+    if let Err(err) = st.audio.set_ducking_config(next).await {
+        st.store.lock().set_ducking(previous).map_err(|rollback| format!("{err}; settings rollback failed: {rollback}"))?;
+        return Err(err);
+    }
+    let cfg=st.sync_shared_config();
+    let _=app.emit("config://updated",&cfg);
     Ok(cfg)
 }
 
@@ -1068,48 +1022,100 @@ async fn apply_profile_manually(
     st: &InnerAppState,
     profile_id: &str,
 ) -> Result<(AudioSnapshot, AppConfig), String> {
-    let profile = {
-        let mut store = st.store.lock();
-        let found = store
-            .config
-            .profiles
-            .iter()
-            .find(|p| p.id == profile_id)
-            .cloned()
-            .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
-        store.config.active_profile_id = Some(found.id.clone());
-        store.config.ducking = found.ducking.clone();
-        store.config.auto_scenes.active_rule_id = None;
-        store.save()?;
-        found
-    };
-
-    st.auto_scenes.notify_manual_profile_switch();
-    let snap = st.audio.apply_profile(profile.clone()).await?;
-    let cfg = st.sync_shared_config();
-    sync_eq_apo_for_profile(&cfg, &profile).await;
-    st.last_tray_master_pct.store(
-        (snap.master_volume.clamp(0.0, 1.0) * 100.0).round() as u32,
-        Ordering::Release,
-    );
-    rebuild_tray_menu(app, &cfg, &snap.outputs);
-    let _ = app.emit("audio://sessions", &snap);
-    let _ = app.emit("config://updated", &cfg);
-    Ok((snap, cfg))
+    profile_switch::manual(app, st, profile_id).await
 }
 
 #[tauri::command]
 async fn set_auto_scenes(
+    app: AppHandle,
     state: State<'_, AppState>,
     auto_scenes: AutoSceneConfig,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     {
         let mut store = st.store.lock();
         store.set_auto_scenes(auto_scenes)?;
     }
     let cfg = st.sync_shared_config();
     st.auto_scenes.wake();
+    let _ = app.emit("config://updated", &cfg);
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn get_game_mode_status(state: State<'_, AppState>) -> Result<models::GameModeStatus, String> {
+    let st = state.ready().await?;
+    if st.profile_switch.recovery_pending() {
+        let mut status = st.auto_scenes.game_status();
+        status.reason = "recovery_pending".into();
+        return Ok(status);
+    }
+    Ok(st.auto_scenes.game_status())
+}
+
+#[tauri::command]
+async fn get_profile_route_status(state: State<'_, AppState>) -> Result<Vec<audio_engine::ProfileRouteStatus>, String> {
+    state.ready().await?.audio.get_profile_route_status().await
+}
+
+#[tauri::command]
+async fn dismiss_game_candidate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    process: models::GameProcessStatus,
+) -> Result<models::GameModeStatus, String> {
+    let st = state.ready().await?;
+    auto_scenes::dismiss_game(&app, st, process).await
+}
+
+#[tauri::command]
+async fn set_profile_app_route(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    app_key: String,
+    output_device_id: Option<String>,
+    remember: bool,
+) -> Result<AppConfig, String> {
+    let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
+    {
+        let mut store = st.store.lock();
+        store.set_profile_app_route(&profile_id, &app_key, output_device_id, remember)?;
+    }
+    let cfg = st.sync_shared_config();
+    let _ = app.emit("config://updated", &cfg);
+    if cfg.active_profile_id.as_deref() == Some(profile_id.as_str()) {
+        let live_profile = if cfg.temporary_profile_recovery.is_some() {
+            st.audio.get_snapshot().await.ok().and_then(|snap| snap.active_profile_id)
+        } else { None };
+        let game_active = st.auto_scenes.game_status().phase == "active";
+        let Some(mode) = profile_switch::route_edit_mode(
+            &cfg, game_active, st.profile_switch.recovery_pending(), live_profile.as_deref(),
+        ) else {
+            return Err("Route preference saved. Choose a profile explicitly before changing uncertain temporary routes.".into());
+        };
+        profile_switch::refresh_routes_locked(st, mode).await?;
+    }
+    Ok(cfg)
+}
+
+#[tauri::command]
+async fn set_profile_fallback_output(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    output_device_id: Option<String>,
+) -> Result<AppConfig, String> {
+    let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
+    {
+        let mut store = st.store.lock();
+        store.set_profile_fallback_output(&profile_id, output_device_id)?;
+    }
+    let cfg = st.sync_shared_config();
+    let _ = app.emit("config://updated", &cfg);
     Ok(cfg)
 }
 
@@ -1160,11 +1166,14 @@ async fn create_profile(
     name: String,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     let snap = st.audio.get_snapshot().await?;
     let profile = {
         let mut store = st.store.lock();
         store.create_profile_from_snapshot(name, &snap)?
     };
+    st.auto_scenes.notify_manual_profile_switch();
+    st.auto_scenes.emit_game_status(&app);
     st.audio
         .set_active_profile_id(Some(profile.id.clone()))
         .await;
@@ -1177,6 +1186,9 @@ async fn create_profile(
                 .collect(),
         )
         .await;
+    profile_switch::refresh_routes_locked(st, audio_engine::ProfileRouteMode::Permanent).await?;
+    profile_switch::clear_recovery_locked(st)?;
+    eq_sync::sync(&app).await;
     let cfg = st.sync_shared_config();
     rebuild_tray_menu(&app, &cfg, &snap.outputs);
     Ok(cfg)
@@ -1188,6 +1200,7 @@ async fn save_active_profile(
     state: State<'_, AppState>,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     let snap = st.audio.get_snapshot().await?;
     {
         let mut store = st.store.lock();
@@ -1221,11 +1234,19 @@ async fn delete_profile(
     profile_id: String,
 ) -> Result<AppConfig, String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     let snap = st.audio.get_snapshot().await?;
-    {
+    let selected_changed = {
         let mut store = st.store.lock();
+        let before = store.config.active_profile_id.clone();
         store.delete_profile(&profile_id)?;
+        before != store.config.active_profile_id
+    };
+    if selected_changed {
+        st.auto_scenes.notify_manual_profile_switch();
+        st.auto_scenes.emit_game_status(&app);
     }
+    st.auto_scenes.wake();
     let (next_id, next_keys) = {
         let s = st.store.lock();
         let aid = s.config.active_profile_id.clone();
@@ -1238,6 +1259,11 @@ async fn delete_profile(
     };
     st.audio.set_active_profile_id(next_id).await;
     st.audio.set_active_profile_app_keys(next_keys).await;
+    if selected_changed && !st.profile_switch.recovery_pending() {
+        profile_switch::refresh_routes_locked(st, audio_engine::ProfileRouteMode::Permanent).await?;
+        profile_switch::clear_recovery_locked(st)?;
+    }
+    eq_sync::sync(&app).await;
     let cfg = st.sync_shared_config();
     rebuild_tray_menu(&app, &cfg, &snap.outputs);
     Ok(cfg)
@@ -1356,11 +1382,14 @@ async fn import_config_json(
     raw_json: String,
 ) -> Result<(AudioSnapshot, AppConfig), String> {
     let st = state.ready().await?;
+    let _guard = st.profile_switch.serial.lock().await;
     let next_cfg = {
         let mut store = st.store.lock();
         store.import_json(&raw_json)?;
         store.config.clone()
     };
+    st.auto_scenes.notify_manual_profile_switch();
+    st.auto_scenes.emit_game_status(&app);
     let hidden_keys: Vec<String> = next_cfg
         .hidden_apps
         .iter()
@@ -1379,7 +1408,13 @@ async fn import_config_json(
         .and_then(|aid| next_cfg.profiles.iter().find(|p| &p.id == aid))
         .map(|p| p.app_settings.iter().map(|s| s.app_key.clone()).collect())
         .unwrap_or_default();
+    st.audio.set_active_profile_id(next_cfg.active_profile_id.clone()).await;
     st.audio.set_active_profile_app_keys(active_keys).await;
+    if !st.profile_switch.recovery_pending() {
+        profile_switch::refresh_routes_locked(st, audio_engine::ProfileRouteMode::Permanent).await?;
+        profile_switch::clear_recovery_locked(st)?;
+    }
+    eq_sync::run(&app, st, EqChange::ResetComparison).await?;
     st.remote.reload_config(next_cfg.remote.clone());
     st.mirror.reload(next_cfg.mirror.clone());
     st.sidetone.reload(next_cfg.sidetone.clone());
@@ -1532,37 +1567,226 @@ fn build_tray_menu(
         .build()
 }
 
+/// One tray command, from the native menu or FlowMix's own tray menu window: show, doctor,
+/// ducking:toggle, hud:toggle, hud:clickthrough, unmute_all, quit, profile:<id>, output:<id>.
+fn handle_tray_menu_id(app: &AppHandle, id: &str) {
+    let id = id.to_string();
+    if id == "show" {
+        show_main_window(app);
+    } else if id == "doctor" {
+        show_main_window(app);
+        let _ = app.emit("doctor://open", ());
+    } else if id == "ducking:toggle" {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(state_holder) = app_handle.try_state::<AppState>() {
+                if let Some(st) = state_holder.try_get() {
+                    let _serial = st.profile_switch.serial.lock().await;
+                    let previous = st.store.lock().config.ducking.clone();
+                    let mut next = previous.clone();
+                    next.enabled = !next.enabled;
+                    if st.store.lock().set_ducking(next.clone()).is_err() { return; }
+                    if st.audio.set_ducking_config(next).await.is_err() {
+                        let _ = st.store.lock().set_ducking(previous);
+                        return;
+                    }
+                    let cfg = st.sync_shared_config();
+                    if let Ok(snap) = st.audio.get_snapshot().await {
+                        rebuild_tray_menu(&app_handle, &cfg, &snap.outputs);
+                        let _ = app_handle.emit("audio://sessions", &snap);
+                    }
+                    let _ = app_handle.emit("config://updated", &cfg);
+                }
+            }
+        });
+    } else if id == "hud:toggle" || id == "hud:clickthrough" {
+        let toggle_ct = id == "hud:clickthrough";
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            update_hud_config(&app_handle, |hud| {
+                if toggle_ct {
+                    hud.click_through = !hud.click_through;
+                } else {
+                    hud.enabled = !hud.enabled;
+                }
+            })
+            .await;
+        });
+    } else if id == "unmute_all" {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(state_holder) = app_handle.try_state::<AppState>() {
+                if let Some(st) = state_holder.try_get() {
+                    if let Ok(snap) = st.audio.unmute_all_apps().await {
+                        let _ = app_handle.emit("audio://sessions", &snap);
+                    }
+                }
+            }
+        });
+    } else if id == "quit" {
+        graceful_shutdown(app, "tray quit");
+        app.exit(0);
+    } else if let Some(profile_id) = id.strip_prefix("profile:") {
+        let profile_id = profile_id.to_string();
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(st) =
+                app_handle.try_state::<AppState>().and_then(|s| s.try_get())
+            {
+                if let Err(err) =
+                    apply_profile_manually(&app_handle, &st, &profile_id).await
+                {
+                    tracing::warn!("tray profile switch failed: {err}");
+                }
+            }
+        });
+    } else if let Some(dev_id) = id.strip_prefix("output:") {
+        let dev_id = dev_id.to_string();
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Some(state_holder) = app_handle.try_state::<AppState>() {
+                if let Some(st) = state_holder.try_get() {
+                    if let Ok(snap) = st
+                        .audio
+                        .set_default_device(dev_id, DeviceFlow::Render)
+                        .await
+                    {
+                        let cfg = st.sync_shared_config();
+                        rebuild_tray_menu(&app_handle, &cfg, &snap.outputs);
+                        let _ = app_handle.emit("audio://sessions", &snap);
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub(crate) fn rebuild_tray_menu(app: &AppHandle, cfg: &AppConfig, outputs: &[AudioDevice]) {
-    if let Some(tray) = app.tray_by_id("flowmix-tray") {
-        if let Ok(menu) = build_tray_menu(app, cfg, outputs) {
-            let _ = tray.set_menu(Some(menu));
+    if let Ok(menu) = build_tray_menu(app, cfg, outputs) {
+        *NATIVE_TRAY_MENU.lock() = Some(menu.clone());
+        if TRAY_MENU_GATE.lock().fallback() {
+            if let Some(tray) = app.tray_by_id("flowmix-tray") {
+                let _ = tray.set_menu(Some(menu));
+            }
         }
     }
     sync_tray_tooltip(app);
 }
 
-pub(crate) async fn sync_eq_apo_for_profile(cfg: &AppConfig, profile: &AudioProfile) {
-    if !cfg.eq_apo_enabled {
-        return;
+// --- FlowMix's own tray menu ------------------------------------------------------------------
+//
+// Right-click on the tray icon opens the "traymenu" window (styled like the rest of FlowMix)
+// instead of the Windows menu. The window must answer `traymenu://open` with `tray_menu_ready`;
+// if it does not (its WebView is gone, as after the 2.2.0 black-window bug, or still starting),
+// fall back to the Windows menu for the rest of this process. A late mount or ACK must
+// never detach the native menu while Windows is displaying it. Quit always remains reachable.
+
+const TRAY_MENU_WIDTH: f64 = 232.0;
+static NATIVE_TRAY_MENU: Mutex<Option<Menu<tauri::Wry>>> = parking_lot::const_mutex(None);
+static TRAY_MENU_GATE: Mutex<tray_menu_gate::Gate> = parking_lot::const_mutex(tray_menu_gate::Gate::new());
+
+#[derive(Clone, serde::Serialize)]
+struct TrayMenuOpen {
+    seq: u64,
+    problems: usize,
+}
+
+fn open_tray_menu(app: &AppHandle, anchor: tauri::PhysicalPosition<f64>) {
+    let app = app.clone();
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(seq) = TRAY_MENU_GATE.lock().begin((anchor.x, anchor.y)) else {
+            return; // Windows owns the menu for the rest of this process.
+        };
+        hide_flyout_window(&ui);
+        let _ = ui.emit_to(
+            "traymenu", "traymenu://open",
+            TrayMenuOpen { seq, problems: audio_doctor::PROBLEM_COUNT.load(Ordering::Relaxed) },
+        );
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let app = ui.clone();
+            let _ = ui.run_on_main_thread(move || {
+                if !TRAY_MENU_GATE.lock().expire(seq) { return; }
+                tracing::warn!("tray menu window did not answer; using Windows menu until restart");
+                hide_tray_menu_window(&app);
+                let menu = NATIVE_TRAY_MENU.lock().clone();
+                if let Some(menu) = menu {
+                    if let Some(tray) = app.tray_by_id("flowmix-tray") {
+                        let _ = tray.set_menu(Some(menu.clone()));
+                    }
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.popup_menu(&menu);
+                    }
+                }
+            });
+        });
+    });
+}
+
+fn hide_tray_menu_window(app: &AppHandle) {
+    TRAY_MENU_GATE.lock().hide_visible();
+    if let Some(win) = app.get_webview_window("traymenu") {
+        let _ = win.hide();
     }
-    let preset = profile.eq_apo_preset.clone();
-    let bands = profile.eq_bands.clone();
-    let auto_preamp = profile.eq_auto_preamp;
-    let generation = eq_apo::next_write_generation();
-    let _ = tokio::task::spawn_blocking(move || {
-        let dir = eq_apo::default_eq_apo_dir();
-        if let Err(err) = eq_apo::apply_profile_if_latest(
-            generation,
-            &dir,
-            preset.as_deref(),
-            &bands,
-            auto_preamp,
-            None,
-        ) {
-            tracing::warn!("Equalizer APO write on profile switch failed: {err}");
+}
+
+/// Places the menu (`height` in logical px, as rendered) next to the tray click and shows it.
+fn show_tray_menu_window(app: &AppHandle, anchor: Option<(f64, f64)>, height: f64) {
+    let Some(win) = app.get_webview_window("traymenu") else {
+        return;
+    };
+    let monitor = anchor
+        .and_then(|(x, y)| app.monitor_from_point(x, y).ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let scale = monitor.scale_factor().max(0.5);
+        let pos = monitor.position();
+        let size = monitor.size();
+        let mon_rect = (pos.x, pos.y, pos.x + size.width as i32, pos.y + size.height as i32);
+        let wa = monitor.work_area();
+        let work_rect = (
+            wa.position.x,
+            wa.position.y,
+            wa.position.x + wa.size.width as i32,
+            wa.position.y + wa.size.height as i32,
+        );
+        let max_h = (wa.size.height as f64 / scale - 16.0).max(120.0);
+        let px = (
+            (TRAY_MENU_WIDTH * scale).round() as i32,
+            (height.clamp(60.0, max_h) * scale).round() as i32,
+        );
+        let anchor_px = anchor.map(|(x, y)| (x.round() as i32, y.round() as i32));
+        let margin = (8.0 * scale).round() as i32;
+        let (x, y) = flyout_origin(mon_rect, work_rect, anchor_px, px, margin);
+        let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = win.set_size(tauri::PhysicalSize::new(px.0 as u32, px.1 as u32));
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+/// The menu window rendered its content for seq. Resize only the current menu.
+#[tauri::command]
+fn tray_menu_ready(app: AppHandle, seq: u64, height: f64) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let anchor = TRAY_MENU_GATE.lock().acknowledge(seq);
+        if let Some(anchor) = anchor {
+            show_tray_menu_window(&ui, Some(anchor), height);
         }
-    })
-    .await;
+    });
+}
+
+/// A click must belong to the currently visible menu, not a stale React response.
+#[tauri::command]
+fn tray_menu_action(app: AppHandle, seq: u64, id: String) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !TRAY_MENU_GATE.lock().dismiss(seq) { return; }
+        hide_tray_menu_window(&ui);
+        if id != "close" { handle_tray_menu_id(&ui, &id); }
+    });
 }
 
 /// Changes the Mini-HUD config from outside the UI (tray), applies it and keeps every view in sync.
@@ -1603,10 +1827,114 @@ pub(crate) fn on_display_change(app: &AppHandle) {
     });
 }
 
+static HUD_MOVE_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Where apply_hud_window_state last put the HUD. A move to exactly there is ours, not the
+/// user's: saving it would forget the real position (e.g. a monitor unplugged for a moment).
+static HUD_PLACED_AT: Mutex<Option<(i32, i32)>> = parking_lot::const_mutex(None);
+
+/// The HUD window moved (dragged by its grip, or placed by us): remember where, once it has
+/// stopped for a moment. `startDragging` returns before the drag ends, so this is what keeps
+/// the position from snapping back on the next config change.
+fn on_hud_moved(app: &AppHandle, pos: tauri::PhysicalPosition<i32>) {
+    let seq = HUD_MOVE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if HUD_MOVE_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let visible = app
+            .get_webview_window("hud")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false);
+        let Some(st) = app.try_state::<AppState>().and_then(|s| s.try_get()) else {
+            return;
+        };
+        if !visible || shutdown_started() || *HUD_PLACED_AT.lock() == Some((pos.x, pos.y)) {
+            return;
+        }
+        {
+            let mut store = st.store.lock();
+            if store.config.hud.x == Some(pos.x) && store.config.hud.y == Some(pos.y) {
+                return;
+            }
+            let mut next = store.config.hud.clone();
+            next.x = Some(pos.x);
+            next.y = Some(pos.y);
+            if let Err(err) = store.set_hud(next) {
+                tracing::warn!("saving Mini-HUD position failed: {err}");
+                return;
+            }
+        }
+        let cfg = st.sync_shared_config();
+        let _ = app.emit("config://updated", &cfg);
+    });
+}
+
+/// HUD is shown and lets the mouse through: the Ctrl watcher is active.
+static HUD_CLICK_THROUGH: AtomicBool = AtomicBool::new(false);
+
+/// A click-through HUD ignores the mouse, so its own buttons (the lock toggle included) cannot
+/// be clicked. Holding Ctrl with the cursor over it makes it clickable until Ctrl is released.
+/// Polls two cheap Win32 calls every 100 ms, and only while click-through is on.
+fn spawn_hud_ctrl_watcher(app: AppHandle) {
+    std::thread::Builder::new()
+        .name("hud-ctrl".into())
+        .spawn(move || {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+            use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+            let mut unlocked = false;
+            loop {
+                if shutdown_started() {
+                    return;
+                }
+                if !HUD_CLICK_THROUGH.load(Ordering::Acquire) {
+                    unlocked = false;
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let Some(win) = app.get_webview_window("hud") else {
+                    continue;
+                };
+                let ctrl = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                let over = || -> bool {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+                        return false;
+                    }
+                    match (win.outer_position(), win.outer_size()) {
+                        (Ok(p), Ok(s)) => {
+                            pt.x >= p.x
+                                && pt.y >= p.y
+                                && pt.x < p.x + s.width as i32
+                                && pt.y < p.y + s.height as i32
+                        }
+                        _ => false,
+                    }
+                };
+                // Stay unlocked while Ctrl is held, even if a drag moves the cursor off the HUD.
+                let want = ctrl && (unlocked || over());
+                if want != unlocked {
+                    // The config may have changed in the meantime: re-check before unlocking.
+                    if want && !HUD_CLICK_THROUGH.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    unlocked = want;
+                    let _ = win.set_ignore_cursor_events(!want);
+                    let _ = app.emit_to("hud", "hud://ctrl-unlock", want);
+                }
+            }
+        })
+        .ok();
+}
+
 pub(crate) fn apply_hud_window_state(app: &AppHandle, hud: &HudConfig) {
     if let Some(st) = app.try_state::<AppState>().and_then(|s| s.try_get()) {
         st.audio.set_hud_visible(hud.enabled);
     }
+    HUD_CLICK_THROUGH.store(hud.enabled && hud.click_through, Ordering::Release);
     let Some(win) = app.get_webview_window("hud") else {
         return;
     };
@@ -1661,6 +1989,7 @@ pub(crate) fn apply_hud_window_state(app: &AppHandle, hud: &HudConfig) {
             }
             _ => default_pos,
         };
+        *HUD_PLACED_AT.lock() = Some((target_x, target_y));
         let _ = win.set_position(tauri::PhysicalPosition::new(target_x, target_y));
     }
 
@@ -2073,10 +2402,25 @@ pub(crate) fn graceful_shutdown(app: &AppHandle, reason: &str) {
         Err(err) => tracing::warn!("pinned apps not saved on exit: {err}"),
     }
     st.auto_scenes.shutdown();
+    // Only confirmed local ownership can restore a temporary scene/route.
+    // If a concurrent profile command holds the lock, do not deadlock the UI.
+    if let Err(e) = tauri::async_runtime::block_on(profile_switch::graceful_restore(app, &st)) {
+        tracing::warn!("Shutdown profile/route restoration unconfirmed: {e}");
+    }
     st.midi.shutdown();
     st.remote.shutdown();
     st.mirror.shutdown();
     st.sidetone.shutdown();
+    // The APO config outlives the process. End a temporary A/B comparison before
+    // stopping COM. Startup also replays the saved state after an abnormal exit.
+    tauri::async_runtime::block_on(async {
+        let comparing = st.eq.lock().await.before_for.is_some();
+        if comparing {
+            if let Err(e) = eq_sync::run(app, &st, EqChange::ResetComparison).await {
+                tracing::warn!("Could not restore headphone EQ on exit: {e}");
+            }
+        }
+    });
     st.audio.shutdown_blocking();
     st.hotkeys.shutdown();
     tracing::info!("graceful shutdown complete");
@@ -2107,11 +2451,13 @@ async fn open_logs_folder() -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Pages the in-app guide may open in the browser: FlowMix's own channel and repository only, so a
-/// link in the webview can never make Windows launch an arbitrary URL or file.
+/// Only FlowMix's channel/repository and specific public attribution and import pages.
 const HELP_LINK_PREFIXES: [&str; 2] = ["https://t.me/FlowM1x", "https://github.com/rextan181-prog/FlowMix"];
 
 fn is_allowed_help_link(url: &str) -> bool {
+    if matches!(url, "https://github.com/opra-project/OPRA" | "https://creativecommons.org/licenses/by-sa/4.0/" | "https://autoeq.app/") {
+        return true;
+    }
     !url.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"')
         && HELP_LINK_PREFIXES
             .iter()
@@ -2291,6 +2637,7 @@ struct DoctorReport {
 /// Runs every Audio Doctor check against fresh state; updates the tray label and tells the UI.
 async fn refresh_doctor(app: &AppHandle, st: &InnerAppState) -> Result<DoctorReport, String> {
     let snap = st.audio.get_snapshot().await?;
+    let communications_input = st.audio.communications_input().await?;
     let cfg = st.store.lock().config.clone();
     let eq_enabled = cfg.eq_apo_enabled;
     let active_out = snap.default_output_id.clone();
@@ -2309,6 +2656,7 @@ async fn refresh_doctor(app: &AppHandle, st: &InnerAppState) -> Result<DoctorRep
 
     let findings = audio_doctor::run_checks(&audio_doctor::DoctorInputs {
         snapshot: &snap,
+        communications_input_id: communications_input.as_deref(),
         aliases: &cfg.device_aliases,
         ignored_apps: &cfg.doctor_ignored_apps,
         windows_ducking: win_ducking,
@@ -2357,9 +2705,8 @@ async fn apply_doctor_fix(
                 .await
                 .map_err(|e| e.to_string())??;
         }
-        DoctorFix::SetDefaultInput { device_id } => {
-            let snap = st.audio.set_default_device(device_id.clone(), DeviceFlow::Capture).await?;
-            let _ = app.emit("audio://sessions", &snap);
+        DoctorFix::SetCommunicationsInput { expected_id, device_id } => {
+            st.audio.set_communications_input(expected_id.clone(), device_id.clone()).await?;
         }
         DoctorFix::RestoreAppVolume { app_key } => {
             let snap = st.audio.get_snapshot().await?;
@@ -2509,6 +2856,10 @@ pub fn run() {
         tracing::info!("another FlowMix instance is running; asked it to show its window");
         return;
     };
+    // We are the only FlowMix now, so any WebView2 still using our folder is a leftover of the
+    // previous one (killed by the installer, or exiting after an update). Our windows must not
+    // attach to it: they go black when it finally dies.
+    webview_guard::clear_stale_webview();
 
     let result = tauri::Builder::default()
         .manage(AppState::new())
@@ -2520,6 +2871,17 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("FlowMix"));
             let mut store = ProfileStore::load_or_default(app_data_dir);
+            if store.config.temporary_profile_recovery.is_some() {
+                let warning = if store.config.language == "ru" {
+                    "Предыдущее автопереключение завершилось без подтверждённого восстановления. Автоматика приостановлена; проверьте маршруты Windows и явно выберите нужный профиль."
+                } else {
+                    "A previous automatic profile ended without confirmed restoration. Automation is paused; check Windows app routes and explicitly choose a profile."
+                };
+                store.notice = Some(match store.notice.take() {
+                    Some(old) => format!("{old}\n{warning}"),
+                    None => warning.to_owned(),
+                });
+            }
             if store.config.remote.enabled && store.config.remote.pin.trim().chars().count() < 4 {
                 // Older configs could expose remote control without a PIN.
                 let remote = store.config.remote.clone();
@@ -2613,6 +2975,8 @@ pub fn run() {
                 mirror,
                 sidetone: sidetone.clone(),
                 store: Arc::clone(&store_arc),
+                eq: Default::default(),
+                profile_switch: profile_switch::Coordinator::new(initial_cfg.temporary_profile_recovery.is_some()),
                 shared_config: Arc::clone(&shared_config),
                 osd_seq,
                 flyout_last_hidden_ms: Arc::clone(&flyout_last_hidden_ms),
@@ -2622,6 +2986,18 @@ pub fn run() {
             };
             let synced_cfg = inner_state.sync_shared_config();
             app.state::<AppState>().init(inner_state);
+            // Restore only explicitly remembered per-app routes (not a default
+            // device or arbitrary inferred mixer state) on a fresh startup.
+            let route_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(st) = route_app.try_state::<AppState>().and_then(|s| s.try_get()) {
+                    let _guard = st.profile_switch.serial.lock().await;
+                    if st.profile_switch.recovery_pending() { return; }
+                    if let Err(e) = profile_switch::refresh_routes_locked(&st, audio_engine::ProfileRouteMode::Permanent).await {
+                        tracing::warn!("Initial profile routes could not be restored: {e}");
+                    }
+                }
+            });
 
             if let Some(osd) = app.get_webview_window("osd") {
                 let _ = osd.set_ignore_cursor_events(true);
@@ -2701,6 +3077,7 @@ pub fn run() {
             }
 
             let initial_snap = tauri::async_runtime::block_on(audio.get_snapshot()).ok();
+            eq_sync::output_changed(app.handle());
             let initial_outputs = initial_snap
                 .as_ref()
                 .map(|s| s.outputs.clone())
@@ -2724,9 +3101,11 @@ pub fn run() {
 
             let tray_tooltip = format_tray_tooltip(&synced_cfg, initial_master_pct, initial_mic_muted);
 
+            // Not attached: right-click opens FlowMix's own menu window (see open_tray_menu).
+            *NATIVE_TRAY_MENU.lock() = Some(menu);
+
             let tray_builder = TrayIconBuilder::with_id("flowmix-tray")
                 .icon(build_flowmix_tray_icon(initial_mic_muted))
-                .menu(&menu)
                 .tooltip(tray_tooltip)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
@@ -2769,6 +3148,14 @@ pub fn run() {
                             show_flyout_window(app, Some(position));
                         }
                         TrayIconEvent::Click {
+                            button: MouseButton::Right,
+                            button_state: MouseButtonState::Up,
+                            position,
+                            ..
+                        } => {
+                            open_tray_menu(app, position);
+                        }
+                        TrayIconEvent::Click {
                             button: MouseButton::Middle,
                             button_state: MouseButtonState::Up,
                             ..
@@ -2791,96 +3178,7 @@ pub fn run() {
                         _ => {}
                     }
                 })
-                .on_menu_event(|app, event| {
-                    let id = event.id().as_ref().to_string();
-                    if id == "show" {
-                        show_main_window(app);
-                    } else if id == "doctor" {
-                        show_main_window(app);
-                        let _ = app.emit("doctor://open", ());
-                    } else if id == "ducking:toggle" {
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(state_holder) = app_handle.try_state::<AppState>() {
-                                if let Some(st) = state_holder.try_get() {
-                                    let next_duck = {
-                                        let mut store = st.store.lock();
-                                        let mut next = store.config.ducking.clone();
-                                        next.enabled = !next.enabled;
-                                        let _ = store.set_ducking(next.clone());
-                                        next
-                                    };
-                                    let _ = st.audio.set_ducking_config(next_duck).await;
-                                    let cfg = st.sync_shared_config();
-                                    if let Ok(snap) = st.audio.get_snapshot().await {
-                                        rebuild_tray_menu(&app_handle, &cfg, &snap.outputs);
-                                        let _ = app_handle.emit("audio://sessions", &snap);
-                                    }
-                                    let _ = app_handle.emit("config://updated", &cfg);
-                                }
-                            }
-                        });
-                    } else if id == "hud:toggle" || id == "hud:clickthrough" {
-                        let toggle_ct = id == "hud:clickthrough";
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            update_hud_config(&app_handle, |hud| {
-                                if toggle_ct {
-                                    hud.click_through = !hud.click_through;
-                                } else {
-                                    hud.enabled = !hud.enabled;
-                                }
-                            })
-                            .await;
-                        });
-                    } else if id == "unmute_all" {
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(state_holder) = app_handle.try_state::<AppState>() {
-                                if let Some(st) = state_holder.try_get() {
-                                    if let Ok(snap) = st.audio.unmute_all_apps().await {
-                                        let _ = app_handle.emit("audio://sessions", &snap);
-                                    }
-                                }
-                            }
-                        });
-                    } else if id == "quit" {
-                        graceful_shutdown(app, "tray quit");
-                        app.exit(0);
-                    } else if let Some(profile_id) = id.strip_prefix("profile:") {
-                        let profile_id = profile_id.to_string();
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(st) =
-                                app_handle.try_state::<AppState>().and_then(|s| s.try_get())
-                            {
-                                if let Err(err) =
-                                    apply_profile_manually(&app_handle, &st, &profile_id).await
-                                {
-                                    tracing::warn!("tray profile switch failed: {err}");
-                                }
-                            }
-                        });
-                    } else if let Some(dev_id) = id.strip_prefix("output:") {
-                        let dev_id = dev_id.to_string();
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Some(state_holder) = app_handle.try_state::<AppState>() {
-                                if let Some(st) = state_holder.try_get() {
-                                    if let Ok(snap) = st
-                                        .audio
-                                        .set_default_device(dev_id, DeviceFlow::Render)
-                                        .await
-                                    {
-                                        let cfg = st.sync_shared_config();
-                                        rebuild_tray_menu(&app_handle, &cfg, &snap.outputs);
-                                        let _ = app_handle.emit("audio://sessions", &snap);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                });
+                .on_menu_event(|app, event| handle_tray_menu_id(app, event.id().as_ref()));
 
             tray_builder.build(app)?;
 
@@ -2892,6 +3190,7 @@ pub fn run() {
             apply_hud_window_state(app.handle(), &synced_cfg.hud);
             spawn_doctor_watcher(app.handle().clone());
             spawn_update_watcher(app.handle().clone());
+            spawn_hud_ctrl_watcher(app.handle().clone());
 
             // Opening a .flowmix file always shows the window: the import asks for confirmation.
             let start_minimized = !scene_waiting
@@ -2927,9 +3226,19 @@ pub fn run() {
             ("flyout", WindowEvent::Focused(false)) => {
                 hide_flyout_window(window.app_handle());
             }
+            ("traymenu", WindowEvent::Focused(false)) => {
+                hide_tray_menu_window(window.app_handle());
+            }
+            ("traymenu", WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                hide_tray_menu_window(window.app_handle());
+            }
             ("flyout", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
                 hide_flyout_window(window.app_handle());
+            }
+            ("hud", WindowEvent::Moved(pos)) => {
+                on_hud_moved(window.app_handle(), *pos);
             }
             ("hud", WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
@@ -2996,6 +3305,12 @@ pub fn run() {
             get_sidetone_status,
             set_sidetone_config,
             get_eq_apo_status,
+            autoeq::autoeq_search,
+            autoeq::autoeq_suggest,
+            autoeq::online::autoeq_online_sources,
+            autoeq::online::autoeq_fetch_preset,
+            autoeq::import_parametric_eq_file,
+            set_headphone_eq,
             install_eq_apo,
             open_eq_apo_configurator,
             run_audio_doctor,
@@ -3013,6 +3328,7 @@ pub fn run() {
             set_schedule_config,
             complete_onboarding,
             set_ducking_config,
+            set_isolated_app_meter,
             set_hotkeys,
             set_toggle_devices,
             apply_profile,
@@ -3023,10 +3339,17 @@ pub fn run() {
             save_text_file,
             import_single_profile,
             set_auto_scenes,
+            get_game_mode_status,
+            get_profile_route_status,
+            dismiss_game_candidate,
+            set_profile_app_route,
+            set_profile_fallback_output,
             list_running_processes,
             set_compact_mode,
             show_full_view,
             hide_flyout,
+            tray_menu_ready,
+            tray_menu_action,
             test_osd,
             get_autostart_status,
             set_autostart,

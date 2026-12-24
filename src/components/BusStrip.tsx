@@ -36,7 +36,7 @@ export function BusStrip({
   const isCapture = device.flow === "capture";
   const isHfp = isBluetoothHfpDevice(device);
   const telemetry = formatDeviceTelemetry(device);
-  const accentColor = isCapture ? "#22C55E" : "#38BDF8";
+  const accentColor = isCapture ? "rgb(var(--studio-green))" : "rgb(var(--studio-accent))";
   const displayName = getDeviceDisplayName(device, deviceAliases);
   const compactBadge = getShortDeviceDisplayName(
     device.id,
@@ -62,7 +62,7 @@ export function BusStrip({
   return (
     <div
       onWheel={handleWheel}
-      className={`relative w-[114px] shrink-0 bg-[#0E1217] border rounded flex flex-col justify-between p-1.5 pt-2 select-none transition-colors overflow-hidden ${
+      className={`relative w-[114px] min-h-[300px] shrink-0 bg-studio-strip border rounded flex flex-col justify-between gap-1 p-1.5 pt-2 select-none transition-colors overflow-hidden ${
         device.is_default
           ? isCapture
             ? "border-studio-green/70"
@@ -87,7 +87,7 @@ export function BusStrip({
         }`}
       />
       {/* Header */}
-      <div className="flex flex-col items-center gap-1">
+      <div className="shrink-0 flex flex-col items-center gap-1">
         <div className="w-full flex items-center justify-between gap-1">
           <span
             className={`text-[9px] mono-num font-semibold px-1 py-0.5 rounded-sm border ${
@@ -146,7 +146,7 @@ export function BusStrip({
               title={isHfp ? t(language, "hfpWarningTip") : undefined}
               className={`px-1 py-0.5 text-[8px] mono-num rounded-sm border leading-none ${
                 isHfp
-                  ? "bg-studio-warn/15 border-studio-warn text-studio-warn font-semibold"
+                  ? "bg-studio-warn/10 border-studio-warn text-studio-warn font-semibold"
                   : "bg-studio-bg border-studio-border/80 text-studio-dim"
               }`}
             >
@@ -157,7 +157,7 @@ export function BusStrip({
       </div>
 
       {/* Fader + 60 FPS Device Meter */}
-      <div className="flex-1 min-h-0 max-h-[120px] flex items-center justify-center gap-1.5 my-0.5">
+      <div className="flex-1 min-h-[96px] max-h-[116px] flex items-center justify-center gap-1.5 my-0.5">
         <VerticalStudioFader
           language={language}
           value={device.volume}
@@ -172,12 +172,12 @@ export function BusStrip({
           orientation="vertical"
           muted={device.muted}
           peakReadoutRef={peakReadoutRef}
-          className="w-2.5 h-full min-h-[64px] max-h-[116px] border border-studio-border rounded-sm"
+          className="w-2.5 h-full min-h-[96px] max-h-[116px] border border-studio-border rounded-sm"
         />
       </div>
 
       {/* Footer */}
-      <div className="flex flex-col gap-1">
+      <div className="shrink-0 flex flex-col gap-1">
         <div
           onClick={() => {
             setDraftVol(String(Math.round(device.volume * 100)));
@@ -227,7 +227,7 @@ export function BusStrip({
           onClick={() => onMute(device.id, device.flow, !device.muted)}
           className={`w-full py-1 text-[11px] mono-num font-semibold rounded-sm border transition-colors ${
             device.muted
-              ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+              ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
               : "bg-studio-active border-studio-border text-studio-muted hover:text-studio-text"
           }`}
         >

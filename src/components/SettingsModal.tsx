@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -42,10 +42,14 @@ import { EqApoActionButtons } from "./ParametricEqPanel";
 import { UpdateSettingsSection } from "./Updates";
 import { getDeviceDisplayName, t, tr } from "../lib/i18n";
 import { CHAT_OR_BROWSER_EXE, EAR_GUARD_CEILING } from "../lib/appClasses";
+import { AppearancePicker } from "./AppearancePicker";
+import { installDialogFocus, type AppearanceCommitResult, type AppearancePreferences } from "../lib/appearance";
 
 interface SettingsModalProps {
   open: boolean;
   language: AppLanguage;
+  appearance: AppearancePreferences;
+  onSaveAppearance: (next: AppearancePreferences) => AppearanceCommitResult;
   startMinimized: boolean;
   autoRestoreOutput: boolean;
   deviceAliases: Record<string, string>;
@@ -55,6 +59,8 @@ interface SettingsModalProps {
   sidetoneConfig: SidetoneConfig;
   hudConfig: HudConfig;
   eqApoEnabled: boolean;
+  eqApoStatus: EqApoStatus | null;
+  eqMutationPending: boolean;
   safeNewAppCeiling: number | null;
   profiles: AudioProfile[];
   activeProfileId: string | null;
@@ -89,6 +95,8 @@ interface SettingsModalProps {
 export function SettingsModal({
   open,
   language,
+  appearance,
+  onSaveAppearance,
   startMinimized,
   autoRestoreOutput,
   deviceAliases,
@@ -98,6 +106,8 @@ export function SettingsModal({
   sidetoneConfig,
   hudConfig,
   eqApoEnabled,
+  eqApoStatus,
+  eqMutationPending,
   safeNewAppCeiling,
   profiles,
   activeProfileId,
@@ -124,10 +134,45 @@ export function SettingsModal({
   onSetCheckUpdates,
   onUpdateFound,
 }: SettingsModalProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   const [autostart, setAutostart] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [localMin, setLocalMin] = useState(startMinimized);
   const [localAliases, setLocalAliases] = useState<Record<string, string>>(deviceAliases);
+  const [appearanceDraft, setAppearanceDraft] = useState<AppearancePreferences>(appearance);
+  const appearanceEdited = useRef(false);
+  const [appearanceResult, setAppearanceResult] = useState<"saved" | "not-persisted" | "error" | null>(null);
+  const appearanceChanged = appearanceDraft.viewMode !== appearance.viewMode || appearanceDraft.theme !== appearance.theme;
+
+  useEffect(() => {
+    if (!open) {
+      appearanceEdited.current = false;
+      setAppearanceResult(null);
+      return;
+    }
+    // A snapshot/config event or another webview cannot erase the user's unsaved draft.
+    // If they have not edited it, adopt any newly committed preference.
+    if (!appearanceEdited.current) setAppearanceDraft(appearance);
+  }, [open, appearance.viewMode, appearance.theme]);
+
+  const saveAppearance = () => {
+    try {
+      const result = onSaveAppearance(appearanceDraft);
+      appearanceEdited.current = false;
+      setAppearanceDraft(result.preferences);
+      setAppearanceResult(result.persisted ? "saved" : "not-persisted");
+    } catch {
+      setAppearanceResult("error");
+    }
+  };
+
+  const cancelAppearance = () => {
+    appearanceEdited.current = false;
+    setAppearanceDraft(appearance);
+    setAppearanceResult(null);
+  };
   // Ear Guard is the two protections together; each can still be tuned on its own below.
   const earGuardOn = safeNewAppCeiling !== null && peakGuard.enabled;
   const userApps = groups.filter((g) => g.app_key !== "__system_sounds__" && !g.is_system_service);
@@ -158,7 +203,7 @@ export function SettingsModal({
   const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
   const [mirrorStatus, setMirrorStatus] = useState<AudioMirrorStatus | null>(null);
   const [sidetoneStatus, setSidetoneStatus] = useState<SidetoneStatus | null>(null);
-  const [eqApoStatus, setEqApoStatus] = useState<EqApoStatus | null>(null);
+  const [eqActionError, setEqActionError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -181,9 +226,7 @@ export function SettingsModal({
     void invoke<SidetoneStatus>("get_sidetone_status")
       .then(setSidetoneStatus)
       .catch(() => undefined);
-    void invoke<EqApoStatus>("get_eq_apo_status")
-      .then(setEqApoStatus)
-      .catch(() => undefined);
+    setEqActionError(null);
   }, [open, startMinimized, deviceAliases, remoteConfig, mirrorConfig]);
 
   useEffect(() => {
@@ -197,13 +240,9 @@ export function SettingsModal({
   }, [open, sidetoneConfig.enabled]);
 
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    if (!open || !dialogRef.current) return;
+    return installDialogFocus(dialogRef.current, () => closeRef.current());
+  }, [open]);
 
   if (!open) return null;
 
@@ -293,9 +332,10 @@ export function SettingsModal({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-studio-scrim/70 flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-2xl max-h-[85vh] bg-studio-strip border border-studio-border rounded flex flex-col overflow-hidden shadow-2xl">
+      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={t(language, "settingsTitle")}
+        className="w-full max-w-2xl max-h-[85vh] bg-studio-strip border border-studio-border rounded flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="px-4 py-2.5 border-b border-studio-border flex items-center justify-between bg-studio-bg">
           <div className="flex items-center gap-2">
@@ -311,6 +351,7 @@ export function SettingsModal({
             <button
               type="button"
               onClick={onClose}
+              aria-label={tr(language, "Close settings", "Закрыть настройки")}
               className="p-1 text-studio-muted hover:text-studio-text rounded border border-transparent hover:border-studio-border"
             >
               <X className="w-4 h-4" />
@@ -320,6 +361,38 @@ export function SettingsModal({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 flex flex-col gap-4 text-xs">
+          <section className="bg-studio-bg border border-studio-border rounded p-3 flex flex-col gap-2.5">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-studio-muted">
+              {t(language, "appearanceSection")}
+            </div>
+            <AppearancePicker language={language} value={appearanceDraft} showTitle={false} compact
+              onChange={(next) => {
+                appearanceEdited.current = true;
+                setAppearanceDraft(next);
+                setAppearanceResult(null);
+              }} />
+            <p className="text-[11px] text-studio-muted">{t(language, "appearanceDraftHint")}</p>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              {appearanceResult && <p role="status" className={"text-[11px] break-words min-w-0 flex-1 " +
+                (appearanceResult === "saved" ? "text-studio-green" : "text-studio-warn")}>
+                {t(language, appearanceResult === "saved" ? "appearanceSaved" :
+                  appearanceResult === "not-persisted" ? "appearanceSaveFailed" : "appearanceSaveError")}
+              </p>}
+              <div className="ml-auto flex items-center gap-2">
+                <button type="button" disabled={!appearanceChanged && appearanceResult !== "error"}
+                  onClick={cancelAppearance}
+                  className="px-3 py-1.5 rounded-sm border border-studio-border bg-studio-strip text-studio-text hover:border-studio-accent disabled:opacity-50">
+                  {t(language, "appearanceCancel")}
+                </button>
+                <button type="button" disabled={!appearanceChanged && appearanceResult !== "not-persisted" && appearanceResult !== "error"}
+                  onClick={saveAppearance}
+                  className="px-3 py-1.5 rounded-sm border border-studio-accent bg-studio-accent text-on-accent font-semibold hover:bg-studio-accent/90 disabled:opacity-50">
+                  {t(language, "appearanceSave")}
+                </button>
+              </div>
+            </div>
+          </section>
+
           {/* System & Startup */}
           <section className="bg-studio-bg border border-studio-border rounded p-3 flex flex-col gap-2.5">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-studio-muted">
@@ -366,7 +439,7 @@ export function SettingsModal({
                 checked={autostart}
                 disabled={autostartBusy}
                 onChange={(e) => void handleToggleAutostart(e.target.checked)}
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -383,7 +456,7 @@ export function SettingsModal({
                   setLocalMin(nextMin);
                   void commitPrefs(language, nextMin, localAliases);
                 }}
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -396,7 +469,7 @@ export function SettingsModal({
                 type="checkbox"
                 checked={autoRestoreOutput}
                 onChange={(e) => void onSaveAutoRestore(e.target.checked)}
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
           </section>
@@ -427,7 +500,7 @@ export function SettingsModal({
                 type="checkbox"
                 checked={earGuardOn}
                 onChange={(e) => void setEarGuard(e.target.checked)}
-                className="w-4 h-4 accent-[#22C55E] cursor-pointer shrink-0"
+                className="w-4 h-4 accent-studio-green cursor-pointer shrink-0"
               />
             </label>
 
@@ -443,7 +516,7 @@ export function SettingsModal({
                   onChange={(e) =>
                     void onSaveSafeNewAppCeiling(e.target.checked ? EAR_GUARD_CEILING : null)
                   }
-                  className="w-4 h-4 accent-[#38BDF8] cursor-pointer shrink-0"
+                  className="w-4 h-4 accent-studio-accent cursor-pointer shrink-0"
                 />
               </label>
               {safeNewAppCeiling !== null && (
@@ -478,7 +551,7 @@ export function SettingsModal({
                   type="checkbox"
                   checked={peakGuard.enabled}
                   onChange={(e) => void onSavePeakGuard({ ...peakGuard, enabled: e.target.checked })}
-                  className="w-4 h-4 accent-[#22C55E] cursor-pointer shrink-0"
+                  className="w-4 h-4 accent-studio-green cursor-pointer shrink-0"
                 />
               </label>
               {peakGuard.enabled && (
@@ -562,7 +635,7 @@ export function SettingsModal({
                     });
                     setRemoteStatus(st);
                   }}
-                  className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                  className="w-4 h-4 accent-studio-accent cursor-pointer"
                 />
                 <span className="font-medium text-studio-text">{t(language, "settingsRemoteEnable")}</span>
               </label>
@@ -703,7 +776,7 @@ export function SettingsModal({
                   });
                   setMirrorStatus(st);
                 }}
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -830,7 +903,7 @@ export function SettingsModal({
                   });
                   setSidetoneStatus(st);
                 }}
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -960,7 +1033,7 @@ export function SettingsModal({
                 onChange={(e) =>
                   void onSaveHudConfig({ ...hudConfig, enabled: e.target.checked })
                 }
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -974,7 +1047,7 @@ export function SettingsModal({
                 onChange={(e) =>
                   void onSaveHudConfig({ ...hudConfig, click_through: e.target.checked })
                 }
-                className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
 
@@ -1012,7 +1085,7 @@ export function SettingsModal({
                   className={`text-[10px] mono-num px-1.5 py-0.5 rounded-sm border ${
                     !eqApoStatus.installed
                       ? "text-studio-dim border-studio-border bg-studio-strip"
-                      : eqApoStatus.writable
+                      : eqApoStatus.writable && !eqApoStatus.error && eqApoStatus.active_device_apo_enabled === true
                         ? "text-studio-green border-studio-green/50 bg-studio-green/10"
                         : "text-studio-warn border-studio-warn/50 bg-studio-warn/10"
                   }`}
@@ -1022,7 +1095,16 @@ export function SettingsModal({
               )}
             </div>
 
-            {!eqApoStatus?.installed ? (
+            {eqActionError && <p role="alert" className="text-[11px] text-studio-warn break-words">{eqActionError}</p>}
+            {!eqApoStatus ? (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-studio-muted">
+                <span>{t(language, "aeChecking")}</span>
+                <button type="button" className="underline hover:text-studio-accent"
+                  onClick={() => void onRefreshEqApo().catch((error) => setEqActionError(String(error)))}>
+                  {t(language, "eqRecheckBtn")}
+                </button>
+              </div>
+            ) : !eqApoStatus.installed ? (
               <div className="flex flex-col gap-2">
                 <div className="text-[11px] text-studio-muted">
                   {t(language, "settingsEqApoMissing")}
@@ -1030,11 +1112,7 @@ export function SettingsModal({
                 <EqApoActionButtons
                   language={language}
                   eqApoStatus={eqApoStatus ?? null}
-                  onRefreshEqApo={async () => {
-                    const st = await onRefreshEqApo();
-                    setEqApoStatus(st);
-                    return st;
-                  }}
+                  onRefreshEqApo={onRefreshEqApo}
                   onInstallEqApo={onInstallEqApo}
                   onOpenEqApoConfigurator={onOpenEqApoConfigurator}
                 />
@@ -1048,11 +1126,12 @@ export function SettingsModal({
                   <input
                     type="checkbox"
                     checked={eqApoEnabled}
-                    onChange={async (e) => {
-                      const st = await onSetEqApoEnabled(e.target.checked);
-                      setEqApoStatus(st);
+                    disabled={eqMutationPending}
+                    onChange={(e) => {
+                      setEqActionError(null);
+                      void onSetEqApoEnabled(e.target.checked).catch((error) => setEqActionError(String(error)));
                     }}
-                    className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+                    className="w-4 h-4 accent-studio-accent cursor-pointer"
                   />
                 </label>
 
@@ -1062,22 +1141,23 @@ export function SettingsModal({
                   </div>
                 )}
 
+                {eqApoStatus.error && <p className="text-[11px] text-studio-warn break-words" role="alert">{t(language, "eqErrWrite")}: {eqApoStatus.error}</p>}
+                {eqApoEnabled && eqApoStatus.active_device_apo_enabled == null && (
+                  <p className="text-[11px] text-studio-warn">{t(language, "aeUnknown")}</p>
+                )}
+
                 {eqApoEnabled && eqApoStatus.active_device_apo_enabled === false && (
                   <div className="text-[11px] text-studio-warn">
                     {t(language, "eqWarnDevice")}
                   </div>
                 )}
 
-                {(!eqApoStatus.writable ||
-                  (eqApoEnabled && eqApoStatus.active_device_apo_enabled === false)) && (
+                {(!eqApoStatus.writable || Boolean(eqApoStatus.error) ||
+                  (eqApoEnabled && eqApoStatus.active_device_apo_enabled !== true)) && (
                   <EqApoActionButtons
                     language={language}
                     eqApoStatus={eqApoStatus}
-                    onRefreshEqApo={async () => {
-                      const st = await onRefreshEqApo();
-                      setEqApoStatus(st);
-                      return st;
-                    }}
+                    onRefreshEqApo={onRefreshEqApo}
                     onInstallEqApo={onInstallEqApo}
                     onOpenEqApoConfigurator={onOpenEqApoConfigurator}
                   />
@@ -1092,12 +1172,11 @@ export function SettingsModal({
                       value={
                         profiles.find((p) => p.id === activeProfileId)?.eq_apo_preset ?? ""
                       }
-                      onChange={async (e) => {
-                        const st = await onSetProfileEqPreset(
-                          activeProfileId,
-                          e.target.value || null
-                        );
-                        setEqApoStatus(st);
+                      disabled={eqMutationPending}
+                      onChange={(e) => {
+                        setEqActionError(null);
+                        void onSetProfileEqPreset(activeProfileId, e.target.value || null)
+                          .catch((error) => setEqActionError(String(error)));
                       }}
                       className="bg-studio-strip border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text max-w-[220px]"
                     >

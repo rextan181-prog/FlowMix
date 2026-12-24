@@ -213,7 +213,7 @@ export function MidiPanel({
               onClick={() => onSave({ ...config, enabled: true })}
               className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-sm text-[10px] mono-num font-semibold border ${
                 config.enabled
-                  ? "bg-studio-green/15 border-studio-green text-studio-green"
+                  ? "bg-studio-green/10 border-studio-green text-studio-green"
                   : "border-transparent text-studio-muted hover:text-studio-text"
               }`}
             >
@@ -279,7 +279,7 @@ export function MidiPanel({
             onClick={() => setLearningId(learningId === "__new__" ? null : "__new__")}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-medium border transition-colors ${
               learningId === "__new__"
-                ? "bg-studio-warn/20 border-studio-warn text-studio-warn"
+                ? "bg-studio-warn/10 border-studio-warn text-studio-warn"
                 : "bg-studio-strip border-studio-border text-studio-accent hover:border-studio-accent"
             }`}
           >
@@ -291,7 +291,7 @@ export function MidiPanel({
           <button
             type="button"
             onClick={addManualBinding}
-            className="inline-flex items-center gap-1 px-2.5 py-1 bg-studio-accent text-studio-bg font-semibold rounded text-[11px]"
+            className="inline-flex items-center gap-1 px-2.5 py-1 bg-studio-accent text-on-accent font-semibold rounded text-[11px]"
           >
             <Plus className="w-3 h-3" />
             <span>{t(language, "midiAddBinding")}</span>
@@ -329,7 +329,7 @@ export function MidiPanel({
                         type="checkbox"
                         checked={b.enabled}
                         onChange={(e) => updateBinding(b.id, { enabled: e.target.checked })}
-                        className="accent-[#38BDF8] cursor-pointer"
+                        className="accent-studio-accent cursor-pointer"
                       />
                     </td>
                     <td className="py-1.5 px-2.5">
@@ -338,7 +338,7 @@ export function MidiPanel({
                         onClick={() => setLearningId(isLearning ? null : b.id)}
                         className={`w-full text-left px-2 py-1 rounded border mono-num text-[11px] truncate ${
                           isLearning
-                            ? "bg-studio-warn/20 border-studio-warn text-studio-warn"
+                            ? "bg-studio-warn/10 border-studio-warn text-studio-warn"
                             : "bg-studio-strip border-studio-border text-studio-text hover:border-studio-accent"
                         }`}
                       >

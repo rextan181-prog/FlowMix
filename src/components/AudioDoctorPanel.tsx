@@ -137,7 +137,7 @@ export function AudioDoctorPanel({ open, language, report, onReport, onClose }: 
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-studio-scrim/60 p-4" onClick={onClose}>
       <div
         role="dialog"
         aria-modal="true"
@@ -230,8 +230,8 @@ export function AudioDoctorPanel({ open, language, report, onReport, onClose }: 
                         onClick={() => void applyFix(f, f.fix!)}
                         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold disabled:opacity-50 ${
                           isProblem
-                            ? "border-studio-warn text-studio-warn hover:bg-studio-warn/15"
-                            : "border-studio-accent text-studio-accent hover:bg-studio-accent/15"
+                            ? "border-studio-warn text-studio-warn hover:bg-studio-warn/10"
+                            : "border-studio-accent text-studio-accent hover:bg-studio-accent/10"
                         }`}
                       >
                         {busy ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}

@@ -30,7 +30,7 @@ pub enum Severity {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DoctorFix {
     DisableWindowsDucking,
-    SetDefaultInput { device_id: String },
+    SetCommunicationsInput { expected_id: String, device_id: String },
     RestoreAppVolume { app_key: String },
     RaiseMaster,
     OpenEqApoConfigurator,
@@ -61,6 +61,8 @@ pub struct DoctorFinding {
 
 pub struct DoctorInputs<'a> {
     pub snapshot: &'a AudioSnapshot,
+    /// Actual default eCommunications capture endpoint, not the Console microphone.
+    pub communications_input_id: Option<&'a str>,
     pub aliases: &'a HashMap<String, String>,
     pub ignored_apps: &'a [String],
     /// `windows_audio_settings::CommsDucking::as_str()`: "mute", "reduce80", "reduce50" or "off".
@@ -152,19 +154,17 @@ pub fn run_checks(inp: &DoctorInputs) -> Vec<DoctorFinding> {
         let key = hardware_key(&dev.name);
         let headset_mic = |d: &AudioDevice| hardware_key(&d.name) == key;
         let other_mic = snap.inputs.iter().find(|d| !headset_mic(d));
-        let default_in_is_headset = snap
-            .default_input_id
-            .as_deref()
+        let current_headset_mic = inp.communications_input_id
             .and_then(|id| snap.inputs.iter().find(|d| d.id == id))
-            .is_none_or(headset_mic);
+            .filter(|d| headset_mic(d));
         let mut f = finding("bt_hands_free", format!("bt_hands_free:{}", dev.id), Severity::Problem, display_name(dev, inp.aliases));
-        match other_mic {
-            Some(mic) if default_in_is_headset => {
+        match (other_mic, current_headset_mic) {
+            (Some(mic), Some(current)) => {
                 f.target = Some(display_name(mic, inp.aliases));
-                f.fix = Some(DoctorFix::SetDefaultInput { device_id: mic.id.clone() });
+                f.fix = Some(DoctorFix::SetCommunicationsInput { expected_id: current.id.clone(), device_id: mic.id.clone() });
             }
-            Some(_) => f.hint = Some("pick_mic_in_app".into()),
-            None => f.hint = Some("no_other_mic".into()),
+            (Some(_), None) => f.hint = Some("pick_mic_in_app".into()),
+            (None, _) => f.hint = Some("no_other_mic".into()),
         }
         out.push(f);
     }
@@ -304,6 +304,7 @@ mod tests {
         let aliases = HashMap::new();
         run_checks(&DoctorInputs {
             snapshot: snap,
+            communications_input_id: snap.default_input_id.as_deref(),
             aliases: &aliases,
             ignored_apps: ignored,
             windows_ducking: win_duck,
@@ -352,8 +353,25 @@ mod tests {
         let f = check(&s);
         let bt = f.iter().find(|x| x.id == "bt_hands_free").expect("reported");
         assert_eq!(bt.severity, Severity::Problem);
-        assert_eq!(bt.fix, Some(DoctorFix::SetDefaultInput { device_id: "usb-mic".into() }));
+        assert_eq!(bt.fix, Some(DoctorFix::SetCommunicationsInput { expected_id: "bt-mic".into(), device_id: "usb-mic".into() }));
         assert_eq!(bt.target.as_deref(), Some("Microphone (Blue Yeti)"));
+    }
+
+    #[test]
+    fn hands_free_fix_uses_communications_role_even_when_console_differs() {
+        let mut s = healthy();
+        s.default_output_id = Some("bt-hfp".into());
+        // Console uses USB already. Communications may still use the headset.
+        let aliases = HashMap::new();
+        let find = |communications_input_id| run_checks(&DoctorInputs {
+            snapshot: &s, communications_input_id, aliases: &aliases,
+            ignored_apps: &[], windows_ducking: "off", flowmix_ducking_enabled: true,
+            eq_enabled: false, eq_device_attached: None,
+        }).into_iter().find(|f| f.id == "bt_hands_free").unwrap();
+        assert!(matches!(find(Some("bt-mic")).fix, Some(DoctorFix::SetCommunicationsInput { .. })));
+        assert!(find(Some("usb-mic")).fix.is_none());
+        assert!(find(None).fix.is_none());
+        assert!(find(Some("unplugged")).fix.is_none());
     }
 
     #[test]
@@ -398,6 +416,7 @@ mod tests {
         let aliases = HashMap::new();
         let f = run_checks(&DoctorInputs {
             snapshot: &s,
+            communications_input_id: s.default_input_id.as_deref(),
             aliases: &aliases,
             ignored_apps: &[],
             windows_ducking: "mute",
@@ -465,9 +484,9 @@ mod tests {
 
     #[test]
     fn fix_round_trips_through_json_for_the_ui() {
-        let fix = DoctorFix::SetDefaultInput { device_id: "usb-mic".into() };
+        let fix = DoctorFix::SetCommunicationsInput { expected_id: "bt-mic".into(), device_id: "usb-mic".into() };
         let json = serde_json::to_string(&fix).unwrap();
-        assert_eq!(json, r#"{"kind":"set_default_input","device_id":"usb-mic"}"#);
+        assert_eq!(json, r#"{"kind":"set_communications_input","expected_id":"bt-mic","device_id":"usb-mic"}"#);
         assert_eq!(serde_json::from_str::<DoctorFix>(&json).unwrap(), fix);
     }
 }

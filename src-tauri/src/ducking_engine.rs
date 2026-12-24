@@ -33,7 +33,35 @@ impl DuckingEngine {
     }
 
     pub fn update_config(&mut self, config: DuckingConfig) {
+        let selection_changed = self.config.trigger_app_key != config.trigger_app_key
+            || self.config.isolated_app_meter != config.isolated_app_meter
+            || self.config.duck_mode != config.duck_mode
+            || self.config.target_app_keys != config.target_app_keys
+            || self.config.whitelist_app_keys != config.whitelist_app_keys;
         self.config = config;
+        // Never carry a stale automatic hold/gain onto a new target/source set.
+        if selection_changed || (!self.config.enabled && !self.manual_hold) { self.reset(); }
+    }
+
+    fn eligible_app(app_key: &str) -> bool {
+        !app_key.trim().is_empty() && app_key != "__system_sounds__" && app_key != "__mic__"
+            && !app_key.starts_with("input::") && !app_key.starts_with("output::")
+    }
+
+    fn automatic_source_configured(&self) -> bool {
+        let source = &self.config.trigger_app_key;
+        if let Some(device) = source.strip_prefix("output::") {
+            return !device.is_empty() && (!self.is_all_except()
+                || self.config.whitelist_app_keys.iter().any(|k| Self::eligible_app(k)));
+        }
+        if let Some(device) = source.strip_prefix("input::") { return !device.is_empty(); }
+        source == "__mic__" || (self.config.isolated_app_meter && Self::eligible_app(source))
+    }
+
+    /// Output triggers use ONLY actual non-target sessions. In all-except mode the
+    /// whitelist is therefore the explicit source list, never the attenuated audio mix.
+    pub fn output_trigger_eligible(&self, app_key: &str) -> bool {
+        Self::eligible_app(app_key) && !self.is_targeted(app_key)
     }
 
     fn is_all_except(&self) -> bool {
@@ -43,7 +71,7 @@ impl DuckingEngine {
     /// Whether `app_key` is a ducking target under the current config. The trigger source and
     /// system sounds are never ducked, so ducking can never silence the voice that triggers it.
     pub fn is_targeted(&self, app_key: &str) -> bool {
-        if app_key == self.config.trigger_app_key || app_key == "__system_sounds__" {
+        if !Self::eligible_app(app_key) || app_key == self.config.trigger_app_key {
             return false;
         }
         if self.is_all_except() {
@@ -86,17 +114,23 @@ impl DuckingEngine {
         trigger_peak: f32,
         present_app_keys: impl IntoIterator<Item = &'a str>,
     ) -> bool {
-        let has_targets = self.is_all_except() || !self.config.target_app_keys.is_empty();
+        let has_targets = self.is_all_except() || self.config.target_app_keys.iter().any(|k| self.is_targeted(k));
         if (!self.config.enabled && !self.manual_hold) || !has_targets {
             return self.reset();
         }
 
-        let prev_ducking = self.is_ducking;
         let threshold = self.config.threshold.clamp(0.005, 1.0);
+        let automatic = self.config.enabled && self.automatic_source_configured() && trigger_peak >= threshold;
+        if !self.manual_hold && !automatic && self.duck_progress <= 0.001 {
+            return self.reset();
+        }
+        let targets: HashSet<_> = present_app_keys.into_iter().filter(|k| self.is_targeted(k)).map(str::to_string).collect();
+        if targets.is_empty() { return self.reset(); }
+        let prev_ducking = self.is_ducking;
         let fade_secs = (self.config.fade_ms.max(16) as f32) / 1000.0;
         let step = (dt.as_secs_f32() / fade_secs).clamp(0.0, 1.0);
 
-        if self.manual_hold || (self.config.enabled && trigger_peak >= threshold) {
+        if self.manual_hold || automatic {
             self.silence_elapsed = Duration::ZERO;
             self.duck_progress = (self.duck_progress + step).min(1.0);
         } else if self.duck_progress > 0.0 {
@@ -108,11 +142,7 @@ impl DuckingEngine {
         }
 
         if self.duck_progress > 0.001 {
-            self.ducked_apps = present_app_keys
-                .into_iter()
-                .filter(|k| self.is_targeted(k))
-                .map(str::to_string)
-                .collect();
+            self.ducked_apps = targets;
             self.is_ducking = !self.ducked_apps.is_empty();
         } else {
             self.duck_progress = 0.0;
@@ -229,6 +259,7 @@ mod tests {
         let cfg = DuckingConfig {
             enabled: true,
             trigger_app_key: "discord.exe".to_string(),
+            isolated_app_meter: true,
             target_app_keys: Vec::new(),
             duck_mode: "all_except".to_string(),
             whitelist_app_keys: vec!["cs2.exe".to_string()],
@@ -248,10 +279,83 @@ mod tests {
     }
 
     #[test]
+    fn all_except_output_requires_exempt_source_but_manual_hold_can_duck() {
+        let mut engine = DuckingEngine::new(DuckingConfig {
+            enabled: true, trigger_app_key: "output::G435".into(), duck_mode: "all_except".into(),
+            fade_ms: 20, ..Default::default()
+        });
+        let apps = ["chat.exe", "music.exe", "__system_sounds__"];
+        assert!(!engine.output_trigger_eligible("music.exe"));
+        assert!(!engine.output_trigger_eligible("__system_sounds__"));
+        run(&mut engine, 5, 1.0, &apps);
+        assert!(!engine.is_ducking);
+        engine.set_manual_hold(true);
+        run(&mut engine, 5, 0.0, &apps);
+        assert!(engine.ducked_volume("music.exe", 0.9).is_some());
+        engine.set_manual_hold(false);
+        let mut cfg = engine.config.clone();
+        cfg.whitelist_app_keys = vec!["chat.exe".into()];
+        engine.update_config(cfg.clone());
+        assert!(engine.output_trigger_eligible("chat.exe"));
+        assert!(!engine.output_trigger_eligible("music.exe"));
+        run(&mut engine, 5, 0.9, &apps);
+        assert!(engine.is_ducking);
+        assert!(engine.ducked_volume("chat.exe", 1.0).is_none());
+        assert!(engine.ducked_volume("music.exe", 0.9).is_some());
+        cfg.whitelist_app_keys.clear();
+        engine.update_config(cfg);
+        assert!(engine.ducked_volume("music.exe", 0.9).is_none());
+        run(&mut engine, 5, 0.9, &apps);
+        assert!(!engine.is_ducking);
+    }
+
+    #[test]
+    fn clearing_selected_targets_releases_gain_even_during_manual_hold() {
+        let mut engine = DuckingEngine::new(DuckingConfig {
+            enabled: true, target_app_keys: vec!["music.exe".into()], fade_ms: 20, ..Default::default()
+        });
+        engine.set_manual_hold(true);
+        run(&mut engine, 5, 1.0, &["music.exe"]);
+        assert!(engine.is_ducking);
+        let mut cfg = engine.config.clone();
+        cfg.target_app_keys.clear();
+        engine.update_config(cfg);
+        assert!(engine.ducked_volume("music.exe", 1.0).is_none());
+        run(&mut engine, 5, 1.0, &["music.exe"]);
+        assert!(!engine.is_ducking);
+    }
+
+    #[test]
+    fn app_trigger_requires_consent_but_manual_hold_works() {
+        let mut engine = DuckingEngine::new(DuckingConfig {
+            enabled: true, trigger_app_key: "voice.exe".into(), target_app_keys: vec!["music.exe".into()], fade_ms: 20,
+            ..Default::default()
+        });
+        run(&mut engine, 5, 1.0, &["music.exe"]);
+        assert!(!engine.is_ducking);
+        engine.set_manual_hold(true);
+        run(&mut engine, 5, 0.0, &["music.exe"]);
+        assert!(engine.is_ducking);
+        engine.set_manual_hold(false);
+        let mut cfg = engine.config.clone();
+        cfg.isolated_app_meter = true;
+        engine.update_config(cfg.clone());
+        assert!(!engine.is_ducking);
+        run(&mut engine, 5, 1.0, &["music.exe"]);
+        assert!(engine.is_ducking);
+        cfg.isolated_app_meter = false;
+        engine.update_config(cfg);
+        assert!(!engine.is_ducking);
+        run(&mut engine, 5, 1.0, &["music.exe"]);
+        assert!(!engine.is_ducking);
+    }
+
+    #[test]
     fn trigger_app_listed_as_target_is_never_ducked() {
         let cfg = DuckingConfig {
             enabled: true,
             trigger_app_key: "discord.exe".to_string(),
+            isolated_app_meter: true,
             target_app_keys: vec!["discord.exe".to_string(), "spotify.exe".to_string()],
             fade_ms: 50,
             ..DuckingConfig::default()

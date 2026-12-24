@@ -88,7 +88,7 @@ export function UpdateBanner({ language, info, onDismiss }: UpdateBannerProps) {
           type="button"
           disabled={busy}
           onClick={() => void handleUpdate()}
-          className="px-2 py-0.5 rounded border border-studio-accent text-studio-accent font-semibold hover:bg-studio-accent/15 disabled:opacity-50 disabled:cursor-wait"
+          className="px-2 py-0.5 rounded border border-studio-accent text-studio-accent font-semibold hover:bg-studio-accent/10 disabled:opacity-50 disabled:cursor-wait"
         >
           {phase === "error" ? tr(language, "Try again", "Повторить") : tr(language, "Update", "Обновить")}
         </button>
@@ -169,7 +169,7 @@ export function UpdateSettingsSection({ language, checkUpdates, onSetCheckUpdate
           type="checkbox"
           checked={checkUpdates}
           onChange={(e) => void onSetCheckUpdates(e.target.checked)}
-          className="w-4 h-4 accent-[#38BDF8] cursor-pointer"
+          className="w-4 h-4 accent-studio-accent cursor-pointer"
         />
       </label>
 

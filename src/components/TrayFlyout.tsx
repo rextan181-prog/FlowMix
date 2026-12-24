@@ -215,7 +215,7 @@ export function TrayFlyout() {
             title={tr(language, "Toggle Auto-Ducking", "Вкл/выкл Auto-Ducking")}
             className={`px-1.5 py-1 rounded text-[9px] mono-num font-semibold border transition-colors ${
               duckEnabled
-                ? "bg-studio-green/15 border-studio-green text-studio-green"
+                ? "bg-studio-green/10 border-studio-green text-studio-green"
                 : "bg-studio-bg border-studio-border text-studio-dim hover:text-studio-text"
             }`}
           >
@@ -229,7 +229,7 @@ export function TrayFlyout() {
             title={micMuted ? "Unmute microphone" : "Mute microphone"}
             className={`inline-flex items-center gap-1 px-1.5 py-1 rounded text-[10px] mono-num font-semibold border transition-colors ${
               micMuted
-                ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                 : "bg-studio-bg border-studio-border text-studio-muted hover:text-studio-text hover:border-studio-accent"
             }`}
           >
@@ -295,7 +295,7 @@ export function TrayFlyout() {
             onClick={() => handleMasterMute(!masterMuted)}
             className={`p-1 rounded-sm border shrink-0 ${
               masterMuted
-                ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                 : "bg-studio-active border-studio-border text-studio-text"
             }`}
           >
@@ -396,7 +396,7 @@ export function TrayFlyout() {
                       )}
                     </button>
                     {grp.is_ducked && (
-                      <span className="text-[8px] mono-num px-1 rounded-sm bg-studio-warn/15 border border-studio-warn text-studio-warn shrink-0">
+                      <span className="text-[8px] mono-num px-1 rounded-sm bg-studio-warn/10 border border-studio-warn text-studio-warn shrink-0">
                         {t(language, "duckedTag")}
                       </span>
                     )}
@@ -433,7 +433,7 @@ export function TrayFlyout() {
                       value={grp.volume}
                       muted={grp.is_muted}
                       disabled={grp.is_locked}
-                      accentColor={grp.is_ducked ? "#F59E0B" : "#38BDF8"}
+                      accentColor={grp.is_ducked ? "rgb(var(--studio-warn))" : "rgb(var(--studio-accent))"}
                       resetValue={1}
                       ariaLabel={`${grp.app_name} Flyout Volume`}
                       onChange={(v) => {
@@ -458,7 +458,7 @@ export function TrayFlyout() {
                     onClick={() => handleAppMute(grp.app_key, !grp.is_muted)}
                     className={`px-1.5 py-0.5 text-[10px] mono-num font-semibold rounded-sm border shrink-0 ${
                       grp.is_muted
-                        ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                        ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                         : "bg-studio-active border-studio-border text-studio-muted hover:text-studio-text"
                     }`}
                   >

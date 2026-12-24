@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "FlowMix capabilities for main studio window and OSD overlay window",
-  "windows": ["main", "osd", "flyout", "hud"],
+  "windows": ["main", "osd", "flyout", "hud", "traymenu"],
   "permissions": [
     "core:default",
     "core:event:default",

@@ -220,7 +220,7 @@ export function HotkeysPanel({
           <button
             type="button"
             onClick={() => addBinding()}
-            className="flex items-center gap-1 px-2.5 py-1 bg-studio-accent text-studio-bg font-semibold rounded text-[11px]"
+            className="flex items-center gap-1 px-2.5 py-1 bg-studio-accent text-on-accent font-semibold rounded text-[11px]"
           >
             <Plus className="w-3 h-3" />
             <span>{t(language, "hkAddHotkey")}</span>
@@ -256,7 +256,7 @@ export function HotkeysPanel({
                         type="checkbox"
                         checked={b.enabled}
                         onChange={(e) => updateBinding(b.id, { enabled: e.target.checked })}
-                        className="accent-[#38BDF8] cursor-pointer"
+                        className="accent-studio-accent cursor-pointer"
                       />
                     </td>
                     <td className="py-1.5 px-2.5">
@@ -265,7 +265,7 @@ export function HotkeysPanel({
                         onClick={() => setRecordingId(isRec ? null : b.id)}
                         className={`w-full text-left px-2 py-1 rounded border mono-num text-[11px] transition-colors ${
                           isRec
-                            ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
+                            ? "bg-studio-accent/10 border-studio-accent text-studio-accent"
                             : "bg-studio-strip border-studio-border text-studio-text hover:border-studio-accent"
                         }`}
                       >

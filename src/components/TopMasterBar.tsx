@@ -184,7 +184,7 @@ export function TopMasterBar({
       {/* Integrated Frameless Window Titlebar */}
       <div
         onMouseDown={handleTitleMouseDown}
-        className="h-8 bg-[#090B0E] border-b border-studio-border/80 px-3 flex items-center justify-between gap-2 cursor-default"
+        className="h-8 bg-studio-bg border-b border-studio-border/80 px-3 flex items-center justify-between gap-2 cursor-default"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <BrandLogo size={17} />
@@ -205,7 +205,7 @@ export function TopMasterBar({
               data-no-window-drag="true"
               onClick={onOpenDoctor}
               title={`${t(language, "hfpWarningTip")} → ${t(language, "doctorTitle")}`}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num bg-studio-warn/15 border-studio-warn text-studio-warn font-semibold hover:bg-studio-warn/25"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num bg-studio-warn/10 border-studio-warn text-studio-warn font-semibold hover:bg-studio-warn/10"
             >
               <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
               <span>{`${t(language, "hfpWarningBadge")} ${outTelemetry}`}</span>
@@ -251,14 +251,14 @@ export function TopMasterBar({
             title={t(language, "doctorBtnTip")}
             className={`relative inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] transition-colors ${
               doctorProblems > 0
-                ? "border-studio-warn bg-studio-warn/15 text-studio-warn hover:bg-studio-warn/25"
+                ? "border-studio-warn bg-studio-warn/10 text-studio-warn hover:bg-studio-warn/10"
                 : "border-studio-border bg-studio-strip text-studio-muted hover:text-studio-text hover:border-studio-accent"
             }`}
           >
             <Stethoscope className="w-3 h-3" />
             <span className="hidden lg:inline">{t(language, "doctorBtn")}</span>
             {doctorProblems > 0 && (
-              <span className="min-w-[14px] h-[14px] px-1 rounded-full bg-studio-danger text-white text-[9px] font-bold leading-[14px] text-center mono-num">
+              <span className="min-w-[14px] h-[14px] px-1 rounded-full bg-studio-danger text-on-danger text-[9px] font-bold leading-[14px] text-center mono-num">
                 {doctorProblems}
               </span>
             )}
@@ -306,7 +306,7 @@ export function TopMasterBar({
               title={t(language, "sleepTimer")}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] mono-num transition-colors ${
                 sleepRemaining !== null
-                  ? "bg-studio-warn/15 border-studio-warn text-studio-warn font-semibold"
+                  ? "bg-studio-warn/10 border-studio-warn text-studio-warn font-semibold"
                   : "bg-studio-strip border-studio-border text-studio-muted hover:text-studio-text hover:border-studio-accent"
               }`}
             >
@@ -370,7 +370,7 @@ export function TopMasterBar({
             title={t(language, "hudToggleTip")}
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] transition-colors ${
               hudEnabled
-                ? "border-studio-accent bg-studio-accent/15 text-studio-accent"
+                ? "border-studio-accent bg-studio-accent/10 text-studio-accent"
                 : "border-studio-border bg-studio-strip text-studio-muted hover:text-studio-text hover:border-studio-accent"
             }`}
           >
@@ -409,7 +409,7 @@ export function TopMasterBar({
             onClick={() => void getCurrentWindow().close()}
             aria-label={tr(language, "Minimize to tray", "Свернуть в трей")}
             title={tr(language, "Minimize to tray", "Свернуть в трей")}
-            className="w-7 h-6 flex items-center justify-center rounded-sm text-studio-muted hover:text-white hover:bg-studio-danger"
+            className="w-7 h-6 flex items-center justify-center rounded-sm text-studio-muted hover:text-on-danger hover:bg-studio-danger"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -503,7 +503,7 @@ export function TopMasterBar({
                 title={inputMuted ? "Unmute default microphone" : "Mute default microphone"}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] mono-num font-semibold border transition-colors shrink-0 ${
                   inputMuted
-                    ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                    ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                     : "bg-studio-bg border-studio-border text-studio-muted hover:text-studio-text hover:border-studio-accent"
                 }`}
               >
@@ -526,7 +526,7 @@ export function TopMasterBar({
             title={tr(language, "Mute master output", "Выключить общий звук")}
             className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors ${
               masterMuted
-                ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                 : "bg-studio-active border-studio-border text-studio-text hover:border-studio-accent"
             }`}
           >
@@ -628,7 +628,7 @@ export function TopMasterBar({
                 <button
                   type="button"
                   onClick={submitNewProfile}
-                  className="px-2 py-1 text-xs bg-studio-accent text-studio-bg font-semibold rounded"
+                  className="px-2 py-1 text-xs bg-studio-accent text-on-accent font-semibold rounded"
                 >
                   OK
                 </button>

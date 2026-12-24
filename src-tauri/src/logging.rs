@@ -34,6 +34,10 @@ pub fn mark_startup_complete() {
     STARTUP_COMPLETE.store(true, Ordering::Release);
 }
 
+pub fn meter_debug_enabled() -> bool {
+    std::env::var_os("FLOWMIX_DEBUG_METERS").is_some_and(|v| v == "1")
+}
+
 /// Installs the global `tracing` subscriber writing to the rolling log file. Safe to call once;
 /// failures (read-only profile, full disk) leave logging disabled instead of aborting startup.
 pub fn init() {
@@ -58,7 +62,11 @@ pub fn init() {
     // Blocking writer on purpose: log volume is low, and lines must reach disk before a crash.
     let subscriber = tracing_subscriber::fmt()
         .with_writer(appender)
-        .with_max_level(tracing::Level::INFO)
+        .with_max_level(if meter_debug_enabled() {
+            tracing::Level::DEBUG
+        } else {
+            tracing::Level::INFO
+        })
         .with_thread_names(true)
         .with_target(false)
         .finish();

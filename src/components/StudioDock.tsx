@@ -21,6 +21,12 @@ import type {
   EqApoActionResult,
   EqApoStatus,
   EqBandConfig,
+  GameModeStatus,
+  GameProcessStatus,
+  ProfileRouteStatus,
+  HeadphoneAction,
+  HeadphoneCorrection,
+  HeadphoneModel,
   HoldDuckShortcut,
   HotkeyBinding,
   MidiConfig,
@@ -29,10 +35,11 @@ import type {
   ToggleDevicesConfig,
 } from "../types/audio";
 import { t } from "../lib/i18n";
+import { appMeterStatusText, useAppMeterUiState } from "../lib/meterStore";
 import type { DockTab } from "../lib/helpGuide";
 import { AutoDuckingPanel } from "./AutoDuckingPanel";
 import { HotkeysPanel } from "./HotkeysPanel";
-import { AutoScenesPanel } from "./AutoScenesPanel";
+import { AutoScenesPanel, gameStatusIsCurrent, gameStatusConfirmedActive } from "./AutoScenesPanel";
 import { MidiPanel } from "./MidiPanel";
 import { RoutingMatrixPanel } from "./RoutingMatrixPanel";
 import { ParametricEqPanel } from "./ParametricEqPanel";
@@ -41,11 +48,19 @@ interface StudioDockProps {
   language: AppLanguage;
   deviceAliases: Record<string, string>;
   duckingConfig: DuckingConfig;
+  appMeterConfigGeneration?: string;
+  duckingSourcePending?: boolean;
   holdDuck: HoldDuckShortcut;
   duckingActive: boolean;
   hotkeys: HotkeyBinding[];
   toggleDevices: ToggleDevicesConfig;
   autoScenes: AutoSceneConfig;
+  gameStatus: GameModeStatus | null;
+  routeStatuses: ProfileRouteStatus[] | null;
+  sceneMutationPending: boolean;
+  onDismissGame: (process: GameProcessStatus) => Promise<void>;
+  onSetProfileRoute: (profileId: string, appKey: string, outputDeviceId: string | null, remember: boolean) => Promise<void>;
+  onSetProfileFallback: (profileId: string, outputDeviceId: string | null) => Promise<void>;
   schedule: ScheduleConfig;
   midiConfig: MidiConfig;
   outputs: AudioDevice[];
@@ -56,6 +71,11 @@ interface StudioDockProps {
   activeProfileId: string | null;
   eqApoEnabled: boolean;
   eqApoStatus: EqApoStatus | null;
+  eqMutationPending: boolean;
+  eqOutputGeneration: number;
+  headphoneCorrection: HeadphoneCorrection | null;
+  headphoneSuggestion: HeadphoneModel | null;
+  onHeadphoneAction: (deviceId: string, action: HeadphoneAction) => Promise<EqApoStatus>;
   perAppRoutingSupported: boolean;
   mirrorConfig?: AudioMirrorConfig;
   sidetoneConfig?: SidetoneConfig;
@@ -63,20 +83,21 @@ interface StudioDockProps {
   /** Simple view: only Auto-Ducking and EQ; hotkeys, rules, MIDI and routing stay in Studio view. */
   simpleMode: boolean;
   onDuckingChange: (next: DuckingConfig) => void;
+  onSetIsolatedAppMeter: (enabled: boolean) => void;
   onHoldDuckSave: (next: HoldDuckShortcut) => void;
   onManualHoldDuck: (hold: boolean) => void;
   onHotkeysSave: (next: HotkeyBinding[]) => void;
   onToggleDevicesSave: (next: ToggleDevicesConfig) => void;
-  onAutoScenesSave: (next: AutoSceneConfig) => void;
+  onAutoScenesSave: (next: AutoSceneConfig) => Promise<void>;
   onScheduleSave: (next: ScheduleConfig) => void;
   onMidiSave: (next: MidiConfig) => void;
   onRouteAppOutput: (appKey: string, deviceId: string | null) => void;
-  onSetEqApoEnabled: (enabled: boolean) => void;
+  onSetEqApoEnabled: (enabled: boolean) => Promise<EqApoStatus>;
   onSaveProfileEqBands: (
     profileId: string,
     bands: EqBandConfig[],
     autoPreamp: boolean
-  ) => void;
+  ) => Promise<EqApoStatus>;
   onRefreshEqApo: () => Promise<EqApoStatus>;
   onInstallEqApo: () => Promise<EqApoActionResult>;
   onOpenEqApoConfigurator: () => Promise<EqApoActionResult>;
@@ -91,11 +112,19 @@ export function StudioDock({
   language,
   deviceAliases,
   duckingConfig,
+  appMeterConfigGeneration,
+  duckingSourcePending = false,
   holdDuck,
   duckingActive,
   hotkeys,
   toggleDevices,
   autoScenes,
+  gameStatus,
+  routeStatuses,
+  sceneMutationPending,
+  onDismissGame,
+  onSetProfileRoute,
+  onSetProfileFallback,
   schedule,
   midiConfig,
   outputs,
@@ -106,12 +135,18 @@ export function StudioDock({
   activeProfileId,
   eqApoEnabled,
   eqApoStatus,
+  eqMutationPending,
+  eqOutputGeneration,
+  headphoneCorrection,
+  headphoneSuggestion,
+  onHeadphoneAction,
   perAppRoutingSupported,
   mirrorConfig,
   sidetoneConfig,
   compactMode,
   simpleMode,
   onDuckingChange,
+  onSetIsolatedAppMeter,
   onHoldDuckSave,
   onManualHoldDuck,
   onHotkeysSave,
@@ -133,6 +168,7 @@ export function StudioDock({
   const tab = simpleMode && chosenTab !== "ducking" && chosenTab !== "eq" ? "ducking" : chosenTab;
   const [collapsed, setCollapsed] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
+  const dockBodyRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!focusTab) return;
@@ -143,18 +179,33 @@ export function StudioDock({
     return () => cancelAnimationFrame(id);
   }, [focusTab]);
 
+  useEffect(() => {
+    if (dockBodyRef.current) dockBodyRef.current.scrollTop = 0;
+  }, [tab, collapsed]);
+
+  const appMeterState = useAppMeterUiState({
+    appKey: duckingConfig.trigger_app_key, enabled: duckingConfig.enabled,
+    consented: duckingConfig.isolated_app_meter === true, pending: duckingSourcePending,
+    configGeneration: appMeterConfigGeneration,
+  });
+
   if (compactMode) {
     return null;
   }
 
   const activeHotkeyCount = hotkeys.filter((h) => h.enabled && h.vk !== 0).length;
   const activeRulesCount = autoScenes.rules.filter((r) => r.enabled).length;
+  const gameCurrent = gameStatusIsCurrent(autoScenes, activeProfileId, gameStatus);
+  const gameActive = gameStatusConfirmedActive(autoScenes, activeProfileId, gameStatus);
+  const gamePending = gameCurrent && (gameStatus?.phase === "pending" || gameStatus?.phase === "entering" ||
+    gameStatus?.phase === "restoring" || (gameStatus?.phase === "active" && !gameActive));
   const activeMidiCount = midiConfig.bindings.filter((b) => b.enabled).length;
 
   return (
-    <section ref={sectionRef} className="bg-studio-strip border-t border-studio-border shrink-0">
+    <section ref={sectionRef} className={"bg-studio-strip border-t border-studio-border flex flex-col " +
+      (collapsed ? "shrink-0" : "shrink min-h-[min(10rem,35vh)] max-h-[48vh]")}>
       {/* Tab Header */}
-      <div className="px-3 py-1.5 flex items-center justify-between border-b border-studio-border/80">
+      <div className="px-3 py-1.5 flex items-center justify-between border-b border-studio-border/80 shrink-0">
         <div className="flex items-center gap-1.5 flex-wrap">
           <button
             type="button"
@@ -171,11 +222,13 @@ export function StudioDock({
             <MicOff className="w-3.5 h-3.5 text-studio-warn" />
             <span>{t(language, "dockDucking")}</span>
             <span
+              title={appMeterState === "not_app" ? undefined : appMeterStatusText(language, appMeterState)}
+              aria-label={appMeterState === "not_app" ? undefined : appMeterStatusText(language, appMeterState)}
               className={`w-1.5 h-1.5 rounded-full ${
                 duckingActive
                   ? "bg-studio-warn"
                   : duckingConfig.enabled
-                    ? "bg-studio-green"
+                    ? (appMeterState === "not_app" || appMeterState === "ready" ? "bg-studio-green" : "bg-studio-warn")
                     : "bg-studio-dim"
               }`}
             />
@@ -219,9 +272,9 @@ export function StudioDock({
             <span>{t(language, "dockRules")}</span>
             <span
               className={`text-[10px] mono-num px-1 bg-studio-bg border rounded-sm ${
-                autoScenes.active_rule_id
+                autoScenes.active_rule_id || gameActive
                   ? "border-studio-green text-studio-green"
-                  : "border-studio-border text-studio-muted"
+                  : gamePending ? "border-studio-warn text-studio-warn" : "border-studio-border text-studio-muted"
               }`}
             >
               {activeRulesCount}
@@ -306,6 +359,8 @@ export function StudioDock({
           <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
+            aria-expanded={!collapsed}
+            aria-controls="flowmix-dock-controls"
             className="flex items-center gap-1 px-2 py-1 text-[11px] text-studio-muted hover:text-studio-text"
           >
             <span>{collapsed ? t(language, "dockExpand") : t(language, "dockCollapse")}</span>
@@ -315,18 +370,23 @@ export function StudioDock({
       </div>
 
       {!collapsed && (
-        <div className="p-3">
+        <div ref={dockBodyRef} id="flowmix-dock-controls" role="region" tabIndex={0}
+          aria-label={language === "ru" ? "Настройки открытой вкладки" : "Open dock controls"}
+          className="p-3 min-h-0 overflow-y-auto overscroll-contain focus-visible:outline focus-visible:outline-1 focus-visible:outline-studio-focus">
           {tab === "ducking" ? (
             <AutoDuckingPanel
               language={language}
               deviceAliases={deviceAliases}
               config={duckingConfig}
+              appMeterConfigGeneration={appMeterConfigGeneration}
+              configPending={duckingSourcePending}
               holdDuck={holdDuck}
               duckingActive={duckingActive}
               groups={groups}
               outputs={outputs}
               inputs={inputs}
               onChange={onDuckingChange}
+              onSetIsolatedAppMeter={onSetIsolatedAppMeter}
               onSaveHoldDuck={onHoldDuckSave}
               onManualHoldDuck={onManualHoldDuck}
             />
@@ -350,6 +410,13 @@ export function StudioDock({
               schedule={schedule}
               profiles={profiles}
               groups={groups}
+              activeProfileId={activeProfileId}
+              outputs={outputs}
+              deviceAliases={deviceAliases}
+              gameStatus={gameStatus}
+              sceneMutationPending={sceneMutationPending}
+              onDismissGame={onDismissGame}
+              onSetProfileFallback={onSetProfileFallback}
               onSave={onAutoScenesSave}
               onSaveSchedule={onScheduleSave}
             />
@@ -371,6 +438,12 @@ export function StudioDock({
               perAppRoutingSupported={perAppRoutingSupported}
               mirrorConfig={mirrorConfig}
               sidetoneConfig={sidetoneConfig}
+              profiles={profiles}
+              activeProfileId={activeProfileId}
+              routeStatuses={routeStatuses}
+              sceneMutationPending={sceneMutationPending}
+              onSetProfileRoute={onSetProfileRoute}
+              onSetProfileFallback={onSetProfileFallback}
               onRouteAppOutput={onRouteAppOutput}
             />
           ) : (
@@ -379,6 +452,13 @@ export function StudioDock({
               activeProfile={profiles.find((p) => p.id === activeProfileId) ?? null}
               eqApoEnabled={eqApoEnabled}
               eqApoStatus={eqApoStatus}
+              eqMutationPending={eqMutationPending}
+              outputGeneration={eqOutputGeneration}
+              deviceId={defaultOutputId}
+              deviceName={outputs.find((d) => d.id === defaultOutputId)?.name ?? null}
+              correction={headphoneCorrection}
+              suggestion={headphoneSuggestion}
+              onHeadphoneAction={onHeadphoneAction}
               onSetEqApoEnabled={onSetEqApoEnabled}
               onSaveProfileEqBands={onSaveProfileEqBands}
               onRefreshEqApo={onRefreshEqApo}

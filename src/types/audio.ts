@@ -69,7 +69,19 @@ export interface AudioSnapshot {
   sleep_fade_remaining_sec?: number | null;
 }
 
+export type AppMeterState = "consent_required" | "waiting_for_app" | "acquiring" | "ready" | "ambiguous" | "unavailable";
+
+export interface AppMeterStatus {
+  app_key: string;
+  state: AppMeterState;
+  /** Decimal u64 from the authoritative active settings and process-measurement lease. */
+  config_generation: string;
+  generation: string;
+}
+
 export interface MeterFrame {
+  /** Only the explicitly selected enabled app trigger; null when disabled or a device source. */
+  app_meter_status?: AppMeterStatus | null;
   master_peak: number;
   mic_peak: number;
   trigger_peak: number;
@@ -84,6 +96,8 @@ export interface MeterFrame {
 export interface DuckingConfig {
   enabled: boolean;
   trigger_app_key: string;
+  /** Local opt-in to scoped process peak measurement. Legacy/missing means false. */
+  isolated_app_meter?: boolean;
   target_app_keys: string[];
   duck_mode?: "targets" | "all_except";
   whitelist_app_keys?: string[];
@@ -211,6 +225,39 @@ export interface EqBandConfig {
   enabled: boolean;
 }
 
+export interface HeadphoneCorrection {
+  model: string;
+  source: string;
+  preamp_db: number;
+  bands: EqBandConfig[];
+  enabled: boolean;
+}
+
+export interface HeadphoneModel {
+  name: string;
+  presets: HeadphoneCorrection[];
+}
+
+/** Opaque references from an explicitly requested online AutoEq results lookup.
+ * A source_id expires on the next lookup. No arbitrary URL goes over IPC. */
+export interface AutoEqOnlineSource {
+  source_id: string;
+  model: string;
+  source: string;
+  recommended: boolean;
+}
+
+export interface AutoEqOnlineSources {
+  sources: AutoEqOnlineSource[];
+  truncated: boolean;
+}
+
+export type HeadphoneAction =
+  | { kind: "apply"; correction: HeadphoneCorrection }
+  | { kind: "enable"; enabled: boolean }
+  | { kind: "compare"; before: boolean }
+  | { kind: "dismiss" | "forget" };
+
 export interface EqApoStatus {
   installed: boolean;
   writable: boolean;
@@ -218,6 +265,11 @@ export interface EqApoStatus {
   presets: string[];
   active_preset?: string | null;
   active_device_apo_enabled?: boolean | null;
+  output_id?: string | null;
+  before?: boolean;
+  revision?: number;
+  preamp_db?: number | null;
+  correction_written?: boolean;
   error?: string | null;
 }
 
@@ -226,11 +278,37 @@ export interface EqApoActionResult {
   target: string;
 }
 
+/** A separately remembered, machine-local per-app output. Null explicitly means system default. */
+export interface ProfileAppRoute {
+  app_key: string;
+  output_device_id: string | null;
+}
+
+export type ProfileRouteMode = "permanent" | "temporary" | "restore";
+export type ProfileRouteState =
+  | "pending" | "already_set" | "applied" | "restore_pending" | "suppressed"
+  | "apply_failed" | "restore_failed" | "indeterminate" | "unsupported";
+
+/** Policy readback, not a measurement of audible output. Null is SystemDefault only
+ * when the associated value is known; observed_known distinguishes unknown. */
+export interface ProfileRouteStatus {
+  app_key: string;
+  mode: ProfileRouteMode;
+  state: ProfileRouteState;
+  requested_output_id: string | null;
+  effective_output_id: string | null;
+  effective_known: boolean;
+  observed_output_id: string | null;
+  observed_known: boolean;
+}
+
 export interface AudioProfile {
   id: string;
   name: string;
   is_builtin: boolean;
   output_device_id: string | null;
+  fallback_output_device_id?: string | null;
+  app_output_routes?: ProfileAppRoute[];
   input_device_id: string | null;
   master_volume: number;
   master_muted: boolean;
@@ -253,10 +331,39 @@ export interface AutoSceneRule {
   enabled: boolean;
 }
 
+export interface GameModeConfig {
+  enabled: boolean;
+  profile_id: string | null;
+  excluded_exes: string[];
+}
+
+export interface GameProcessStatus {
+  pid: number;
+  /** Win32 FILETIME encoded as a string, never coerced to Number. */
+  started_at: string;
+  exe_name: string;
+}
+
+export type GameModePhase = "idle" | "pending" | "entering" | "active" | "restoring" | "suppressed";
+export type GameModeReason =
+  | "idle" | "disabled" | "profile_missing" | "no_candidate" | "confirming"
+  | "detected" | "already_selected" | "process_exited" | "user_excluded"
+  | "preference_changed" | "higher_priority" | "manual_override"
+  | "previous_profile_missing" | "apply_failed" | "restore_failed" | "restored" | "recovery_pending";
+
+export interface GameModeStatus {
+  phase: GameModePhase;
+  reason: GameModeReason;
+  process: GameProcessStatus | null;
+  profile_id: string | null;
+  elapsed_ms: number;
+}
+
 export interface AutoSceneConfig {
   enabled: boolean;
   rules: AutoSceneRule[];
   active_rule_id: string | null;
+  game_mode?: GameModeConfig;
 }
 
 export interface RunningProcessInfo {
@@ -311,6 +418,8 @@ export interface MidiActivityEvent {
 }
 
 export interface AppConfig {
+  /** Runtime-only meter context; never persisted or shared in scene codes. */
+  app_meter_config_generation?: string;
   active_profile_id: string | null;
   profiles: AudioProfile[];
   pinned_apps: PinnedAppConfig[];
@@ -337,6 +446,8 @@ export interface AppConfig {
   sidetone?: SidetoneConfig;
   hud?: HudConfig;
   eq_apo_enabled?: boolean;
+  headphone_eq?: Record<string, HeadphoneCorrection>;
+  autoeq_dismissed?: string[];
   safe_new_app_ceiling?: number | null;
   doctor_ignored_apps?: string[];
   /** Look for a new release on GitHub at startup and once a day (default on). */
@@ -347,7 +458,7 @@ export type DoctorSeverity = "problem" | "info";
 
 export type DoctorFix =
   | { kind: "disable_windows_ducking" }
-  | { kind: "set_default_input"; device_id: string }
+  | { kind: "set_communications_input"; expected_id: string; device_id: string }
   | { kind: "restore_app_volume"; app_key: string }
   | { kind: "raise_master" }
   | { kind: "open_eq_apo_configurator" };

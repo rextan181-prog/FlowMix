@@ -66,7 +66,7 @@ export function WindowsDuckingNotice({ language, className = "" }: { language: A
         type="button"
         disabled={busy}
         onClick={() => void fix()}
-        className="shrink-0 px-2 py-1 rounded border border-studio-warn text-studio-warn font-semibold hover:bg-studio-warn/15 disabled:opacity-50"
+        className="shrink-0 px-2 py-1 rounded border border-studio-warn text-studio-warn font-semibold hover:bg-studio-warn/10 disabled:opacity-50"
       >
         {t(language, "winDuckFix")}
       </button>

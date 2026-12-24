@@ -17,7 +17,7 @@ import {
 import type { AppChannelGroup, AppLanguage, AudioDevice } from "../types/audio";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 import { HorizontalStudioFader, VerticalStudioFader } from "./StudioFader";
-import { appVolumeDbString, formatPercent } from "../lib/meterStore";
+import { appMeterStatusText, appVolumeDbString, formatPercent, useAppMeterView } from "../lib/meterStore";
 import { getDeviceDisplayName, getShortDeviceDisplayName, t, tr } from "../lib/i18n";
 import { useAppIcon } from "../lib/iconStore";
 import type { ReactNode } from "react";
@@ -28,9 +28,13 @@ interface ChannelStripProps {
   group: AppChannelGroup;
   isDuckTarget?: boolean;
   isDuckTrigger?: boolean;
+  duckingEnabled?: boolean;
+  duckingIsolatedAppMeter?: boolean;
+  appMeterConfigGeneration?: string;
+  duckingSourcePending?: boolean;
   outputs: AudioDevice[];
   perAppRoutingSupported: boolean;
-  /** Simple view: fader, level and mute only; the rest stays in the ⋯ menu and Studio view. */
+  /** Simple rows: fader, level and mute only; the rest stays in the ⋯ menu and Studio view. */
   simple?: boolean;
   isDragging: boolean;
   isDropTarget: boolean;
@@ -59,6 +63,10 @@ export function ChannelStrip({
   group,
   isDuckTarget = false,
   isDuckTrigger = false,
+  duckingEnabled = false,
+  duckingIsolatedAppMeter = false,
+  appMeterConfigGeneration,
+  duckingSourcePending = false,
   outputs,
   perAppRoutingSupported,
   simple = false,
@@ -85,6 +93,7 @@ export function ChannelStrip({
   const [routeMenuOpen, setRouteMenuOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [sessionsAlignRight, setSessionsAlignRight] = useState(false);
+  const [simplePopupPos, setSimplePopupPos] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   const [contextPos, setContextPos] = useState<{ x: number; y: number } | null>(null);
   const [editingVol, setEditingVol] = useState(false);
   const [draftVol, setDraftVol] = useState("");
@@ -123,16 +132,35 @@ export function ChannelStrip({
       }
     };
 
+    const onScroll = (e: Event) => {
+      if (!simple) return;
+      const target = e.target;
+      if (target instanceof Node && (routeMenuRef.current?.contains(target) ||
+        sessionsRef.current?.contains(target) || contextRef.current?.contains(target))) return;
+      setRouteMenuOpen(false);
+      setSessionsOpen(false);
+      setContextPos(null);
+    };
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
     window.addEventListener("mousedown", onDown);
     window.addEventListener("keydown", onKey);
     return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [routeMenuOpen, sessionsOpen, contextPos]);
+  }, [routeMenuOpen, sessionsOpen, contextPos, simple]);
+
+  useEffect(() => {
+    setRouteMenuOpen(false);
+    setSessionsOpen(false);
+    setContextPos(null);
+  }, [simple]);
 
   const handleHeaderWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (routeMenuOpen || sessionsOpen || contextPos) return;
+    if (simple || routeMenuOpen || sessionsOpen || contextPos) return;
     const dominant = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     if (Math.abs(dominant) > 0) {
       e.stopPropagation();
@@ -163,7 +191,22 @@ export function ChannelStrip({
     setContextPos({ x, y });
   };
 
-  const openSessionsPopover = () => {
+  // Simple rows scroll vertically. A viewport-positioned menu avoids clipping
+  // the existing route and session controls at the last visible row.
+  const positionSimplePopup = (anchor: HTMLElement, width: number, height: number) => {
+    const rect = anchor.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom - 12;
+    const above = rect.top - 12;
+    const openBelow = below >= height || below >= above;
+    const maxHeight = Math.max(48, Math.min(height, openBelow ? below : above));
+    setSimplePopupPos({
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      top: openBelow ? rect.bottom + 4 : Math.max(8, rect.top - maxHeight - 4),
+      maxHeight,
+    });
+  };
+  const openSessionsPopover = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (simple && !sessionsOpen) positionSimplePopup(e.currentTarget, 288, 340);
     if (!sessionsOpen && cardRef.current) {
       const rect = cardRef.current.getBoundingClientRect();
       setSessionsAlignRight(rect.left + 292 > window.innerWidth);
@@ -181,13 +224,24 @@ export function ChannelStrip({
   const deviceBadgeText =
     group.device_count > 1 ? `${shortBadge} +${group.device_count - 1}` : shortBadge;
 
+  const meterSelection = {
+    appKey: isDuckTrigger ? group.app_key : "__mic__",
+    enabled: duckingEnabled, consented: duckingIsolatedAppMeter, pending: duckingSourcePending,
+    configGeneration: appMeterConfigGeneration,
+  };
+  const { state: appMeterState, lease: appMeterLease } = useAppMeterView(meterSelection);
+  const appMeterReady = isDuckTrigger && appMeterState === "ready" && appMeterLease !== null;
+  const suppressUnverifiedPeak = isDuckTrigger && (duckingEnabled || duckingSourcePending) && !appMeterReady;
+  const triggerStatusText = appMeterStatusText(language, appMeterState);
   const statusLedColor = group.is_muted
     ? "bg-studio-danger"
     : group.is_ducked
       ? "bg-studio-warn"
-      : isDuckTrigger
+      : appMeterReady
         ? "bg-studio-green"
-        : group.is_active
+        : suppressUnverifiedPeak
+          ? "bg-studio-warn"
+          : group.is_active
           ? "bg-studio-accent"
           : "bg-studio-border";
 
@@ -200,7 +254,7 @@ export function ChannelStrip({
         onDrop();
       }}
       onContextMenu={handleContextMenu}
-      className={`relative w-[124px] shrink-0 bg-studio-strip border rounded flex flex-col justify-between p-1.5 pt-2 transition-all select-none ${
+      className={`relative shrink-0 bg-studio-strip border rounded transition-colors select-none ${simple ? "w-full min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5 px-2.5 py-2" : "w-[124px] min-h-[336px] flex flex-col gap-1 p-1.5 pt-2"} ${
         isDropTarget
           ? "border-studio-accent ring-1 ring-studio-accent/50"
           : group.is_soloed
@@ -208,9 +262,9 @@ export function ChannelStrip({
             : group.is_ducked
               ? "border-studio-warn"
               : group.is_locked
-                ? "border-[#4A5568]"
+                ? "border-studio-control"
                 : "border-studio-border"
-      } ${isDragging ? "opacity-45 scale-[0.98]" : group.is_active ? "opacity-100" : "opacity-55"}`}
+      } ${isDragging ? "opacity-65" : "opacity-100"}`}
     >
       {/* Top 2px Status LED Bar */}
       <div className={`absolute inset-x-0 top-0 h-[2px] rounded-t pointer-events-none ${statusLedColor}`} />
@@ -218,9 +272,9 @@ export function ChannelStrip({
       {/* Header: Pin + Active Flags on left, Drag Grip + Badge + More on right */}
       <div
         onWheel={handleHeaderWheel}
-        className="flex flex-col items-center gap-1"
+        className={simple ? "flex flex-1 basis-[172px] min-w-0 flex-wrap items-center gap-1.5" : "shrink-0 flex flex-col items-center gap-1"}
       >
-        <div className="w-full flex items-center justify-between gap-0.5">
+        <div className={simple ? "order-3 flex items-center gap-1 shrink-0" : "w-full flex items-center justify-between gap-0.5"}>
           <div className="flex items-center gap-0.5">
             {(!simple || group.is_pinned) && (
             <button
@@ -242,7 +296,7 @@ export function ChannelStrip({
                 type="button"
                 onClick={() => onToggleLock(group.app_key, false)}
                 title={t(language, "unlockVol")}
-                className="p-0.5 rounded border bg-studio-warn/15 border-studio-warn/70 text-studio-warn"
+                className="p-0.5 rounded border bg-studio-warn/10 border-studio-warn/70 text-studio-warn"
               >
                 <Lock className="w-2.5 h-2.5" />
               </button>
@@ -255,8 +309,8 @@ export function ChannelStrip({
                 title={t(language, "peakGuardOn")}
                 className={`p-0.5 rounded border ${
                   group.peak_guard_active
-                    ? "bg-studio-warn/25 border-studio-warn text-studio-warn animate-pulse"
-                    : "bg-studio-green/15 border-studio-green/70 text-studio-green"
+                    ? "bg-studio-warn/10 border-studio-warn text-studio-warn animate-pulse"
+                    : "bg-studio-green/10 border-studio-green/70 text-studio-green"
                 }`}
               >
                 <Shield className="w-2.5 h-2.5" />
@@ -274,8 +328,8 @@ export function ChannelStrip({
                 }
                 className={`px-1 py-0.5 rounded border text-[8px] mono-num font-bold leading-none ${
                   group.dca_group === "A"
-                    ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
-                    : "bg-studio-warn/20 border-studio-warn text-studio-warn"
+                    ? "bg-studio-accent/10 border-studio-accent text-studio-accent"
+                    : "bg-studio-warn/10 border-studio-warn text-studio-warn"
                 }`}
               >
                 {group.dca_group}
@@ -307,7 +361,7 @@ export function ChannelStrip({
                 title={tr(language, `Show ${group.sessions.length} streams of ${group.app_name}`, `Показать потоки ${group.app_name}: ${group.sessions.length}`)}
                 className={`flex items-center gap-0.5 px-1 py-0.5 text-[9px] mono-num border rounded transition-colors ${
                   sessionsOpen
-                    ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
+                    ? "bg-studio-accent/10 border-studio-accent text-studio-accent"
                     : "bg-studio-active border-studio-border text-studio-accent hover:border-studio-accent"
                 }`}
               >
@@ -336,9 +390,8 @@ export function ChannelStrip({
             {sessionsOpen && hasMultiple && (
               <div
                 onWheel={(e) => e.stopPropagation()}
-                className={`absolute ${
-                  sessionsAlignRight ? "right-0" : "left-0"
-                } top-full mt-1.5 z-50 w-72 bg-studio-strip border border-studio-border rounded p-2 shadow-2xl`}
+                style={simple ? simplePopupPos ?? undefined : undefined}
+                className={`${simple ? "fixed overflow-y-auto" : `absolute ${sessionsAlignRight ? "right-0" : "left-0"} top-full mt-1.5`} z-50 w-72 bg-studio-strip border border-studio-border rounded p-2 shadow-2xl`}
               >
                 <div className="flex items-center justify-between gap-2 pb-1.5 mb-1.5 border-b border-studio-border">
                   <div className="min-w-0">
@@ -358,6 +411,7 @@ export function ChannelStrip({
                   </button>
                 </div>
 
+                {isDuckTrigger && <p className="mb-1.5 text-[10px] text-studio-muted">{t(language, "duckRawSessionPeaks")}</p>}
                 <div className="max-h-64 overflow-y-auto flex flex-col gap-1.5 pr-0.5">
                   {group.sessions.map((sess) => (
                     <div
@@ -415,7 +469,7 @@ export function ChannelStrip({
                           onClick={() => onSessionMute(sess.session_id, !sess.muted)}
                           className={`px-1.5 py-0.5 text-[10px] mono-num font-semibold rounded-sm border shrink-0 ${
                             sess.muted
-                              ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                              ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                               : "bg-studio-active border-studio-border text-studio-muted hover:text-studio-text"
                           }`}
                         >
@@ -439,9 +493,9 @@ export function ChannelStrip({
             onDragStart();
           }}
           onDragEnd={onDragEnd}
-          className="w-full flex flex-col items-center gap-1 cursor-grab active:cursor-grabbing"
+          className={`${simple ? "order-1 flex flex-1 basis-[104px] min-w-0 items-center gap-2" : "w-full flex flex-col items-center gap-1"} cursor-grab active:cursor-grabbing`}
         >
-          <div className="w-8 h-8 rounded bg-studio-bg border border-studio-border flex items-center justify-center overflow-hidden">
+          <div className={`w-8 h-8 shrink-0 rounded bg-studio-bg border border-studio-border flex items-center justify-center overflow-hidden ${group.is_active ? "" : "opacity-60"}`}>
             <AppIconImg
               appKey={group.app_key}
               inline={group.icon_base64}
@@ -453,18 +507,20 @@ export function ChannelStrip({
 
           <div
             title={group.exe_path || group.app_name}
-            className="w-full text-center text-[11px] font-medium text-studio-text truncate leading-tight"
+            className={`${simple ? "flex-1 min-w-0 text-left text-xs" : "w-full text-center text-[11px]"} font-medium text-studio-text truncate leading-tight`}
           >
             {group.app_name}
+            {simple && !group.is_active && <span className="block text-[9px] text-studio-muted">{tr(language, "Inactive", "\u041d\u0435\u0430\u043a\u0442\u0438\u0432\u0435\u043d")}</span>}
           </div>
         </div>
 
         {/* Output Device Badge / Per-App Router Popover */}
-        <div ref={routeMenuRef} className="relative w-full flex justify-center">
+        <div ref={routeMenuRef} className={simple ? "relative order-2 flex max-w-[116px] min-w-0" : "relative w-full flex justify-center"}>
           {canRoute ? (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                if (simple && !routeMenuOpen) positionSimplePopup(e.currentTarget, 224, 240);
                 setSessionsOpen(false);
                 setRouteMenuOpen((o) => !o);
               }}
@@ -488,7 +544,7 @@ export function ChannelStrip({
           )}
 
           {routeMenuOpen && canRoute && (
-            <div className="absolute left-0 top-full mt-1 z-50 w-56 bg-studio-active border border-studio-border rounded p-1 shadow-xl">
+            <div style={simple ? simplePopupPos ?? undefined : undefined} className={`${simple ? "fixed overflow-y-auto" : "absolute left-0 top-full mt-1"} z-50 w-56 bg-studio-active border border-studio-border rounded p-1 shadow-xl`}>
               <div className="px-2 py-1 text-[9px] uppercase tracking-wider text-studio-dim border-b border-studio-border mb-1">
                 {t(language, "routeOutputTitle")}: {group.app_name}
               </div>
@@ -532,58 +588,85 @@ export function ChannelStrip({
         </div>
 
         {/* Status Indicator: GUARD / DUCKED / LOCKED / DUCK TARGET / TRIGGER */}
-        <div className="h-4 flex items-center justify-center gap-1">
+        <div className={simple ? "order-4 flex items-center gap-1" : "min-h-5 shrink-0 flex items-center justify-center gap-1"}>
           {group.peak_guard_active ? (
-            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-danger/20 border border-studio-danger text-studio-danger rounded-sm">
+            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-danger/10 border border-studio-danger text-studio-danger rounded-sm">
               {t(language, "guardedTag")}
             </span>
           ) : group.is_ducked ? (
-            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-warn/15 border border-studio-warn text-studio-warn rounded-sm">
+            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-warn/10 border border-studio-warn text-studio-warn rounded-sm">
               {t(language, "duckedTag")}
             </span>
           ) : group.is_locked ? (
-            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-bg border border-[#4A5568] text-studio-muted rounded-sm">
+            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-bg border border-studio-control text-studio-muted rounded-sm">
               {t(language, "lockedTag")}
             </span>
           ) : isDuckTrigger ? (
-            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-accent/10 border border-studio-accent/50 text-studio-accent rounded-sm">
-              {t(language, "triggerTag")}
+            <span title={triggerStatusText} aria-label={triggerStatusText}
+              className={"px-1.5 py-0.5 text-[9px] mono-num font-semibold rounded-sm border " +
+                (appMeterReady ? "bg-studio-green/10 border-studio-green text-studio-green" :
+                  suppressUnverifiedPeak ? "bg-studio-warn/10 border-studio-warn text-studio-warn" : "bg-studio-strip border-studio-border text-studio-muted")}>
+              {t(language, appMeterReady ? "duckMeterTagReady" : suppressUnverifiedPeak ? "duckMeterTagUnready" : "duckMeterTagSelected")}
             </span>
           ) : isDuckTarget ? (
-            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-warn/10 border border-studio-warn/40 text-studio-warn/80 rounded-sm">
+            <span className="px-1.5 py-0.5 text-[9px] mono-num font-semibold bg-studio-warn/10 border border-studio-warn/40 text-studio-warn rounded-sm">
               {t(language, "duckTargetTag")}
             </span>
+          ) : !simple && !group.is_active ? (
+            <span className="text-[9px] text-studio-muted">{tr(language, "Inactive", "\u041d\u0435\u0430\u043a\u0442\u0438\u0432\u0435\u043d")}</span>
           ) : null}
         </div>
       </div>
 
       {/* Body (Scroll = fine adjust unless Locked): Fader + 60 FPS Meter + M/S */}
-      <div onWheel={handleBodyWheel} className="flex flex-col justify-between flex-1 min-h-0">
-        {/* The fader shrinks (116 → 64 px) when the window is short instead of clipping M/S. */}
-        <div className="flex-1 min-h-0 max-h-[120px] flex items-center justify-center gap-2 my-0.5">
+      <div onWheel={simple ? undefined : handleBodyWheel} className={simple ? "flex flex-[2] basis-[240px] min-w-0 items-center gap-2" : "flex flex-col justify-between flex-1 min-h-[188px] gap-1"}>
+        {/* Reserve usable fader height; the pane scrolls before controls can overlap. */}
+        <div className={simple ? "flex-1 min-w-[60px] flex flex-col gap-0.5" : "flex-1 min-h-[96px] max-h-[116px] flex items-center justify-center gap-2 my-0.5"}>
+          {simple ? (
+            <HorizontalStudioFader
+              value={group.volume}
+              step={0.01}
+              wheelAdjust={false}
+              muted={group.is_muted}
+              disabled={group.is_locked}
+              accentColor={group.is_ducked ? "rgb(var(--studio-warn))" : "rgb(var(--studio-accent))"}
+              resetValue={1}
+              ariaLabel={tr(language, `Volume: ${group.app_name}`, `\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c: ${group.app_name}`)}
+              onChange={(v) => onAppVolume(group.app_key, v)}
+              className="w-full"
+            />
+          ) : (
           <VerticalStudioFader
             language={language}
             value={group.volume}
             muted={group.is_muted}
             disabled={group.is_locked}
-            accentColor={group.is_ducked ? "#F59E0B" : "#38BDF8"}
+            accentColor={group.is_ducked ? "rgb(var(--studio-warn))" : "rgb(var(--studio-accent))"}
             compactHeight
             scale="app"
             onChange={(v) => onAppVolume(group.app_key, v)}
           />
-          <PeakMeterCanvas
-            source="group"
-            sourceKey={group.group_id}
-            orientation="vertical"
-            muted={group.is_muted || !group.is_active}
-            clipTooltip={t(language, "clipTip")}
-            peakReadoutRef={peakReadoutRef}
-            className="w-2.5 h-full min-h-[64px] max-h-[116px] border border-studio-border rounded-sm"
-          />
+          )}
+          {suppressUnverifiedPeak ? (
+            <div role="img" aria-label={triggerStatusText} title={triggerStatusText}
+              className={`${simple ? "w-full h-2" : "w-2.5 h-full min-h-[96px] max-h-[116px]"} border border-studio-warn/50 bg-studio-strip rounded-sm`} />
+          ) : (
+            <PeakMeterCanvas
+              key={appMeterLease ?? "windows"}
+              isolatedMeter={appMeterReady && appMeterLease ? { selection: meterSelection, lease: appMeterLease } : undefined}
+              source="group"
+              sourceKey={group.group_id}
+              orientation={simple ? "horizontal" : "vertical"}
+              muted={group.is_muted || !group.is_active}
+              clipTooltip={t(language, "clipTip")}
+              peakReadoutRef={peakReadoutRef}
+              className={`${simple ? "w-full h-2" : "w-2.5 h-full min-h-[96px] max-h-[116px]"} border border-studio-border rounded-sm`}
+            />
+          )}
         </div>
 
         {/* Footer: Readouts (clickable numeric input) + Pan + Mute / Solo */}
-        <div className="flex flex-col gap-1">
+        <div className={simple ? "flex flex-wrap items-center justify-end gap-1 shrink-0 max-w-[56%]" : "shrink-0 flex flex-col gap-1"}>
           <div
             onClick={() => {
               if (group.is_locked) return;
@@ -591,7 +674,7 @@ export function ChannelStrip({
               setEditingVol(true);
             }}
             title={group.is_locked ? t(language, "lockedTag") : t(language, "clickToTypeVol")}
-            className={`text-center leading-tight bg-studio-bg border border-studio-border rounded-sm py-0.5 ${
+            className={`text-center leading-tight bg-studio-bg border border-studio-border rounded-sm py-0.5 ${simple ? "min-w-[58px]" : ""} ${
               group.is_locked ? "cursor-not-allowed" : "hover:border-studio-dim cursor-text"
             }`}
           >
@@ -634,10 +717,10 @@ export function ChannelStrip({
                 <div className={`text-right leading-none ${simple ? "hidden" : ""}`}>
                   <div className="text-[7px] mono-num uppercase text-studio-dim">PK</div>
                   <span
-                    ref={peakReadoutRef}
+                    ref={suppressUnverifiedPeak ? undefined : peakReadoutRef}
                     className="text-[9px] mono-num text-studio-muted"
                   >
-                    -∞
+                    {suppressUnverifiedPeak ? "—" : "-∞"}
                   </span>
                 </div>
               </div>
@@ -645,21 +728,24 @@ export function ChannelStrip({
           </div>
 
           {(!simple || Math.abs(group.balance ?? 0) > 0.005) && (
+            <div className={simple ? "w-16 shrink-0" : ""}>
             <StereoPanControl
               language={language}
               balance={group.balance ?? 0}
               disabled={group.is_locked || !group.is_active}
               onChange={(b) => onAppBalance(group.app_key, b)}
             />
+            </div>
           )}
 
-          <div className={`grid gap-1 ${simple && !group.is_soloed ? "grid-cols-1" : "grid-cols-2"}`}>
+          <div className={`grid gap-1 ${simple ? "shrink-0" : ""} ${simple && !group.is_soloed ? "grid-cols-1" : "grid-cols-2"}`}>
             <button
               type="button"
               onClick={() => onAppMute(group.app_key, !group.is_muted)}
-              className={`py-1 text-[11px] mono-num font-semibold rounded-sm border transition-colors ${
+              aria-pressed={group.is_muted}
+              className={`${simple ? "px-2" : ""} py-1 text-[11px] mono-num font-semibold rounded-sm border transition-colors ${
                 group.is_muted
-                  ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+                  ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
                   : "bg-studio-active border-studio-border text-studio-muted hover:text-studio-text"
               }`}
             >
@@ -669,9 +755,10 @@ export function ChannelStrip({
             <button
               type="button"
               onClick={() => onAppSolo(group.app_key, !group.is_soloed)}
-              className={`py-1 text-[11px] mono-num font-semibold rounded-sm border transition-colors ${
+              aria-pressed={group.is_soloed}
+              className={`${simple ? "px-2" : ""} py-1 text-[11px] mono-num font-semibold rounded-sm border transition-colors ${
                 group.is_soloed
-                  ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
+                  ? "bg-studio-accent/10 border-studio-accent text-studio-accent"
                   : "bg-studio-active border-studio-border text-studio-muted hover:text-studio-text"
               }`}
             >
@@ -785,8 +872,8 @@ export function ChannelStrip({
                     className={`px-1.5 py-0.5 text-[10px] mono-num font-semibold rounded-sm border ${
                       active
                         ? opt === "B"
-                          ? "bg-studio-warn/20 border-studio-warn text-studio-warn"
-                          : "bg-studio-accent/20 border-studio-accent text-studio-accent"
+                          ? "bg-studio-warn/10 border-studio-warn text-studio-warn"
+                          : "bg-studio-accent/10 border-studio-accent text-studio-accent"
                         : "bg-studio-bg border-studio-border text-studio-dim hover:text-studio-text"
                     }`}
                   >

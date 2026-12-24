@@ -159,6 +159,9 @@ pub struct MeterFrame {
     pub mic_peak: f32,
     pub trigger_peak: f32,
     pub ducking_active: bool,
+    /// Selected app-source measurement readiness; absent for disabled, mic/input/output.
+    #[serde(default)]
+    pub app_meter_status: Option<AppMeterStatus>,
     /// Keyed by `group_id` for channel strip peak meters
     pub groups: HashMap<String, f32>,
     /// Keyed by `app_key`
@@ -173,6 +176,26 @@ pub struct MeterFrame {
     pub sessions: HashMap<String, f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppMeterState {
+    ConsentRequired,
+    WaitingForApp,
+    Acquiring,
+    Ready,
+    Ambiguous,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppMeterStatus {
+    pub app_key: String,
+    pub state: AppMeterState,
+    /// Decimal u64 strings: no precision loss across the JS boundary.
+    pub config_generation: String,
+    pub generation: String,
+}
+
 fn default_duck_mode() -> String {
     "targets".to_string()
 }
@@ -183,6 +206,9 @@ pub struct DuckingConfig {
     pub enabled: bool,
     /// "__mic__", "input::{device_id}", "output::{device_id}", or canonical app_key
     pub trigger_app_key: String,
+    /// Explicit local consent for peak-only process-loopback, never imported.
+    #[serde(default)]
+    pub isolated_app_meter: bool,
     pub target_app_keys: Vec<String>,
     /// "targets" (only selected apps) | "all_except" (duck all except trigger, system sounds & whitelist)
     #[serde(default = "default_duck_mode")]
@@ -199,11 +225,34 @@ pub struct DuckingConfig {
     pub fade_ms: u64,
 }
 
+impl DuckingConfig {
+    pub(crate) fn has_app_source(&self) -> bool {
+        let key = self.trigger_app_key.as_str();
+        !key.trim().is_empty() && !key.starts_with("__")
+            && !key.starts_with("input::") && !key.starts_with("output::")
+    }
+
+    /// Generic preference writes can revoke, but cannot grant consent (a
+    /// stale slider/flyout may still be carrying an obsolete true value).
+    pub(crate) fn restrict_consent(&mut self, previous: &Self) {
+        self.isolated_app_meter &= previous.isolated_app_meter
+            && previous.trigger_app_key == self.trigger_app_key && self.has_app_source();
+    }
+
+    /// Saved scenes are preferences, never a grant. Only an authorization
+    /// that is *currently* present for the exact same source may survive.
+    pub(crate) fn inherit_current_consent(&mut self, previous: &Self) {
+        self.isolated_app_meter = previous.isolated_app_meter
+            && previous.trigger_app_key == self.trigger_app_key && self.has_app_source();
+    }
+}
+
 impl Default for DuckingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             trigger_app_key: "__mic__".to_string(),
+            isolated_app_meter: false,
             target_app_keys: Vec::new(),
             duck_mode: "targets".to_string(),
             whitelist_app_keys: Vec::new(),
@@ -402,6 +451,76 @@ pub struct EqBandConfig {
     pub enabled: bool,
 }
 
+/// Independent of the six hand-edited profile bands. Only the full settings backup
+/// includes these device bindings; shared scenes must remain portable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadphoneCorrection {
+    pub model: String,
+    pub source: String,
+    pub preamp_db: f32,
+    pub bands: Vec<EqBandConfig>,
+    pub enabled: bool,
+}
+
+impl HeadphoneCorrection {
+    pub fn is_valid(&self) -> bool {
+        let valid_label = |s: &str| {
+            !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+        };
+        valid_label(&self.model)
+            && valid_label(&self.source)
+            && (-48.0..=0.0).contains(&self.preamp_db)
+            && (1..=32).contains(&self.bands.len())
+            && self.bands.iter().all(|b| {
+                b.enabled
+                    && matches!(b.kind.as_str(), "LSC" | "HSC" | "PK")
+                    && (10.0..=22000.0).contains(&b.freq_hz)
+                    && (-24.0..=24.0).contains(&b.gain_db)
+                    && (0.1..=20.0).contains(&b.q)
+            })
+    }
+}
+
+/// Reject a broken set of filters as a unit. Omitting just one filter can change
+/// the gain substantially. Keep other devices and the rest of the user's settings.
+fn read_corrections<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, HeadphoneCorrection>, D::Error> {
+    let mut valid = HashMap::new();
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(entries) => {
+            for (id, value) in entries {
+                if let Some(correction) = serde_json::from_value::<HeadphoneCorrection>(value)
+                    .ok()
+                    .filter(|c| crate::eq_apo::endpoint_guid(&id).is_some() && c.is_valid())
+                {
+                    valid.insert(id, correction);
+                } else {
+                    DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1));
+                }
+            }
+        }
+        serde_json::Value::Null => {}
+        _ => DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1)),
+    }
+    Ok(valid)
+}
+
+/// An intentional app route, not a route observed in a Windows mixer snapshot.
+/// None is explicitly "System default"; an absent entry leaves the app alone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileAppRoute {
+    pub app_key: String,
+    #[serde(deserialize_with = "read_explicit_output")]
+    pub output_device_id: Option<String>,
+}
+
+fn read_explicit_output<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioProfile {
     pub id: String,
@@ -410,6 +529,11 @@ pub struct AudioProfile {
     pub is_builtin: bool,
     #[serde(default)]
     pub output_device_id: Option<String>,
+    /// Used only when a configured primary output is not available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_output_device_id: Option<String>,
+    #[serde(default, deserialize_with = "lenient_vec", skip_serializing_if = "Vec::is_empty")]
+    pub app_output_routes: Vec<ProfileAppRoute>,
     #[serde(default)]
     pub input_device_id: Option<String>,
     #[serde(default = "default_one")]
@@ -509,6 +633,17 @@ pub struct EqApoStatus {
     #[serde(default)]
     pub active_device_apo_enabled: Option<bool>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub output_id: Option<String>,
+    #[serde(default)]
+    pub before: bool,
+    /// Sum of the Preamp lines in FlowMix's block for this output, excluding Includes.
+    #[serde(default)]
+    pub preamp_db: Option<f32>,
+    #[serde(default)]
+    pub correction_written: bool,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -526,6 +661,34 @@ pub struct AutoSceneRule {
     pub enabled: bool,
 }
 
+/// Game detection is separately opt-in, even on installations where the
+/// existing explicitly configured AutoScene rules are already enabled.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GameModeConfig {
+    pub enabled: bool,
+    pub profile_id: Option<String>,
+    #[serde(deserialize_with = "lenient_vec")]
+    pub excluded_exes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameProcessStatus {
+    pub pid: u32,
+    /// String avoids JavaScript precision loss for Win32 FILETIME.
+    pub started_at: String,
+    pub exe_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GameModeStatus {
+    pub phase: String,
+    pub reason: String,
+    pub process: Option<GameProcessStatus>,
+    pub profile_id: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoSceneConfig {
@@ -534,6 +697,8 @@ pub struct AutoSceneConfig {
     pub rules: Vec<AutoSceneRule>,
     #[serde(default)]
     pub active_rule_id: Option<String>,
+    #[serde(default)]
+    pub game_mode: GameModeConfig,
 }
 
 impl Default for AutoSceneConfig {
@@ -542,6 +707,7 @@ impl Default for AutoSceneConfig {
             enabled: true,
             rules: Vec::new(),
             active_rule_id: None,
+            game_mode: GameModeConfig::default(),
         }
     }
 }
@@ -632,11 +798,25 @@ pub struct MidiActivityEvent {
     pub timestamp_ms: u64,
 }
 
+/// Local crash marker, not a portable scene or backup setting. It records
+/// only which profile we intended to own temporarily, never route snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemporaryProfileRecovery {
+    pub previous_profile_id: String,
+    pub owned_profile_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub config_version: u32,
+    /// Only filled in the authoritative runtime DTO. Ignored on import/load
+    /// and never set on the stored config.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub app_meter_config_generation: Option<String>,
     pub active_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_profile_recovery: Option<TemporaryProfileRecovery>,
     #[serde(deserialize_with = "lenient_vec")]
     pub profiles: Vec<AudioProfile>,
     #[serde(deserialize_with = "lenient_vec")]
@@ -685,6 +865,10 @@ pub struct AppConfig {
     pub hud: HudConfig,
     #[serde(default)]
     pub eq_apo_enabled: bool,
+    #[serde(default, deserialize_with = "read_corrections")]
+    pub headphone_eq: HashMap<String, HeadphoneCorrection>,
+    #[serde(default, deserialize_with = "lenient_vec")]
+    pub autoeq_dismissed: Vec<String>,
     #[serde(default)]
     pub safe_new_app_ceiling: Option<f32>,
     /// `app_key`s whose low volume Audio Doctor should not mention ("don't remind me").
@@ -702,7 +886,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             config_version: CONFIG_VERSION,
+            app_meter_config_generation: None,
             active_profile_id: Some("gaming".to_string()),
+            temporary_profile_recovery: None,
             profiles: crate::profiles::default_profiles(),
             pinned_apps: Vec::new(),
             ducking: DuckingConfig::default(),
@@ -728,6 +914,8 @@ impl Default for AppConfig {
             sidetone: SidetoneConfig::default(),
             hud: HudConfig::default(),
             eq_apo_enabled: false,
+            headphone_eq: HashMap::new(),
+            autoeq_dismissed: Vec::new(),
             safe_new_app_ceiling: None,
             doctor_ignored_apps: Vec::new(),
             check_updates: true,

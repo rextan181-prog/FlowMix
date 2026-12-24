@@ -42,21 +42,81 @@ function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** Endpoint triggers, process IDs and Windows path-like app keys are not portable. */
+function portableAppKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim();
+  if (!key || /^(?:input::|output::|pid:|\{)/i.test(key)) return null;
+  return key.split(/[\\/]/).pop() || null;
+}
+
+const finite = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+const boolean = (value: unknown) => typeof value === "boolean" ? value : undefined;
+
+function portableKeys(raw: unknown): string[] {
+  return Array.isArray(raw)
+    ? raw.flatMap((item) => { const key = portableAppKey(item); return key ? [key] : []; })
+    : [];
+}
+
 /**
- * Turns an exported scene (JSON) into a code. Machine-specific data is dropped: device IDs,
- * Equalizer APO preset file names and exe paths (which can contain the Windows user name).
+ * The same explicit allowlist is used for export and import. New machine-local
+ * profile fields cannot leak because they are not spread into a portable code.
  */
-export async function encodeSceneCode(sceneJson: string): Promise<string> {
-  const scene = JSON.parse(sceneJson) as Record<string, unknown>;
-  const apps = Array.isArray(scene.app_settings) ? (scene.app_settings as Record<string, unknown>[]) : [];
+export function portableSceneJson(sceneJson: string): string {
+  const scene = asRecord(JSON.parse(sceneJson));
+  if (typeof scene.name !== "string" || !scene.name.trim()) throw new Error("Scene has no name");
+  const apps = Array.isArray(scene.app_settings) ? scene.app_settings : [];
+  const ducking = asRecord(scene.ducking);
+  const trigger = portableAppKey(ducking.trigger_app_key);
+  const bands = Array.isArray(scene.eq_bands) ? scene.eq_bands : [];
   const portable = {
-    ...scene,
-    output_device_id: null,
-    input_device_id: null,
-    eq_apo_preset: null,
-    app_settings: apps.map((a) => ({ ...a, exe_path: "" })),
+    id: typeof scene.id === "string" ? scene.id : undefined, name: scene.name, is_builtin: false,
+    output_device_id: null, input_device_id: null, fallback_output_device_id: null,
+    app_output_routes: [], eq_apo_preset: null,
+    master_volume: finite(scene.master_volume), master_muted: boolean(scene.master_muted),
+    app_settings: apps.flatMap((item) => {
+      const app = asRecord(item);
+      const key = portableAppKey(app.app_key);
+      if (!key) return [];
+      return [{
+        app_key: key, exe_path: "",
+        app_name: typeof app.app_name === "string"
+          ? (/^(?:[a-z]:[\\/]|\\\\)/i.test(app.app_name) ? app.app_name.split(/[\\/]/).pop() : app.app_name) : key,
+        volume: finite(app.volume), muted: boolean(app.muted), balance: finite(app.balance),
+      }];
+    }),
+    ducking: {
+      enabled: Boolean(trigger && ducking.enabled === true),
+      trigger_app_key: trigger ?? "__mic__",
+      // Process measurement permission is local and never portable.
+      isolated_app_meter: false,
+      target_app_keys: portableKeys(ducking.target_app_keys),
+      whitelist_app_keys: portableKeys(ducking.whitelist_app_keys),
+      duck_mode: ducking.duck_mode === "targets" || ducking.duck_mode === "all_except" ? ducking.duck_mode : undefined,
+      threshold: finite(ducking.threshold), duck_level: finite(ducking.duck_level),
+      release_hold_ms: finite(ducking.release_hold_ms), fade_ms: finite(ducking.fade_ms),
+    },
+    eq_bands: bands.map((item) => {
+      const band = asRecord(item);
+      return {
+        kind: band.kind === "PK" || band.kind === "LSC" || band.kind === "HSC" ? band.kind : undefined,
+        freq_hz: finite(band.freq_hz), gain_db: finite(band.gain_db), q: finite(band.q), enabled: boolean(band.enabled),
+      };
+    }),
+    eq_auto_preamp: boolean(scene.eq_auto_preamp),
   };
-  const bytes = new TextEncoder().encode(JSON.stringify(portable));
+  return JSON.stringify(portable);
+}
+
+/** Turns a portable scene JSON into the shareable FMX1 code. */
+export async function encodeSceneCode(sceneJson: string): Promise<string> {
+  const bytes = new TextEncoder().encode(portableSceneJson(sceneJson));
+  if (bytes.length > MAX_SCENE_BYTES) throw new Error("Scene code is too large");
   const compressed = await collect(
     new Blob([bytes]).stream().pipeThrough(new CompressionStream("deflate-raw")),
     MAX_SCENE_BYTES
@@ -80,10 +140,13 @@ export async function decodeSceneText(text: string): Promise<string> {
     ).catch((err: unknown) => {
       throw err instanceof Error && err.message.includes("too large") ? err : new Error("Damaged scene code");
     });
-    return new TextDecoder().decode(inflated);
+    return portableSceneJson(new TextDecoder().decode(inflated));
   }
   const trimmed = text.trim();
-  if (trimmed.startsWith("{")) return trimmed;
+  if (trimmed.startsWith("{")) {
+    if (new TextEncoder().encode(trimmed).length > MAX_SCENE_BYTES) throw new Error("Scene code is too large");
+    return portableSceneJson(trimmed);
+  }
   throw new Error("No FlowMix scene code found");
 }
 

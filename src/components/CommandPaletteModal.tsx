@@ -242,13 +242,13 @@ export function CommandPaletteModal({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-black/70 flex items-start justify-center pt-16 p-4"
+      className="fixed inset-0 z-50 bg-studio-scrim/70 flex items-start justify-center pt-16 p-4"
     >
       <div
         onKeyDown={handleKeyDown}
         className="w-full max-w-lg bg-studio-strip border border-studio-border rounded overflow-hidden shadow-2xl"
       >
-        <div className="px-3 py-2 bg-[#090B0E] border-b border-studio-border flex items-center gap-2">
+        <div className="px-3 py-2 bg-studio-bg border-b border-studio-border flex items-center gap-2">
           <Search className="w-4 h-4 text-studio-accent shrink-0" />
           <input
             ref={inputRef}
@@ -309,7 +309,7 @@ export function CommandPaletteModal({
                   <span className="truncate font-medium">{item.label}</span>
                 </div>
                 {item.badge && (
-                  <span className="text-[10px] mono-num px-1.5 py-0.5 rounded-sm bg-[#090B0E] border border-studio-border text-studio-accent shrink-0">
+                  <span className="text-[10px] mono-num px-1.5 py-0.5 rounded-sm bg-studio-bg border border-studio-border text-studio-accent shrink-0">
                     {item.badge}
                   </span>
                 )}

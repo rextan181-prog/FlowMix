@@ -1,3 +1,4 @@
+import { watchCanvasTheme, type CanvasTheme } from "../lib/canvasTheme";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -15,8 +16,12 @@ import type {
   EqApoActionResult,
   EqApoStatus,
   EqBandConfig,
+  HeadphoneAction,
+  HeadphoneCorrection,
+  HeadphoneModel,
 } from "../types/audio";
 import { t, tr } from "../lib/i18n";
+import { HeadphoneCorrectionPanel, correctionWriteConfirmed, headphoneErrorText } from "./HeadphoneCorrectionPanel";
 
 export const DEFAULT_6_BANDS: EqBandConfig[] = [
   { kind: "LSC", freq_hz: 65, gain_db: 0, q: 0.71, enabled: true },
@@ -43,24 +48,24 @@ const F_MAX = 20000;
 const GAIN_RANGE = 15;
 const FS = 48000;
 
-function freqToX(freq: number, width: number): number {
-  const f = Math.max(F_MIN, Math.min(F_MAX, freq));
-  return (Math.log10(f / F_MIN) / Math.log10(F_MAX / F_MIN)) * width;
+function freqToX(freq: number, width: number, min = F_MIN, max = F_MAX): number {
+  const f = Math.max(min, Math.min(max, freq));
+  return (Math.log10(f / min) / Math.log10(max / min)) * width;
 }
 
-function xToFreq(x: number, width: number): number {
+function xToFreq(x: number, width: number, min = F_MIN, max = F_MAX): number {
   const ratio = Math.max(0, Math.min(1, x / Math.max(1, width)));
-  return F_MIN * Math.pow(F_MAX / F_MIN, ratio);
+  return min * Math.pow(max / min, ratio);
 }
 
-function gainToY(db: number, height: number): number {
-  const clamped = Math.max(-GAIN_RANGE, Math.min(GAIN_RANGE, db));
-  return ((GAIN_RANGE - clamped) / (GAIN_RANGE * 2)) * height;
+function gainToY(db: number, height: number, range = GAIN_RANGE): number {
+  const clamped = Math.max(-range, Math.min(range, db));
+  return ((range - clamped) / (range * 2)) * height;
 }
 
-function yToGain(y: number, height: number): number {
+function yToGain(y: number, height: number, range = GAIN_RANGE): number {
   const ratio = Math.max(0, Math.min(1, y / Math.max(1, height)));
-  return Number((GAIN_RANGE - ratio * GAIN_RANGE * 2).toFixed(1));
+  return Number(Math.max(-GAIN_RANGE, Math.min(GAIN_RANGE, range - ratio * range * 2)).toFixed(1));
 }
 
 /** The band exactly as the backend writes it to config.txt (mirror of `eq_apo::written_band`). */
@@ -136,6 +141,23 @@ function evalBandDbAt(band: EqBandConfig, fHz: number): number {
   const numSq = numRe * numRe + numIm * numIm;
   const denSq = Math.max(1e-18, denRe * denRe + denIm * denIm);
   return 10 * Math.log10(Math.max(1e-12, numSq / denSq));
+}
+
+/** Unrounded correction filters use the same bilinear-coordinate magnitude as
+ * eq_apo::Response. Do not apply the manual six-band limits to imported/catalog filters. */
+export function evalCorrectionBandDbAt(band: EqBandConfig, fHz: number): number {
+  if (!band.enabled || band.gain_db === 0) return 0;
+  const center = Math.tan(Math.PI * band.freq_hz / FS);
+  const t = Math.tan(Math.PI * fHz / FS);
+  const a = Math.pow(10, band.gain_db / 40);
+  const x = band.kind === "HSC" ? center / t : t / center;
+  if (!Number.isFinite(x)) return 0;
+  const x2 = x * x;
+  const d = (x / band.q) ** 2;
+  const power = band.kind === "PK"
+    ? ((1 - x2) ** 2 + d * a * a) / ((1 - x2) ** 2 + d / (a * a))
+    : a * a * ((a - x2) ** 2 + a * d) / ((1 - a * x2) ** 2 + a * d);
+  return 10 * Math.log10(power);
 }
 
 /** Mirror of `eq_apo::compute_summed_auto_preamp_db`: grid + band centres + local refinement. */
@@ -230,16 +252,18 @@ export function EqApoActionButtons({
     setBusy("refresh");
     try {
       const next = await onRefreshEqApo();
-      if (next.installed) setHint(null);
+      setHint(next.error ? next.error : null);
+    } catch (error) {
+      setHint(headphoneErrorText(language, error));
     } finally {
       setBusy(null);
     }
   };
 
-  const showInstall = !eqApoStatus?.installed;
+  const showInstall = eqApoStatus?.installed === false;
   const showConfigurator =
     Boolean(eqApoStatus?.installed) &&
-    (eqApoStatus?.active_device_apo_enabled === false ||
+    (eqApoStatus?.active_device_apo_enabled !== true ||
       !eqApoStatus?.writable ||
       Boolean(eqApoStatus?.error));
 
@@ -273,7 +297,7 @@ export function EqApoActionButtons({
         </button>
       )}
 
-      {(showInstall || showConfigurator || hint) && (
+      {(
         <button
           type="button"
           disabled={busy !== null}
@@ -286,7 +310,7 @@ export function EqApoActionButtons({
         </button>
       )}
 
-      {hint && <span className="text-[10px] text-studio-accent">{hint}</span>}
+      {hint && <span role="status" className="text-[10px] text-studio-muted break-words">{hint}</span>}
     </div>
   );
 }
@@ -296,12 +320,19 @@ interface ParametricEqPanelProps {
   activeProfile: AudioProfile | null;
   eqApoEnabled: boolean;
   eqApoStatus: EqApoStatus | null;
-  onSetEqApoEnabled: (enabled: boolean) => void;
+  eqMutationPending: boolean;
+  outputGeneration: number;
+  deviceId: string | null;
+  deviceName: string | null;
+  correction: HeadphoneCorrection | null;
+  suggestion: HeadphoneModel | null;
+  onHeadphoneAction: (deviceId: string, action: HeadphoneAction) => Promise<EqApoStatus>;
+  onSetEqApoEnabled: (enabled: boolean) => Promise<EqApoStatus>;
   onSaveProfileEqBands: (
     profileId: string,
     bands: EqBandConfig[],
     autoPreamp: boolean
-  ) => void;
+  ) => Promise<EqApoStatus>;
   onRefreshEqApo: () => Promise<EqApoStatus>;
   onInstallEqApo: () => Promise<EqApoActionResult>;
   onOpenEqApoConfigurator: () => Promise<EqApoActionResult>;
@@ -312,6 +343,13 @@ export function ParametricEqPanel({
   activeProfile,
   eqApoEnabled,
   eqApoStatus,
+  eqMutationPending,
+  outputGeneration,
+  deviceId,
+  deviceName,
+  correction,
+  suggestion,
+  onHeadphoneAction,
   onSetEqApoEnabled,
   onSaveProfileEqBands,
   onRefreshEqApo,
@@ -325,6 +363,24 @@ export function ParametricEqPanel({
     activeProfile?.eq_auto_preamp ?? true
   );
   const [selectedBand, setSelectedBand] = useState<number>(0);
+  const [previewState, setPreviewState] = useState<{ generation: number; correction: HeadphoneCorrection } | null>(null);
+  const preview = previewState?.generation === outputGeneration ? previewState.correction : null;
+  const onPreviewChange = useCallback((value: HeadphoneCorrection | null) => {
+    setPreviewState((prev) => value ? { generation: outputGeneration, correction: value } :
+      prev?.generation === outputGeneration ? null : prev);
+  }, [outputGeneration]);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [manualPending, setManualPending] = useState(false);
+  const manualPendingRef = useRef(false);
+  const saveSequence = useRef(0);
+  const saveTail = useRef<Promise<void>>(Promise.resolve());
+  const queuedSubmit = useRef<(() => void) | null>(null);
+  const mounted = useRef(true);
+  const activeProfileRef = useRef(activeProfile);
+  activeProfileRef.current = activeProfile;
+  const [sizeRevision, setSizeRevision] = useState(0);
+  const [colors, setColors] = useState<CanvasTheme | null>(null);
+  const draggingRangeRef = useRef<number | null>(null);
   const draggingIdxRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -332,12 +388,30 @@ export function ParametricEqPanel({
   const lastProfileIdRef = useRef<string | undefined>(activeProfile?.id);
 
   useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // Preserve the last intended edit if the user switches away before debounce fires.
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+      queuedSubmit.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
     const profileChanged = lastProfileIdRef.current !== activeProfile?.id;
     lastProfileIdRef.current = activeProfile?.id;
-    // While a point is dragged (or a debounced save is pending) the backend echo of an older
-    // save must not snap the curve back under the cursor.
-    const editing = draggingIdxRef.current !== null || debounceTimerRef.current !== null;
-    if (editing && !profileChanged) return;
+    if (profileChanged) {
+      saveSequence.current++;
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+      queuedSubmit.current?.();
+      manualPendingRef.current = false;
+      setManualPending(false);
+      setSaveError(null);
+      draggingIdxRef.current = null;
+      draggingRangeRef.current = null;
+    }
+    // Older backend echoes must not snap the curve back under the cursor.
+    if (!profileChanged && (draggingIdxRef.current !== null || manualPendingRef.current)) return;
     const incoming = normalizeSixBands(activeProfile?.eq_bands);
     setLocalBands((prev) => (sameBands(prev, incoming) ? prev : incoming));
     setAutoPreamp(activeProfile?.eq_auto_preamp ?? true);
@@ -346,31 +420,79 @@ export function ParametricEqPanel({
   const commitDebounced = useCallback(
     (nextBands: EqBandConfig[], nextPreamp: boolean, immediate = false) => {
       if (!activeProfile) return;
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current);
-      }
-      if (immediate) {
+      const profileId = activeProfile.id;
+      const seq = ++saveSequence.current;
+      manualPendingRef.current = true;
+      setManualPending(true);
+      setSaveError(null);
+      if (debounceTimerRef.current !== null) window.clearTimeout(debounceTimerRef.current);
+      const submit = () => {
+        queuedSubmit.current = null;
         debounceTimerRef.current = null;
-        onSaveProfileEqBands(activeProfile.id, nextBands, nextPreamp);
-      } else {
-        debounceTimerRef.current = window.setTimeout(() => {
-          debounceTimerRef.current = null;
-          onSaveProfileEqBands(activeProfile.id, nextBands, nextPreamp);
-        }, 110);
-      }
+        const request = saveTail.current.then(() => onSaveProfileEqBands(profileId, nextBands, nextPreamp));
+        saveTail.current = request.then(() => undefined, () => undefined);
+        const stillCurrent = () => mounted.current && seq === saveSequence.current &&
+          activeProfileRef.current?.id === profileId;
+        void request.then((status) => {
+          if (stillCurrent() && status.error) setSaveError(status.error);
+        }).catch((error) => {
+          if (!stillCurrent()) return;
+          setSaveError(String(error));
+          setLocalBands(normalizeSixBands(activeProfileRef.current?.eq_bands));
+          setAutoPreamp(activeProfileRef.current?.eq_auto_preamp ?? true);
+        }).finally(() => {
+          if (!stillCurrent()) return;
+          manualPendingRef.current = false;
+          setManualPending(false);
+        });
+      };
+      queuedSubmit.current = submit;
+      if (immediate) submit();
+      else debounceTimerRef.current = window.setTimeout(submit, 110);
     },
     [activeProfile, onSaveProfileEqBands]
   );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const stopTheme = watchCanvasTheme(canvas, setColors);
+    const observer = new ResizeObserver(() => setSizeRevision((rev) => rev + 1));
+    observer.observe(canvas);
+    return () => { observer.disconnect(); stopTheme(); };
+  }, []);
 
   const preampDb = useMemo(
     () => (autoPreamp ? computeSummedCurveAutoPreampDb(localBands) : 0),
     [localBands, autoPreamp]
   );
+  const actualCorrection = correction?.enabled && correctionWriteConfirmed(deviceId, eqApoStatus, eqApoEnabled) ? correction : null;
+  const graphCorrection = preview ?? actualCorrection;
+  const manualCurve = useMemo(() => localBands.map(writtenBand).filter((b): b is EqBandConfig => b !== null), [localBands]);
+  const correctionCurve = graphCorrection?.bands ?? null;
+  const graphFreqMin = correctionCurve ? 10 : F_MIN;
+  const graphFreqMax = correctionCurve ? 22000 : F_MAX;
+  const writtenPreamp = eqApoStatus?.installed && eqApoStatus.writable && !eqApoStatus.error &&
+    eqApoStatus.active_device_apo_enabled === true && !manualPending && !eqMutationPending
+      ? eqApoStatus.preamp_db ?? null : null;
+  const proposedRange = useMemo(() => {
+    if (!correctionCurve) return GAIN_RANGE;
+    const frequencies = Array.from({ length: 180 }, (_, i) => 10 * Math.pow(22000 / 10, i / 179));
+    for (const b of [...manualCurve, ...correctionCurve]) frequencies.push(b.freq_hz);
+    let extent = GAIN_RANGE;
+    for (const f of frequencies) {
+      const manual = manualCurve.reduce((sum, b) => sum + evalBandDbAt(b, f), 0);
+      const corr = correctionCurve.reduce((sum, b) => sum + evalCorrectionBandDbAt(b, f), 0);
+      extent = Math.max(extent, Math.abs(manual), Math.abs(corr), Math.abs(manual + corr));
+    }
+    return extent <= GAIN_RANGE ? GAIN_RANGE : Math.ceil(extent / 6) * 6;
+  }, [manualCurve, correctionCurve]);
+  const graphRange = draggingRangeRef.current ?? proposedRange;
 
   // Render interactive frequency response curve on Canvas
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !colors) return;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(100, Math.floor(rect.width));
@@ -383,42 +505,43 @@ export function ParametricEqPanel({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#090B0E";
+    ctx.fillStyle = colors.canvas;
     ctx.fillRect(0, 0, w, h);
 
     // Frequency vertical grid lines
-    const freqMarks = [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+    const freqMarks = correctionCurve ? [10, 20, 32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] :
+      [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
     ctx.lineWidth = 1;
     ctx.font = '9px "JetBrains Mono", monospace';
     ctx.textBaseline = "bottom";
     for (const f of freqMarks) {
-      const x = Math.round(freqToX(f, w)) + 0.5;
-      ctx.strokeStyle = "rgba(35, 43, 54, 0.55)";
+      const x = Math.round(freqToX(f, w, graphFreqMin, graphFreqMax)) + 0.5;
+      ctx.strokeStyle = colors.grid;
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, h);
       ctx.stroke();
-      ctx.fillStyle = "rgba(148, 163, 184, 0.55)";
+      ctx.fillStyle = colors.dim;
       const label = f >= 1000 ? `${f / 1000}k` : `${f}`;
       ctx.fillText(label, x + 2, h - 2);
     }
 
     // dB horizontal lines
-    for (const db of [-12, -6, 0, 6, 12]) {
-      const y = Math.round(gainToY(db, h)) + 0.5;
-      ctx.strokeStyle = db === 0 ? "rgba(148, 163, 184, 0.45)" : "rgba(35, 43, 54, 0.55)";
+    for (const db of [-graphRange * 0.8, -graphRange * 0.4, 0, graphRange * 0.4, graphRange * 0.8]) {
+      const y = Math.round(gainToY(db, h, graphRange)) + 0.5;
+      ctx.strokeStyle = db === 0 ? colors.control : colors.grid;
       ctx.beginPath();
       ctx.moveTo(0, y);
       ctx.lineTo(w, y);
       ctx.stroke();
     }
 
-    // Auto-preamp effective ceiling indicator
-    if (autoPreamp && preampDb < -0.1) {
-      const py = gainToY(preampDb, h);
+    // Backend readback reports the written preamp for the current output only.
+    if (!preview && writtenPreamp !== null && writtenPreamp < -0.1) {
+      const py = gainToY(writtenPreamp, h, graphRange);
       ctx.save();
       ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = "rgba(245, 158, 11, 0.7)";
+      ctx.strokeStyle = colors.warn;
       ctx.beginPath();
       ctx.moveTo(0, py);
       ctx.lineTo(w, py);
@@ -426,62 +549,77 @@ export function ParametricEqPanel({
       ctx.restore();
     }
 
-    // Summed RBJ curve fill + stroke
-    const zeroY = gainToY(0, h);
-    const steps = Math.max(120, Math.floor(w / 2));
-    ctx.beginPath();
-    ctx.moveTo(0, zeroY);
-    const pts: Array<[number, number]> = [];
-    for (let i = 0; i <= steps; i++) {
-      const x = (i / steps) * w;
-      const f = xToFreq(x, w);
-      let db = 0;
-      for (const b of localBands) db += evalBandDbAt(b, f);
-      const y = gainToY(db, h);
-      pts.push([x, y]);
-      ctx.lineTo(x, y);
+    // Keep the six manual controls independent. Draw the selected correction without
+    // a preamp offset; the solid line sums the manual and correction filters.
+    const zeroY = gainToY(0, h, graphRange);
+    const steps = Math.max(160, Math.floor(w / 2));
+    const manualPts: Array<[number, number]> = [];
+    const correctionPts: Array<[number, number]> = [];
+    const combinedPts: Array<[number, number]> = [];
+    const sampledFrequencies = Array.from({ length: steps + 1 }, (_, i) =>
+      xToFreq((i / steps) * w, w, graphFreqMin, graphFreqMax));
+    for (const band of [...manualCurve, ...(correctionCurve ?? [])]) {
+      if (band.freq_hz >= graphFreqMin && band.freq_hz <= graphFreqMax) sampledFrequencies.push(band.freq_hz);
     }
-    ctx.lineTo(w, zeroY);
-    ctx.closePath();
-    ctx.fillStyle = eqApoEnabled
-      ? "rgba(56, 189, 248, 0.16)"
-      : "rgba(148, 163, 184, 0.08)";
-    ctx.fill();
+    sampledFrequencies.sort((a, b) => a - b);
+    for (const f of sampledFrequencies) {
+      const x = freqToX(f, w, graphFreqMin, graphFreqMax);
+      const manual = manualCurve.reduce((sum, b) => sum + evalBandDbAt(b, f), 0);
+      const corr = correctionCurve?.reduce((sum, b) => sum + evalCorrectionBandDbAt(b, f), 0) ?? 0;
+      manualPts.push([x, gainToY(manual, h, graphRange)]);
+      correctionPts.push([x, gainToY(corr, h, graphRange)]);
+      combinedPts.push([x, gainToY(manual + corr, h, graphRange)]);
+    }
 
     ctx.beginPath();
-    pts.forEach(([x, y], idx) => {
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = eqApoEnabled ? "#38BDF8" : "#64748B";
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    ctx.moveTo(0, zeroY);
+    combinedPts.forEach(([x, y]) => ctx.lineTo(x, y));
+    ctx.lineTo(w, zeroY);
+    ctx.closePath();
+    ctx.fillStyle = eqApoEnabled || preview ? colors.accentWash : colors.secondaryWash;
+    ctx.fill();
+
+    const stroke = (points: Array<[number, number]>, color: string, width: number, dash: number[] = []) => {
+      ctx.save();
+      ctx.beginPath();
+      points.forEach(([x, y], idx) => idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
+      ctx.stroke();
+      ctx.restore();
+    };
+    if (correctionCurve) {
+      stroke(manualPts, colors.secondary, 1.2);
+      stroke(correctionPts, colors.correction, 1.7, [5, 3]);
+    }
+    stroke(combinedPts, eqApoEnabled || preview ? colors.accent : colors.secondary, 2);
 
     // 6 control nodes
     localBands.forEach((b, idx) => {
-      const nx = freqToX(b.freq_hz, w);
-      const ny = gainToY(b.gain_db, h);
+      const nx = freqToX(b.freq_hz, w, graphFreqMin, graphFreqMax);
+      const ny = gainToY(b.gain_db, h, graphRange);
       const isSel = idx === selectedBand;
       ctx.beginPath();
       ctx.arc(nx, ny, isSel ? 6 : 4.5, 0, Math.PI * 2);
       ctx.fillStyle = !b.enabled
-        ? "#334155"
+        ? colors.canvas
         : isSel
-          ? "#F59E0B"
+          ? colors.warn
           : eqApoEnabled
-            ? "#38BDF8"
-            : "#94A3B8";
+            ? colors.accent
+            : colors.secondary;
       ctx.fill();
-      ctx.strokeStyle = "#090B0E";
+      ctx.strokeStyle = !b.enabled ? colors.control : colors.canvas;
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      ctx.fillStyle = "#E2E8F0";
+      ctx.fillStyle = !b.enabled ? colors.text : isSel ? colors.onWarn : colors.onAccent;
       ctx.font = 'bold 9px "JetBrains Mono", monospace';
       ctx.textBaseline = "middle";
       ctx.fillText(String(idx + 1), nx - 2.5, ny);
     });
-  }, [localBands, selectedBand, eqApoEnabled, autoPreamp, preampDb]);
+  }, [localBands, selectedBand, eqApoEnabled, manualCurve, correctionCurve, preview, writtenPreamp, graphRange, graphFreqMin, graphFreqMax, sizeRevision, colors]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -493,8 +631,8 @@ export function ParametricEqPanel({
     let bestIdx = 0;
     let bestDist = Infinity;
     localBands.forEach((b, idx) => {
-      const dx = freqToX(b.freq_hz, rect.width) - px;
-      const dy = gainToY(b.gain_db, rect.height) - py;
+      const dx = freqToX(b.freq_hz, rect.width, graphFreqMin, graphFreqMax) - px;
+      const dy = gainToY(b.gain_db, rect.height, graphRange) - py;
       const d = Math.hypot(dx, dy);
       if (d < bestDist) {
         bestDist = d;
@@ -503,11 +641,12 @@ export function ParametricEqPanel({
     });
 
     draggingIdxRef.current = bestIdx;
+    draggingRangeRef.current = graphRange;
     setSelectedBand(bestIdx);
     e.currentTarget.setPointerCapture(e.pointerId);
 
-    const nextFreq = Math.round(xToFreq(px, rect.width));
-    const nextGain = yToGain(py, rect.height);
+    const nextFreq = Math.round(Math.max(F_MIN, Math.min(F_MAX, xToFreq(px, rect.width, graphFreqMin, graphFreqMax))));
+    const nextGain = yToGain(py, rect.height, graphRange);
     const next = localBands.map((b, i) =>
       i === bestIdx ? { ...b, freq_hz: nextFreq, gain_db: nextGain, enabled: true } : b
     );
@@ -521,8 +660,8 @@ export function ParametricEqPanel({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const nextFreq = Math.round(xToFreq(e.clientX - rect.left, rect.width));
-    const nextGain = yToGain(e.clientY - rect.top, rect.height);
+    const nextFreq = Math.round(Math.max(F_MIN, Math.min(F_MAX, xToFreq(e.clientX - rect.left, rect.width, graphFreqMin, graphFreqMax))));
+    const nextGain = yToGain(e.clientY - rect.top, rect.height, graphRange);
     const next = localBands.map((b, i) =>
       i === idx ? { ...b, freq_hz: nextFreq, gain_db: nextGain } : b
     );
@@ -533,6 +672,7 @@ export function ParametricEqPanel({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (draggingIdxRef.current !== null) {
       draggingIdxRef.current = null;
+      draggingRangeRef.current = null;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
@@ -597,29 +737,56 @@ export function ParametricEqPanel({
     commitDebounced(next, autoPreamp, true);
   };
 
-  const statusIssue = !eqApoStatus?.installed
-    ? t(language, "eqErrNotInstalled")
-    : !eqApoStatus?.writable
-      ? t(language, "eqErrReadOnly")
-      : !eqApoEnabled
-        ? t(language, "eqErrDisabled")
-        : eqApoStatus.error
-          ? t(language, "eqErrWrite")
-          : eqApoStatus.active_device_apo_enabled === false
-            ? t(language, "eqWarnDevice")
-            : null;
+  const statusIssue = !eqApoStatus
+    ? t(language, "aeChecking")
+    : !eqApoStatus.installed
+      ? t(language, "eqErrNotInstalled")
+      : eqApoStatus.error
+        ? t(language, "eqErrWrite") + ": " + eqApoStatus.error
+        : !eqApoStatus.writable
+          ? t(language, "eqErrReadOnly")
+          : (!eqApoEnabled || !correction?.enabled || eqApoStatus.before) && eqApoStatus.correction_written
+            ? t(language, "aeUnexpectedWritten")
+            : !eqApoEnabled
+              ? t(language, "eqErrDisabled")
+              : eqApoStatus.active_device_apo_enabled == null
+                ? t(language, "aeUnknown")
+                : eqApoStatus.active_device_apo_enabled === false
+                  ? t(language, "eqWarnDevice")
+                  : correction?.enabled && !eqApoStatus.before && !eqApoStatus.correction_written
+                    ? t(language, "aeNotWritten")
+                    : eqMutationPending || manualPending
+                      ? t(language, "aeChecking")
+                      : null;
 
   const sel = localBands[selectedBand] ?? localBands[0];
 
   return (
     <div className="bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2 text-xs">
+      <HeadphoneCorrectionPanel
+        key={outputGeneration}
+        language={language}
+        deviceId={deviceId}
+        deviceName={deviceName}
+        correction={correction}
+        suggestion={suggestion}
+        status={eqApoStatus}
+        eqApoEnabled={eqApoEnabled}
+        mutationPending={eqMutationPending || manualPending}
+        onAction={onHeadphoneAction}
+        onPreviewChange={onPreviewChange}
+      />
       {/* Top Controls & APO Status */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap">
           <div className="inline-flex items-center bg-studio-strip border border-studio-border rounded p-0.5">
             <button
               type="button"
-              onClick={() => onSetEqApoEnabled(false)}
+              disabled={eqMutationPending || manualPending}
+              onClick={() => {
+                setSaveError(null);
+                void onSetEqApoEnabled(false).catch((error) => setSaveError(String(error)));
+              }}
               className={`px-2 py-0.5 rounded-sm text-[10px] mono-num font-semibold border ${
                 !eqApoEnabled
                   ? "bg-studio-active border-studio-dim text-studio-muted"
@@ -630,10 +797,14 @@ export function ParametricEqPanel({
             </button>
             <button
               type="button"
-              onClick={() => onSetEqApoEnabled(true)}
+              disabled={eqMutationPending || manualPending}
+              onClick={() => {
+                setSaveError(null);
+                void onSetEqApoEnabled(true).catch((error) => setSaveError(String(error)));
+              }}
               className={`px-2 py-0.5 rounded-sm text-[10px] mono-num font-semibold border ${
                 eqApoEnabled
-                  ? "bg-studio-green/15 border-studio-green text-studio-green"
+                  ? "bg-studio-green/10 border-studio-green text-studio-green"
                   : "border-transparent text-studio-muted hover:text-studio-text"
               }`}
             >
@@ -681,15 +852,26 @@ export function ParametricEqPanel({
             }}
             className={`px-2 py-0.5 rounded-sm border text-[10px] mono-num transition-colors ${
               autoPreamp
-                ? "bg-studio-warn/15 border-studio-warn/70 text-studio-warn"
+                ? "bg-studio-warn/10 border-studio-warn/70 text-studio-warn"
                 : "bg-studio-strip border-studio-border text-studio-dim hover:text-studio-text"
             }`}
           >
-            {t(language, "eqAutoPreamp")}: {preampDb < -0.05 ? `${preampDb.toFixed(1)} dB` : "0.0 dB"}
+            {t(language, "eqAutoPreamp")} ({t(language, "aeManual")}): {preampDb < -0.05 ? `${preampDb.toFixed(1)} dB` : "0.0 dB"}
           </button>
         </div>
       </div>
 
+      {saveError && <p role="alert" className="text-[11px] text-studio-warn break-words">{saveError}</p>}
+      <div className="flex items-center gap-3 flex-wrap text-[10px] text-studio-muted">
+        {preview && <span className="font-semibold text-studio-warn">{t(language, "aePreviewOnly")}</span>}
+        {correctionCurve && <>
+          <span className="inline-flex items-center gap-1"><span className="w-4 border-t border-studio-secondary" />{t(language, "aeManual")}</span>
+          <span className="inline-flex items-center gap-1"><span className="w-4 border-t-2 border-dashed border-studio-correction" />{t(language, "aeCurve")}</span>
+          <span className="inline-flex items-center gap-1"><span className="w-4 border-t-2 border-studio-accent" />{t(language, "aeTotal")}</span>
+        </>}
+        <span>{graphFreqMin}–{graphFreqMax} Hz · ±{graphRange.toFixed(0)} dB · {t(language, "aeGraphTip")}</span>
+        {writtenPreamp !== null && <span>{t(language, "aeWrittenPreamp")}: {writtenPreamp.toFixed(2)} dB</span>}
+      </div>
       {/* Interactive Frequency Response Curve Canvas */}
       <canvas
         ref={canvasRef}
@@ -706,6 +888,8 @@ export function ParametricEqPanel({
           commitDebounced(next, autoPreamp, true);
         }}
         title={tr(language, "Drag a point: frequency and gain · Wheel over a point: Q · Double-click: reset band", "Тяните точку: частота и усиление · Колесо над точкой: добротность Q · Двойной клик: сброс полосы")}
+        role="img"
+        aria-label={t(language, "aeGraphTip")}
         className="w-full h-[126px] border border-studio-border rounded-sm cursor-crosshair touch-none"
       />
 
@@ -763,7 +947,14 @@ export function ParametricEqPanel({
         ) : (
           <div className="inline-flex items-center gap-1 text-[10px] mono-num text-studio-green">
             <CheckCircle2 className="w-3 h-3" />
-            <span>Equalizer APO Ready</span>
+            <span>{t(language, "aeApoVerified")}</span>
+            <EqApoActionButtons
+              language={language}
+              eqApoStatus={eqApoStatus}
+              onRefreshEqApo={onRefreshEqApo}
+              onInstallEqApo={onInstallEqApo}
+              onOpenEqApoConfigurator={onOpenEqApoConfigurator}
+            />
           </div>
         )}
       </div>

@@ -36,7 +36,7 @@ export function VerticalStudioFader({
   value,
   muted = false,
   disabled = false,
-  accentColor = "#38BDF8",
+  accentColor = "rgb(var(--studio-accent))",
   compactHeight = false,
   onChange,
   resetValue = 1.0,
@@ -94,7 +94,7 @@ export function VerticalStudioFader({
           ? tr(language, "Channel locked: unlock it to change the volume", "Канал заблокирован: разблокируйте, чтобы менять громкость")
           : tr(language, "Drag or turn the wheel · Double-click: reset", "Тяните или крутите колесо · Двойной клик: сброс")
       }
-      className={`relative w-9 ${compactHeight ? "h-full min-h-[64px] max-h-[116px]" : "h-44"} flex items-center justify-center touch-none ${
+      className={`relative w-9 ${compactHeight ? "h-full min-h-[96px] max-h-[116px]" : "h-44"} flex items-center justify-center touch-none ${
         disabled ? "cursor-not-allowed opacity-85" : "cursor-ns-resize"
       }`}
     >
@@ -105,40 +105,35 @@ export function VerticalStudioFader({
             style={{ bottom: `${tick.norm * 100}%` }}
             className="absolute left-0 translate-y-1/2 flex items-center gap-0.5 leading-none"
           >
-            <span className="text-[7px] mono-num text-studio-dim/85 w-3 text-right">
+            <span className="text-[7px] mono-num text-studio-dim w-3 text-right">
               {tick.label}
             </span>
-            <div className="w-1 h-px bg-studio-border" />
+            <div className="w-1 h-px bg-studio-control" />
           </div>
         ))}
       </div>
 
-      <div className="relative ml-2.5 w-1.5 h-full py-2 flex flex-col justify-end bg-[#07090C] border border-studio-border rounded-sm overflow-hidden shadow-inner">
+      <div className="relative ml-2.5 w-1.5 h-full py-2 flex flex-col justify-end bg-studio-canvas border border-studio-track rounded-sm overflow-hidden shadow-inner">
         <div
           className="w-full transition-[background-color]"
           style={{
             height: `${pct}%`,
-            backgroundColor: muted ? "#525C69" : accentColor,
+            backgroundColor: muted ? "rgb(var(--studio-control))" : accentColor,
           }}
         />
       </div>
 
       <div
-        className="absolute left-1/2 ml-1.5 -translate-x-1/2 w-6 h-3.5 rounded-sm border pointer-events-none flex flex-col items-center justify-center shadow-[0_2px_4px_rgba(0,0,0,0.65)]"
+        className="absolute left-1/2 ml-1.5 -translate-x-1/2 w-6 h-3.5 rounded-sm border pointer-events-none flex flex-col items-center justify-center bg-studio-thumb border-studio-thumb-edge"
         style={{
           bottom: `calc(${pct}% * ${compactHeight ? 0.85 : 0.88} + 1px)`,
-          background: dragging
-            ? "linear-gradient(180deg, #2B3544 0%, #1C232D 100%)"
-            : "linear-gradient(180deg, #222B38 0%, #151A22 100%)",
-          borderColor: muted ? "#525C69" : dragging ? "#38BDF8" : "#3E4B5E",
+          borderColor: dragging ? "rgb(var(--studio-focus))" : "rgb(var(--studio-thumb-edge))",
+          boxShadow: "0 2px 4px rgb(var(--studio-shadow) / 0.35)",
         }}
       >
-        <div className="w-4 h-[1px] bg-white/15 mb-[1px]" />
-        <div
-          className="w-4 h-[1.5px]"
-          style={{ backgroundColor: muted ? "#94A3B8" : "#F8FAFC" }}
-        />
-        <div className="w-4 h-[1px] bg-black/50 mt-[1px]" />
+        <div className="w-4 h-[1px] bg-studio-thumb-mark/40 mb-[1px]" />
+        <div className="w-4 h-[1.5px] bg-studio-thumb-mark" />
+        <div className="w-4 h-[1px] bg-studio-thumb-mark/40 mt-[1px]" />
       </div>
     </div>
   );
@@ -154,6 +149,8 @@ interface HorizontalStudioFaderProps {
   accentColor?: string;
   resetValue?: number;
   ariaLabel?: string;
+  /** Simple rows leave plain wheel gestures to the scrolling list. */
+  wheelAdjust?: boolean;
   onChange: (val: number) => void;
   className?: string;
 }
@@ -165,9 +162,10 @@ export function HorizontalStudioFader({
   step = 0.01,
   muted = false,
   disabled = false,
-  accentColor = "#38BDF8",
+  accentColor = "rgb(var(--studio-accent))",
   resetValue,
   ariaLabel,
+  wheelAdjust = true,
   onChange,
   className = "",
 }: HorizontalStudioFaderProps) {
@@ -212,8 +210,9 @@ export function HorizontalStudioFader({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (disabled) return;
+    if (disabled || !wheelAdjust) return;
     e.preventDefault();
+    e.stopPropagation();
     const mult = e.shiftKey ? 5 : 1;
     const delta = (e.deltaY < 0 ? 1 : -1) * step * mult;
     onChange(clampAndSnap(value + delta));
@@ -236,7 +235,7 @@ export function HorizontalStudioFader({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onWheel={handleWheel}
+      onWheel={wheelAdjust ? handleWheel : undefined}
       onDoubleClick={(e) => {
         if (disabled) return;
         if (typeof resetValue === "number") {
@@ -259,26 +258,25 @@ export function HorizontalStudioFader({
       } ${className}`}
     >
       {/* Recessed horizontal track */}
-      <div className="relative w-full h-1.5 bg-studio-bg border border-studio-border rounded-sm overflow-hidden">
+      <div className="relative w-full h-1.5 bg-studio-canvas border border-studio-track rounded-sm overflow-hidden">
         <div
           className="h-full transition-[background-color]"
           style={{
             width: `${pct}%`,
-            backgroundColor: muted ? "#525C69" : accentColor,
+            backgroundColor: muted ? "rgb(var(--studio-control))" : accentColor,
           }}
         />
       </div>
 
-      {/* Rectangular studio fader cap */}
+      {/* High-contrast horizontal fader cap */}
       <div
-        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-4 rounded-sm border pointer-events-none flex items-center justify-center"
+        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full border pointer-events-none flex items-center justify-center bg-studio-thumb border-studio-thumb-edge"
         style={{
           left: `calc(${pct}% * 0.92 + 4%)`,
-          backgroundColor: dragging ? "#222A35" : "#171C24",
-          borderColor: muted ? "#525C69" : dragging ? "#38BDF8" : "#3A4656",
+          borderColor: dragging ? "rgb(var(--studio-focus))" : "rgb(var(--studio-thumb-edge))",
         }}
       >
-        <div className="w-px h-2.5 bg-studio-text/80" />
+        <div className="w-px h-1.5 bg-studio-thumb-mark" />
       </div>
     </div>
   );

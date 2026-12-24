@@ -1,0 +1,208 @@
+/* FlowMix appearance themes. RGB triplets support Tailwind's /opacity syntax and
+ * CSS/canvas rgb(var(--studio-*) / alpha). Attribute scopes also support the
+ * four side-by-side appearance previews without changing the saved app theme.
+ * The root default is Midnight Violet; semantic severity and meter colors
+ * remain independent from theme accent. Decorative borders are deliberately
+ * quieter than control/focus outlines. */
+
+:root,
+[data-theme="midnight-violet"] {
+  color-scheme: dark;
+  --studio-bg: 16 14 24; /* #100E18 */
+  --studio-strip: 25 22 36; /* #191624 */
+  --studio-active: 37 33 55; /* #252137 */
+  --studio-border: 64 57 87; /* #403957 */
+  --studio-accent: 182 156 255; /* #B69CFF */
+  --studio-text: 241 236 255; /* #F1ECFF */
+  --studio-muted: 192 182 210; /* #C0B6D2 */
+  --studio-dim: 165 154 184; /* #A59AB8 */
+  --on-accent: 24 19 35; /* #181323 */
+  --on-warn: 24 19 35;
+  --studio-warn: 253 186 116; /* #FDBA74 */
+  --studio-danger: 255 135 150; /* #FF8796 */
+  --studio-green: 112 227 160; /* #70E3A0 */
+  --studio-yellow: 242 212 119; /* #F2D477 */
+  --on-danger: 24 19 35; /* #181323 */
+  --studio-control: 131 122 154; /* #837A9A */
+  --studio-focus: 182 156 255; /* #B69CFF */
+  --studio-track: 131 122 154; /* #837A9A */
+  --studio-thumb: 238 231 250; /* #EEE7FA */
+  --studio-thumb-edge: 131 122 154; /* #837A9A */
+  --studio-thumb-mark: 24 19 35; /* #181323 */
+  --studio-canvas: 18 15 28; /* #120F1C */
+  --studio-grid: 84 75 104; /* #544B68 */
+  --studio-secondary: 192 182 210; /* #C0B6D2 */
+  --studio-correction: 102 222 217; /* #66DED9 */
+  --studio-meter-bg: 16 14 24; /* #100E18 */
+  --studio-meter-off: 57 50 72; /* #393248 */
+  --meter-green: 71 221 115; /* #47DD73 */
+  --meter-yellow: 234 199 84; /* #EAC754 */
+  --meter-red: 255 101 120; /* #FF6578 */
+  --studio-peak: 241 236 255; /* #F1ECFF */
+  --on-meter-red: 24 19 35; /* #181323 */
+  --studio-scroll-track: 16 14 24; /* #100E18 */
+  --studio-scroll-thumb: 131 122 154; /* #837A9A */
+  --studio-scroll-hover: 192 182 210; /* #C0B6D2 */
+  --studio-shadow: 0 0 0; /* #000000 */
+  --studio-scrim: 0 0 0; /* #000000 */
+}
+
+[data-theme="graphite"] {
+  color-scheme: dark;
+  --studio-bg: 16 19 23; /* #101317 */
+  --studio-strip: 25 29 34; /* #191D22 */
+  --studio-active: 38 45 52; /* #262D34 */
+  --studio-border: 66 75 84; /* #424B54 */
+  --studio-accent: 196 204 214; /* #C4CCD6 */
+  --studio-text: 237 243 247; /* #EDF3F7 */
+  --studio-muted: 187 197 207; /* #BBC5CF */
+  --studio-dim: 163 175 186; /* #A3AFBA */
+  --on-accent: 14 22 27; /* #0E161B */
+  --on-warn: 14 22 27;
+  --studio-warn: 253 186 116; /* #FDBA74 */
+  --studio-danger: 255 135 150; /* #FF8796 */
+  --studio-green: 112 227 160; /* #70E3A0 */
+  --studio-yellow: 242 212 119; /* #F2D477 */
+  --on-danger: 14 22 27; /* #0E161B */
+  --studio-control: 120 133 145; /* #788591 */
+  --studio-focus: 196 204 214; /* #C4CCD6 */
+  --studio-track: 120 133 145; /* #788591 */
+  --studio-thumb: 241 244 247; /* #F1F4F7 */
+  --studio-thumb-edge: 120 133 145; /* #788591 */
+  --studio-thumb-mark: 14 22 27; /* #0E161B */
+  --studio-canvas: 18 22 26; /* #12161A */
+  --studio-grid: 81 92 104; /* #515C68 */
+  --studio-secondary: 163 175 186; /* #A3AFBA */
+  --studio-correction: 201 166 255; /* #C9A6FF */
+  --studio-meter-bg: 16 19 23; /* #101317 */
+  --studio-meter-off: 57 65 73; /* #394149 */
+  --meter-green: 71 221 115; /* #47DD73 */
+  --meter-yellow: 234 199 84; /* #EAC754 */
+  --meter-red: 255 101 120; /* #FF6578 */
+  --studio-peak: 237 243 247; /* #EDF3F7 */
+  --on-meter-red: 14 22 27; /* #0E161B */
+  --studio-scroll-track: 16 19 23; /* #101317 */
+  --studio-scroll-thumb: 120 133 145; /* #788591 */
+  --studio-scroll-hover: 187 197 207; /* #BBC5CF */
+  --studio-shadow: 0 0 0; /* #000000 */
+  --studio-scrim: 0 0 0; /* #000000 */
+}
+
+[data-theme="daylight"] {
+  color-scheme: light;
+  --studio-bg: 245 247 250; /* #F5F7FA */
+  --studio-strip: 255 255 255; /* #FFFFFF */
+  --studio-active: 229 234 241; /* #E5EAF1 */
+  --studio-border: 197 208 222; /* #C5D0DE */
+  --studio-accent: 0 88 164; /* #0058A4 */
+  --studio-text: 23 32 51; /* #172033 */
+  --studio-muted: 65 83 107; /* #41536B */
+  --studio-dim: 83 98 123; /* #53627B */
+  --on-accent: 255 255 255; /* #FFFFFF */
+  --on-warn: 255 255 255;
+  --studio-warn: 135 65 0; /* #874100 */
+  --studio-danger: 165 27 60; /* #A51B3C */
+  --studio-green: 14 99 53; /* #0E6335 */
+  --studio-yellow: 111 87 0; /* #6F5700 */
+  --on-danger: 255 255 255; /* #FFFFFF */
+  --studio-control: 101 116 138; /* #65748A */
+  --studio-focus: 0 88 164; /* #0058A4 */
+  --studio-track: 101 116 138; /* #65748A */
+  --studio-thumb: 255 255 255; /* #FFFFFF */
+  --studio-thumb-edge: 101 116 138; /* #65748A */
+  --studio-thumb-mark: 23 32 51; /* #172033 */
+  --studio-canvas: 247 249 252; /* #F7F9FC */
+  --studio-grid: 135 151 172; /* #8797AC */
+  --studio-secondary: 83 98 123; /* #53627B */
+  --studio-correction: 114 69 195; /* #7245C3 */
+  --studio-meter-bg: 229 234 241; /* #E5EAF1 */
+  --studio-meter-off: 185 196 213; /* #B9C4D5 */
+  --meter-green: 10 113 49; /* #0A7131 */
+  --meter-yellow: 121 90 0; /* #795A00 */
+  --meter-red: 172 36 64; /* #AC2440 */
+  --studio-peak: 23 32 51; /* #172033 */
+  --on-meter-red: 255 255 255; /* #FFFFFF */
+  --studio-scroll-track: 245 247 250; /* #F5F7FA */
+  --studio-scroll-thumb: 101 116 138; /* #65748A */
+  --studio-scroll-hover: 65 83 107; /* #41536B */
+  --studio-shadow: 37 51 75; /* #25334B */
+  --studio-scrim: 0 0 0; /* #000000 */
+}
+
+[data-theme="amber"] {
+  color-scheme: dark;
+  --studio-bg: 24 18 13; /* #18120D */
+  --studio-strip: 36 27 19; /* #241B13 */
+  --studio-active: 52 38 25; /* #342619 */
+  --studio-border: 85 66 49; /* #554231 */
+  --studio-accent: 255 194 107; /* #FFC26B */
+  --studio-text: 255 240 215; /* #FFF0D7 */
+  --studio-muted: 210 190 163; /* #D2BEA3 */
+  --studio-dim: 191 169 145; /* #BFA991 */
+  --on-accent: 33 20 9; /* #211409 */
+  --on-warn: 33 20 9;
+  --studio-warn: 255 170 121; /* #FFAA79 */
+  --studio-danger: 255 136 152; /* #FF8898 */
+  --studio-green: 112 227 160; /* #70E3A0 */
+  --studio-yellow: 242 212 119; /* #F2D477 */
+  --on-danger: 33 20 9; /* #211409 */
+  --studio-control: 154 127 94; /* #9A7F5E */
+  --studio-focus: 255 194 107; /* #FFC26B */
+  --studio-track: 154 127 94; /* #9A7F5E */
+  --studio-thumb: 255 242 224; /* #FFF2E0 */
+  --studio-thumb-edge: 154 127 94; /* #9A7F5E */
+  --studio-thumb-mark: 33 20 9; /* #211409 */
+  --studio-canvas: 27 20 14; /* #1B140E */
+  --studio-grid: 106 82 59; /* #6A523B */
+  --studio-secondary: 210 190 163; /* #D2BEA3 */
+  --studio-correction: 144 204 255; /* #90CCFF */
+  --studio-meter-bg: 24 18 13; /* #18120D */
+  --studio-meter-off: 75 56 39; /* #4B3827 */
+  --meter-green: 71 221 115; /* #47DD73 */
+  --meter-yellow: 234 199 84; /* #EAC754 */
+  --meter-red: 255 101 120; /* #FF6578 */
+  --studio-peak: 255 240 215; /* #FFF0D7 */
+  --on-meter-red: 33 20 9; /* #211409 */
+  --studio-scroll-track: 24 18 13; /* #18120D */
+  --studio-scroll-thumb: 154 127 94; /* #9A7F5E */
+  --studio-scroll-hover: 210 190 163; /* #D2BEA3 */
+  --studio-shadow: 0 0 0; /* #000000 */
+  --studio-scrim: 0 0 0; /* #000000 */
+}
+
+/* Native control accent and scrollbars follow their local theme scope. */
+:root,
+[data-theme] {
+  accent-color: rgb(var(--studio-accent));
+  scrollbar-color: rgb(var(--studio-scroll-thumb)) rgb(var(--studio-scroll-track));
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgb(var(--studio-scroll-track));
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgb(var(--studio-scroll-thumb));
+  border-radius: 2px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--studio-scroll-hover));
+}
+
+/* An explicit visible focus ring supplements, rather than replaces, selected
+ * labels/checkmarks, warning icons/text and mute state indicators. */
+:root :where(button, input, select, textarea, a, [tabindex]):focus-visible:not(:disabled) {
+  outline: 2px solid rgb(var(--studio-focus));
+  outline-offset: 2px;
+}
+
+::selection {
+  color: rgb(var(--on-accent));
+  background: rgb(var(--studio-accent));
+}

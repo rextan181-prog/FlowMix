@@ -27,9 +27,14 @@ import { useAppIcon } from "../lib/iconStore";
 import { CHAT_OR_BROWSER_EXE, EAR_GUARD_CEILING } from "../lib/appClasses";
 import { BrandLogo } from "./BrandLogo";
 import { WindowsDuckingNotice } from "./WindowsDuckingNotice";
+import { AppearancePicker } from "./AppearancePicker";
+import { APPEARANCE_THEME_NAMES, installDialogFocus, type AppearancePreferences } from "../lib/appearance";
+import { isApplicationTrigger } from "../lib/meterStore";
 
 /** What the first-run wizard asks the app to apply. */
 export interface OnboardingResult {
+  /** Appearance is a draft until Start; Skip never passes this result. */
+  appearance: AppearancePreferences;
   /** New A↔B output pair; null keeps the current one. */
   toggleDevices: ToggleDevicesConfig | null;
   ducking: DuckingConfig;
@@ -100,6 +105,7 @@ interface OnboardingModalProps {
   /** True on the very first launch; false when re-run from Settings. */
   firstRun: boolean;
   language: AppLanguage;
+  appearance: AppearancePreferences;
   deviceAliases: Record<string, string>;
   outputs: AudioDevice[];
   groups: AppChannelGroup[];
@@ -109,15 +115,19 @@ interface OnboardingModalProps {
   knobActive: boolean;
   onLanguageChange: (language: AppLanguage) => void;
   onSkip: () => void;
+  /** Escape on a rerun closes without completing or applying either draft. */
+  onCancel: () => void;
   onComplete: (result: OnboardingResult) => void;
 }
 
-const STEP_COUNT = 3;
+const STEP_COUNT = 4;
+const APPEARANCE_STEP = 1;
 
 export function OnboardingModal({
   open,
   firstRun,
   language,
+  appearance,
   deviceAliases,
   outputs,
   groups,
@@ -127,9 +137,22 @@ export function OnboardingModal({
   knobActive,
   onLanguageChange,
   onSkip,
+  onCancel,
   onComplete,
 }: OnboardingModalProps) {
   const [step, setStep] = useState(0);
+  const [appearanceDraft, setAppearanceDraft] = useState<AppearancePreferences>(appearance);
+  const [escapeHint, setEscapeHint] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const escapeAction = useRef<() => void>(() => {});
+  escapeAction.current = () => {
+    if (firstRun) setEscapeHint(true);
+    else onCancel();
+  };
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return installDialogFocus(dialogRef.current, () => escapeAction.current());
+  }, [open]);
   const [usePair, setUsePair] = useState(false);
   const [devA, setDevA] = useState("");
   const [devB, setDevB] = useState("");
@@ -167,6 +190,8 @@ export function OnboardingModal({
     initializedRef.current = true;
 
     setStep(0);
+    setEscapeHint(false);
+    setAppearanceDraft(appearance);
     const hasPair = Boolean(toggleDevices.device_a_id && toggleDevices.device_b_id);
     setUsePair(hasPair);
     const initA = toggleDevices.device_a_id || pickHeadphoneCandidate(outputs);
@@ -187,7 +212,7 @@ export function OnboardingModal({
     setDuckOn(firstRun ? true : ducking.enabled);
     setEarGuard(firstRun ? true : earGuardActive);
     setKnob(firstRun ? true : knobActive);
-  }, [open, firstRun, outputs, userApps, toggleDevices, ducking, earGuardActive, knobActive]);
+  }, [open, firstRun, outputs, userApps, toggleDevices, ducking, earGuardActive, knobActive, appearance]);
 
   if (!open) return null;
 
@@ -207,12 +232,15 @@ export function OnboardingModal({
 
   const handleFinish = () => {
     onComplete({
+      appearance: appearanceDraft,
       toggleDevices: canPair && usePair ? { device_a_id: devA || null, device_b_id: devB || null } : null,
       ducking: duckOn
         ? {
             ...ducking,
             enabled: true,
             trigger_app_key: triggerKey,
+            isolated_app_meter: !firstRun && triggerKey === ducking.trigger_app_key &&
+              isApplicationTrigger(triggerKey) && ducking.isolated_app_meter === true,
             target_app_keys: effectiveTargets,
             // Nothing picked: duck everything except the voice source.
             duck_mode: effectiveTargets.length > 0 ? "targets" : "all_except",
@@ -223,24 +251,28 @@ export function OnboardingModal({
     });
   };
 
-  const stepTitles = [t(language, "obStepSound"), t(language, "obStepComfort"), t(language, "obStepDone")];
+  const stepTitles = [t(language, "obStepSound"), t(language, "obStepAppearance"), t(language, "obStepComfort"), t(language, "obStepDone")];
   const selectClass =
     "w-full min-w-0 bg-studio-strip border border-studio-border rounded px-2 py-1.5 text-xs text-studio-text focus:outline-none focus:border-studio-accent";
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-50 bg-studio-scrim/75 flex items-center justify-center p-4">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-lg max-h-full bg-studio-strip border border-studio-border rounded flex flex-col overflow-hidden shadow-2xl text-xs"
+        aria-label={t(language, "obWelcome")}
+        className={"w-full max-h-full bg-studio-strip border border-studio-border rounded flex flex-col overflow-hidden shadow-2xl text-xs " +
+          (step === APPEARANCE_STEP ? "max-w-5xl" : "max-w-lg")}
       >
-        <div className="px-4 py-3 bg-studio-bg border-b border-studio-border flex items-center gap-3">
+        <div className="px-4 py-3 bg-studio-bg border-b border-studio-border flex items-center gap-3 shrink-0">
           <BrandLogo size={22} />
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold text-studio-text truncate">
               {t(language, "obWelcome")}
             </div>
-            <div className="text-[11px] text-studio-dim truncate">{stepTitles[step]}</div>
+            <div className="text-[11px] text-studio-dim truncate" aria-live="polite">{stepTitles[step]}</div>
           </div>
           <div className="flex items-center gap-1" aria-hidden="true">
             {Array.from({ length: STEP_COUNT }, (_, i) => (
@@ -256,13 +288,14 @@ export function OnboardingModal({
             type="button"
             onClick={onSkip}
             title={t(language, "onboardSkip")}
+            aria-label={t(language, "onboardSkip")}
             className="p-1 text-studio-muted hover:text-studio-text"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="p-4 flex flex-col gap-3 overflow-y-auto min-h-[320px]">
+        <div className={"p-4 flex flex-col gap-3 overflow-y-auto min-h-0 " + (step === APPEARANCE_STEP ? "" : "min-h-[min(320px,50vh)]")}>
           {step === 0 && (
             <>
               <Section label={t(language, "obLangLabel")}>
@@ -351,7 +384,11 @@ export function OnboardingModal({
             </>
           )}
 
-          {step === 1 && (
+          {step === APPEARANCE_STEP && (
+            <AppearancePicker language={language} value={appearanceDraft} onChange={setAppearanceDraft} />
+          )}
+
+          {step === 2 && (
             <>
               <ToggleRow
                 icon={<ShieldCheck className="w-4 h-4" />}
@@ -392,6 +429,8 @@ export function OnboardingModal({
                         ))}
                       </select>
                     </label>
+                    {isApplicationTrigger(triggerKey) && (firstRun || triggerKey !== ducking.trigger_app_key || !ducking.isolated_app_meter) &&
+                      <p className="text-[11px] text-studio-warn">{t(language, "duckConsentOnboarding")}</p>}
                     {targetChoices.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
                         {targetChoices.map((g) => {
@@ -435,14 +474,23 @@ export function OnboardingModal({
             </>
           )}
 
-          {step === 2 && (
+          {step === 3 && (
             <>
+              <Section label={t(language, "appearanceSection")}>
+                <span className="text-studio-text font-medium">
+                  {t(language, appearanceDraft.viewMode === "simple" ? "viewSimple" : "viewStudio")}
+                  {" · "}{APPEARANCE_THEME_NAMES[appearanceDraft.theme]}
+                </span>
+                <span className="text-[11px] text-studio-muted">{t(language, "appearanceFooter")}</span>
+              </Section>
               <Section label={t(language, "obWillEnable")}>
                 <div className="flex flex-col gap-1.5">
                   {[
                     canPair && usePair ? t(language, "obPairSummary") : null,
                     earGuard ? t(language, "obEarGuard") : null,
-                    duckOn ? t(language, "obDuck") : null,
+                    duckOn && (!isApplicationTrigger(triggerKey) ||
+                      (!firstRun && triggerKey === ducking.trigger_app_key && ducking.isolated_app_meter === true))
+                      ? t(language, "obDuck") : null,
                     knob ? t(language, "obKnob") : null,
                   ]
                     .filter((item): item is string => Boolean(item))
@@ -452,6 +500,9 @@ export function OnboardingModal({
                         <span>{item}</span>
                       </div>
                     ))}
+                  {duckOn && isApplicationTrigger(triggerKey) &&
+                    (firstRun || triggerKey !== ducking.trigger_app_key || !ducking.isolated_app_meter) &&
+                    <p className="text-[11px] text-studio-warn">{t(language, "duckConsentOnboarding")}</p>}
                   {!(canPair && usePair) && !earGuard && !duckOn && !knob && (
                     <div className="text-[11px] text-studio-muted">{t(language, "obNothingEnabled")}</div>
                   )}
@@ -466,7 +517,8 @@ export function OnboardingModal({
           )}
         </div>
 
-        <div className="px-4 py-2.5 bg-studio-bg border-t border-studio-border flex items-center gap-2">
+        {escapeHint && <p role="status" className="px-4 pt-1.5 text-[11px] text-studio-muted">{t(language, "obEscapeFirstRun")}</p>}
+        <div className="px-4 py-2.5 bg-studio-bg border-t border-studio-border flex items-center gap-2 shrink-0">
           {step < STEP_COUNT - 1 && (
             <button
               type="button"
@@ -491,16 +543,16 @@ export function OnboardingModal({
             <button
               type="button"
               onClick={() => setStep((s) => s + 1)}
-              className="px-3.5 py-1.5 rounded bg-studio-accent text-studio-bg font-semibold flex items-center gap-1"
+              className="px-3.5 py-1.5 rounded bg-studio-accent text-on-accent font-semibold flex items-center gap-1"
             >
-              {t(language, "obNext")}
+              {t(language, step === APPEARANCE_STEP ? "appearanceContinue" : "obNext")}
               <ChevronRight className="w-3.5 h-3.5" />
             </button>
           ) : (
             <button
               type="button"
               onClick={handleFinish}
-              className="px-4 py-1.5 rounded bg-studio-accent text-studio-bg font-semibold"
+              className="px-4 py-1.5 rounded bg-studio-accent text-on-accent font-semibold"
             >
               {t(language, "obStart")}
             </button>

@@ -21,6 +21,8 @@
 @import "@fontsource/jetbrains-mono/latin-ext-600.css";
 @import "@fontsource/jetbrains-mono/cyrillic-600.css";
 
+@import "./themes.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -32,6 +34,8 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    background: transparent;
+    color: rgb(var(--studio-text));
     font-family: "Inter", "Segoe UI", system-ui, sans-serif;
   }
 
@@ -44,23 +48,4 @@
     font-family: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;
   }
-}
-
-/* Custom slim studio scrollbars */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-::-webkit-scrollbar-track {
-  background: #090b0e;
-}
-
-::-webkit-scrollbar-thumb {
-  background: #222a35;
-  border-radius: 2px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #334050;
 }

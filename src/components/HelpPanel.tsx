@@ -152,7 +152,7 @@ export function HelpPanel({ open, language, articleId, onNavigate, onClose }: He
     visible.find((a) => a.id === selected) ?? (searching ? visible[0] : guide.articles.find((a) => a.id === selected));
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-studio-scrim/60 p-4" onClick={onClose}>
       <div
         role="dialog"
         aria-modal="true"
@@ -217,7 +217,7 @@ export function HelpPanel({ open, language, articleId, onNavigate, onClose }: He
                     <button
                       type="button"
                       onClick={() => onNavigate(article.open!)}
-                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded border border-studio-accent text-studio-accent text-[11px] font-semibold hover:bg-studio-accent/15"
+                      className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded border border-studio-accent text-studio-accent text-[11px] font-semibold hover:bg-studio-accent/10"
                     >
                       {tx.show}
                       <ArrowRight className="w-3 h-3" />

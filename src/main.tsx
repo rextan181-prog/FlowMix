@@ -2,6 +2,12 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./index.css";
+import { installAppearanceTheme } from "./lib/appearance";
+
+// Set the theme attribute before React mounts every webview (main, tray, HUD, OSD).
+// Storage and local events keep all same-origin windows on the committed theme.
+const stopThemeSync = installAppearanceTheme();
+if (import.meta.hot) import.meta.hot.dispose(stopThemeSync);
 
 // The window is a WebView2 page: its Back / Reload / Save as / Print menu makes no sense in a desktop
 // app. Browser shortcuts and autofill are off in tauri.conf.json; dev builds keep the menu for DevTools.

@@ -2,7 +2,7 @@ use crate::icon_extractor::canonicalize_saved_key;
 use crate::models::{
     AppConfig, AudioMirrorConfig, AudioProfile, AudioSnapshot, AutoSceneConfig, DuckingConfig,
     EqBandConfig, HiddenAppConfig, HoldDuckShortcut, HotkeyAction, HotkeyBinding, HudConfig,
-    MidiAction, MidiConfig, PeakGuardConfig, PinnedAppConfig, ProfileAppSetting,
+    MidiAction, MidiConfig, PeakGuardConfig, PinnedAppConfig, ProfileAppRoute, ProfileAppSetting,
     RemoteServerConfig, ScheduleConfig, SidetoneConfig, ToggleDevicesConfig,
 };
 use std::collections::{HashMap, HashSet};
@@ -45,6 +45,48 @@ fn normalize_config(cfg: &mut AppConfig) {
     }
     cfg.config_version = crate::models::CONFIG_VERSION;
     migrate_legacy_keys(cfg);
+    normalize_game_exclusions(&mut cfg.auto_scenes);
+    if !cfg.auto_scenes.game_mode.profile_id.as_ref()
+        .is_some_and(|id| cfg.profiles.iter().any(|p| &p.id == id))
+    {
+        cfg.auto_scenes.game_mode.enabled = false;
+        cfg.auto_scenes.game_mode.profile_id = None;
+    }
+    // A previous automatic rule is not proof of ownership after restart.
+    cfg.auto_scenes.active_rule_id = None;
+    for profile in &mut cfg.profiles {
+        if !valid_output(&profile.fallback_output_device_id)
+            || profile.output_device_id.is_none()
+            || profile.output_device_id == profile.fallback_output_device_id
+        {
+            profile.fallback_output_device_id = None;
+        }
+        let mut apps = HashSet::new();
+        profile.app_output_routes.retain_mut(|r| {
+            r.app_key = canonicalize_saved_key(&r.app_key);
+            valid_route_app(&r.app_key) && valid_output(&r.output_device_id) && apps.insert(r.app_key.clone())
+        });
+        profile.app_output_routes.truncate(128);
+    }
+}
+
+fn normalize_game_exclusions(config: &mut AutoSceneConfig) {
+    let mut seen = HashSet::new();
+    config.game_mode.excluded_exes = config.game_mode.excluded_exes.iter()
+        .filter_map(|s| crate::auto_scenes::game_mode::normalize_exe(s))
+        .filter(|s| seen.insert(s.clone())).take(512).collect();
+}
+
+fn valid_output(output: &Option<String>) -> bool {
+    output.as_ref().is_none_or(|id| id.starts_with("{0.0.0.00000000}.")
+        && crate::eq_apo::endpoint_guid(id).is_some())
+}
+
+fn valid_route_app(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 512 && key == key.trim()
+        && !key.chars().any(char::is_control)
+        && !key.starts_with("__") && !key.starts_with("pid:") && key != "unknown"
+        && !key.starts_with("input::") && !key.starts_with("output::")
 }
 
 fn unix_ts() -> u64 {
@@ -80,7 +122,11 @@ impl ProfileStore {
         let try_backup = |reason: &str| -> Option<AppConfig> {
             let raw = fs::read_to_string(&bak_path).ok()?;
             match parse_config(&raw) {
-                Ok((cfg, _)) => {
+                Ok((mut cfg, _)) => {
+                    // A rolling backup can predate an explicit revocation.
+                    // It may restore preferences, never measurement consent.
+                    cfg.ducking.isolated_app_meter = false;
+                    for profile in &mut cfg.profiles { profile.ducking.isolated_app_meter = false; }
                     tracing::warn!("config: {reason}; restored from {}", bak_path.display());
                     Some(cfg)
                 }
@@ -248,6 +294,8 @@ impl ProfileStore {
             name: trimmed.to_string(),
             is_builtin: false,
             output_device_id: snapshot.default_output_id.clone(),
+            fallback_output_device_id: None,
+            app_output_routes: Vec::new(),
             input_device_id: snapshot.default_input_id.clone(),
             master_volume: snapshot.master_volume,
             master_muted: snapshot.master_muted,
@@ -264,15 +312,21 @@ impl ProfileStore {
                     balance: g.balance,
                 })
                 .collect(),
-            ducking: self.config.ducking.clone(),
+            ducking: DuckingConfig { isolated_app_meter:false, ..self.config.ducking.clone() },
             eq_apo_preset: None,
             eq_bands: Vec::new(),
             eq_auto_preamp: true,
         };
 
+        let previous_active = self.config.active_profile_id.replace(id);
+        let previous_rule = self.config.auto_scenes.active_rule_id.take();
         self.config.profiles.push(profile.clone());
-        self.config.active_profile_id = Some(id);
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.config.profiles.pop();
+            self.config.active_profile_id = previous_active;
+            self.config.auto_scenes.active_rule_id = previous_rule;
+            return Err(e);
+        }
         Ok(profile)
     }
 
@@ -288,9 +342,13 @@ impl ProfileStore {
             .position(|p| p.id == profile_id)
             .ok_or_else(|| format!("Profile '{profile_id}' not found"))?;
 
+        let previous = self.config.profiles[idx].clone();
         {
             let profile = &mut self.config.profiles[idx];
             profile.output_device_id = snapshot.default_output_id.clone();
+            if profile.output_device_id.is_none() || profile.output_device_id == profile.fallback_output_device_id {
+                profile.fallback_output_device_id = None;
+            }
             profile.input_device_id = snapshot.default_input_id.clone();
             profile.master_volume = snapshot.master_volume;
             profile.master_muted = snapshot.master_muted;
@@ -307,10 +365,13 @@ impl ProfileStore {
                     balance: g.balance,
                 })
                 .collect();
-            profile.ducking = self.config.ducking.clone();
+            profile.ducking = DuckingConfig { isolated_app_meter:false, ..self.config.ducking.clone() };
         }
         let updated = self.config.profiles[idx].clone();
-        self.save()?;
+        if let Err(e) = self.save() {
+            self.config.profiles[idx] = previous;
+            return Err(e);
+        }
         Ok(updated)
     }
 
@@ -321,11 +382,24 @@ impl ProfileStore {
         if self.config.profiles[pos].is_builtin {
             return Err("Built-in profiles cannot be deleted".to_string());
         }
-        self.config.profiles.remove(pos);
+        let previous_active = self.config.active_profile_id.clone();
+        let previous_scenes = self.config.auto_scenes.clone();
+        let removed = self.config.profiles.remove(pos);
+        if self.config.auto_scenes.game_mode.profile_id.as_deref() == Some(profile_id) {
+            self.config.auto_scenes.game_mode.enabled = false;
+            self.config.auto_scenes.game_mode.profile_id = None;
+        }
         if self.config.active_profile_id.as_deref() == Some(profile_id) {
             self.config.active_profile_id = self.config.profiles.first().map(|p| p.id.clone());
+            self.config.auto_scenes.active_rule_id = None;
         }
-        self.save()
+        if let Err(e) = self.save() {
+            self.config.profiles.insert(pos, removed);
+            self.config.active_profile_id = previous_active;
+            self.config.auto_scenes = previous_scenes;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn set_pinned_apps(&mut self, pinned: Vec<PinnedAppConfig>) -> Result<(), String> {
@@ -334,7 +408,19 @@ impl ProfileStore {
     }
 
     pub fn set_ducking(&mut self, ducking: DuckingConfig) -> Result<(), String> {
-        self.config.ducking = ducking;
+        let previous = std::mem::replace(&mut self.config.ducking, ducking);
+        if let Err(err) = self.save() {
+            self.config.ducking = previous;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Explicit revoke is a privacy operation: even if durable persistence
+    /// fails, never roll the local in-memory permission back to true.
+    pub(crate) fn revoke_isolated_app_meter(&mut self) -> Result<(), String> {
+        self.config.ducking.isolated_app_meter = false;
+        for profile in &mut self.config.profiles { profile.ducking.isolated_app_meter = false; }
         self.save()
     }
 
@@ -348,9 +434,63 @@ impl ProfileStore {
         self.save()
     }
 
-    pub fn set_auto_scenes(&mut self, auto_scenes: AutoSceneConfig) -> Result<(), String> {
-        self.config.auto_scenes = auto_scenes;
-        self.save()
+    pub fn set_auto_scenes(&mut self, mut auto_scenes: AutoSceneConfig) -> Result<(), String> {
+        // Runtime ownership is not a frontend-editable preference.
+        auto_scenes.active_rule_id.clone_from(&self.config.auto_scenes.active_rule_id);
+        if auto_scenes.game_mode.enabled && !auto_scenes.game_mode.profile_id.as_ref()
+            .is_some_and(|id| self.config.profiles.iter().any(|p| &p.id == id))
+        {
+            return Err("Choose an existing game profile first".into());
+        }
+        normalize_game_exclusions(&mut auto_scenes);
+        let previous = std::mem::replace(&mut self.config.auto_scenes, auto_scenes);
+        if let Err(e) = self.save() {
+            self.config.auto_scenes = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Store the user's intentional route. A missing entry means leave it alone;
+    /// remember=true with no output is an explicit System default choice.
+    pub fn set_profile_app_route(&mut self, profile_id: &str, app_key: &str,
+        output_device_id: Option<String>, remember: bool) -> Result<(), String> {
+        let app_key = canonicalize_saved_key(app_key);
+        if !valid_route_app(&app_key) || !valid_output(&output_device_id) {
+            return Err("Invalid app route".into());
+        }
+        let profile = self.config.profiles.iter_mut().find(|p| p.id == profile_id)
+            .ok_or("Profile not found")?;
+        let previous = profile.app_output_routes.clone();
+        profile.app_output_routes.retain(|r| r.app_key != app_key);
+        if remember {
+            if profile.app_output_routes.len() >= 128 { profile.app_output_routes = previous; return Err("Too many profile routes".into()); }
+            profile.app_output_routes.push(ProfileAppRoute { app_key, output_device_id });
+        }
+        if let Err(e) = self.save() {
+            if let Some(p) = self.config.profiles.iter_mut().find(|p| p.id == profile_id) {
+                p.app_output_routes = previous;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn set_profile_fallback_output(&mut self, profile_id: &str, output: Option<String>) -> Result<(), String> {
+        if !valid_output(&output) { return Err("Invalid fallback output".into()); }
+        let profile = self.config.profiles.iter_mut().find(|p| p.id == profile_id)
+            .ok_or("Profile not found")?;
+        if output.is_some() && (profile.output_device_id.is_none() || profile.output_device_id == output) {
+            return Err("Choose a different fallback for an explicit primary output".into());
+        }
+        let previous = std::mem::replace(&mut profile.fallback_output_device_id, output);
+        if let Err(e) = self.save() {
+            if let Some(p) = self.config.profiles.iter_mut().find(|p| p.id == profile_id) {
+                p.fallback_output_device_id = previous;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn set_hide_system_apps(&mut self, hide: bool) -> Result<(), String> {
@@ -541,12 +681,14 @@ impl ProfileStore {
             name: p.name,
             is_builtin: false,
             output_device_id: None,
+            fallback_output_device_id: None,
+            app_output_routes: Vec::new(),
             input_device_id: None,
             master_volume: p.master_volume,
             master_muted: p.master_muted,
-            app_settings: p.app_settings,
-            ducking: p.ducking,
-            eq_apo_preset: p.eq_apo_preset,
+            app_settings: portable_app_settings(p.app_settings),
+            ducking: portable_ducking(p.ducking),
+            eq_apo_preset: None,
             eq_bands: p.eq_bands,
             eq_auto_preamp: p.eq_auto_preamp,
         };
@@ -565,6 +707,8 @@ impl ProfileStore {
         // Scenes arrive from other people (codes, .flowmix files): keep every value in range and
         // never carry machine-specific references.
         parsed.output_device_id = None;
+        parsed.fallback_output_device_id = None;
+        parsed.app_output_routes.clear();
         parsed.input_device_id = None;
         parsed.eq_apo_preset = None;
         parsed.master_volume = parsed.master_volume.clamp(0.0, 1.0);
@@ -600,43 +744,88 @@ impl ProfileStore {
         parsed.id = id;
         parsed.name = trimmed;
         parsed.is_builtin = false;
-        parsed.ducking.trigger_app_key = canonicalize_saved_key(&parsed.ducking.trigger_app_key);
-        for k in &mut parsed.ducking.target_app_keys {
-            *k = canonicalize_saved_key(k);
-        }
-        for s in &mut parsed.app_settings {
-            s.app_key = canonicalize_saved_key(&s.app_key);
-        }
+        parsed.app_settings = portable_app_settings(parsed.app_settings);
         if parsed.ducking.duck_mode.is_empty() {
             parsed.ducking.duck_mode = "targets".to_string();
-        }
-        for k in &mut parsed.ducking.whitelist_app_keys {
-            *k = canonicalize_saved_key(k);
         }
         for b in &mut parsed.eq_bands {
             b.freq_hz = b.freq_hz.clamp(20.0, 20000.0);
             b.gain_db = b.gain_db.clamp(-15.0, 15.0);
             b.q = b.q.clamp(0.3, 12.0);
         }
+        parsed.ducking = portable_ducking(parsed.ducking);
         self.config.profiles.push(parsed.clone());
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.config.profiles.pop();
+            return Err(err);
+        }
         Ok(parsed)
     }
 
     pub fn export_json(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(&self.config)
+        let mut backup = self.config.clone();
+        backup.temporary_profile_recovery = None;
+        backup.auto_scenes.active_rule_id = None;
+        backup.ducking.isolated_app_meter = false;
+        for profile in &mut backup.profiles { profile.ducking.isolated_app_meter = false; }
+        serde_json::to_string_pretty(&backup)
             .map_err(|e| format!("Failed to export FlowMix config: {e}"))
     }
 
     pub fn import_json(&mut self, raw_json: &str) -> Result<(), String> {
-        let (parsed, dropped) =
+        let (mut parsed, dropped) =
             parse_config(raw_json).map_err(|e| format!("Invalid FlowMix config JSON: {e}"))?;
+        // Never import a recovery marker from a backup. A local unresolved
+        // marker belongs to this machine and needs explicit profile choice.
+        parsed.temporary_profile_recovery = self.config.temporary_profile_recovery.clone();
+        // Local consent cannot come from an imported backup or saved scene.
+        parsed.ducking.isolated_app_meter = false;
+        for profile in &mut parsed.profiles { profile.ducking.isolated_app_meter = false; }
         if dropped > 0 {
             tracing::warn!("config import: skipped {dropped} malformed entries");
         }
-        self.config = parsed;
-        self.save()
+        let previous = std::mem::replace(&mut self.config, parsed);
+        if let Err(err) = self.save() {
+            self.config = previous;
+            return Err(err);
+        }
+        Ok(())
     }
+}
+
+fn machine_local_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("output::") || lower.starts_with("input::") || lower.starts_with("pid:")
+}
+
+fn portable_app_settings(mut settings: Vec<ProfileAppSetting>) -> Vec<ProfileAppSetting> {
+    settings.retain_mut(|setting| {
+        if machine_local_key(&setting.app_key) { return false; }
+        setting.app_key = canonicalize_saved_key(&setting.app_key);
+        setting.exe_path.clear();
+        !machine_local_key(&setting.app_key)
+    });
+    settings
+}
+
+fn portable_ducking(mut config: DuckingConfig) -> DuckingConfig {
+    config.isolated_app_meter = false;
+    let normalize_keys = |keys: &mut Vec<String>| {
+        keys.retain_mut(|key| {
+            if machine_local_key(key) { return false; }
+            *key = canonicalize_saved_key(key);
+            !machine_local_key(key)
+        });
+    };
+    let local_trigger = machine_local_key(&config.trigger_app_key);
+    config.trigger_app_key = canonicalize_saved_key(&config.trigger_app_key);
+    if local_trigger || machine_local_key(&config.trigger_app_key) {
+        config.enabled = false;
+        config.trigger_app_key = "__mic__".into();
+    }
+    normalize_keys(&mut config.target_app_keys);
+    normalize_keys(&mut config.whitelist_app_keys);
+    config
 }
 
 fn migrate_legacy_keys(cfg: &mut AppConfig) {
@@ -646,7 +835,9 @@ fn migrate_legacy_keys(cfg: &mut AppConfig) {
         seen_pins.insert(p.app_key.clone())
     });
 
+    let old_source = cfg.ducking.trigger_app_key.clone();
     cfg.ducking.trigger_app_key = canonicalize_saved_key(&cfg.ducking.trigger_app_key);
+    if old_source != cfg.ducking.trigger_app_key || !cfg.ducking.has_app_source() { cfg.ducking.isolated_app_meter=false; }
     let mut seen_targets = HashSet::new();
     cfg.ducking.target_app_keys.retain_mut(|k| {
         *k = canonicalize_saved_key(k);
@@ -662,6 +853,7 @@ fn migrate_legacy_keys(cfg: &mut AppConfig) {
     }
 
     for p in &mut cfg.profiles {
+        p.ducking.isolated_app_meter = false;
         p.ducking.trigger_app_key = canonicalize_saved_key(&p.ducking.trigger_app_key);
         let mut p_targets = HashSet::new();
         p.ducking.target_app_keys.retain_mut(|k| {
@@ -730,6 +922,8 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             name: "Gaming".to_string(),
             is_builtin: true,
             output_device_id: None,
+            fallback_output_device_id: None,
+            app_output_routes: Vec::new(),
             input_device_id: None,
             master_volume: 1.0,
             master_muted: false,
@@ -737,6 +931,7 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             ducking: DuckingConfig {
                 enabled: true,
                 trigger_app_key: "__mic__".to_string(),
+                isolated_app_meter: false,
                 target_app_keys: Vec::new(),
                 duck_mode: "targets".to_string(),
                 whitelist_app_keys: Vec::new(),
@@ -754,6 +949,8 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             name: "Focus".to_string(),
             is_builtin: true,
             output_device_id: None,
+            fallback_output_device_id: None,
+            app_output_routes: Vec::new(),
             input_device_id: None,
             master_volume: 0.65,
             master_muted: false,
@@ -768,6 +965,8 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             name: "Media".to_string(),
             is_builtin: true,
             output_device_id: None,
+            fallback_output_device_id: None,
+            app_output_routes: Vec::new(),
             input_device_id: None,
             master_volume: 1.0,
             master_muted: false,
@@ -953,6 +1152,66 @@ mod tests {
     }
 
     #[test]
+    fn backup_recovery_never_regrants_local_app_meter_consent() {
+        for corrupt_primary in [false, true] {
+            let dir = temp_dir(if corrupt_primary { "consent-corrupt" } else { "consent-missing" });
+            // A known valid synthetic backup avoids the first-run HKCU
+            // language path; no real user config or device is accessed.
+            let mut cfg = AppConfig { language: "ru".into(), start_minimized: true, ..Default::default() };
+            cfg.ducking.enabled = true;
+            cfg.ducking.trigger_app_key = "voice.exe".into();
+            cfg.ducking.isolated_app_meter = true;
+            cfg.profiles[0].ducking.isolated_app_meter = true;
+            fs::write(dir.join("config.json.bak"), serde_json::to_string(&cfg).unwrap()).unwrap();
+            if corrupt_primary { fs::write(dir.join("config.json"), "{bad json").unwrap(); }
+            let store = ProfileStore::load_or_default(dir.clone());
+            assert_eq!(store.config.language, "ru");
+            assert!(store.config.start_minimized && store.config.ducking.enabled);
+            assert_eq!(store.config.ducking.trigger_app_key, "voice.exe");
+            assert!(!store.config.ducking.isolated_app_meter);
+            assert!(store.config.profiles.iter().all(|p| !p.ducking.isolated_app_meter));
+            assert!(store.notice.as_deref().unwrap_or("").contains("backup"));
+            // Verify sanitized recovery actually reached the new primary.
+            let recovered: AppConfig = serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+            assert!(!recovered.ducking.isolated_app_meter);
+            assert!(recovered.profiles.iter().all(|p| !p.ducking.isolated_app_meter));
+            if corrupt_primary { assert_eq!(corrupt_copies(&dir), 1); }
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn valid_primary_preserves_current_explicit_app_meter_consent() {
+        let dir = temp_dir("consent-current");
+        let mut cfg = AppConfig::default();
+        cfg.ducking.trigger_app_key = "voice.exe".into();
+        cfg.ducking.enabled = true;
+        cfg.ducking.isolated_app_meter = true;
+        fs::write(dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+        let store = ProfileStore::load_or_default(dir.clone());
+        assert!(store.config.ducking.isolated_app_meter);
+        assert!(store.notice.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn explicit_revoke_never_restores_consent_in_memory_when_save_fails() {
+        let dir = temp_dir("consent-save-failed");
+        let mut cfg = AppConfig::default();
+        cfg.ducking.trigger_app_key = "voice.exe".into();
+        cfg.ducking.enabled = true;
+        cfg.ducking.isolated_app_meter = true;
+        cfg.profiles[0].ducking.isolated_app_meter = true;
+        let mut store = ProfileStore {path:dir.join("config.json"),config:cfg,notice:None,persist_disabled:true};
+        assert!(store.revoke_isolated_app_meter().is_err());
+        assert!(!store.config.ducking.isolated_app_meter);
+        assert!(store.config.profiles.iter().all(|p| !p.ducking.isolated_app_meter));
+        assert!(store.config.ducking.enabled);
+        assert_eq!(store.config.ducking.trigger_app_key,"voice.exe");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn empty_config_without_backup_falls_back_to_defaults_but_keeps_copy() {
         let dir = temp_dir("empty");
         fs::write(dir.join("config.json"), "").unwrap();
@@ -983,6 +1242,114 @@ mod tests {
         assert_eq!(cfg.profiles[1].app_settings.len(), 1);
         assert!(cfg.onboarding_completed, "legacy configs stay onboarded");
         assert!(cfg.toggle_devices.device_a_id.is_none());
+    }
+
+    #[test]
+    fn legacy_game_and_route_fields_default_off_and_bad_routes_are_ignored() {
+        let raw = r#"{"profiles":[{"id":"a","name":"A","app_output_routes":[
+            {"app_key":"  " ,"output_device_id":null},
+            {"app_key":"input::local","output_device_id":null},
+            {"app_key":"output::local","output_device_id":null},
+            {"app_key":"pid:42","output_device_id":null},
+            {"app_key":"unknown","output_device_id":null},
+            {"app_key":"__mic__","output_device_id":null},
+            {"app_key":"bad.exe"},
+            {"app_key":"good.exe","output_device_id":null}
+        ]}]}"#;
+        assert!(serde_json::from_str::<ProfileAppRoute>(r#"{"app_key":"bad.exe"}"#).is_err());
+        let (cfg, _) = parse_config(raw).unwrap();
+        assert!(!cfg.auto_scenes.game_mode.enabled);
+        assert!(cfg.auto_scenes.game_mode.profile_id.is_none());
+        assert_eq!(cfg.profiles[0].app_output_routes, vec![
+            ProfileAppRoute { app_key: "good.exe".into(), output_device_id: None }
+        ]);
+        assert!(!valid_route_app(" game.exe "));
+        assert!(!valid_route_app("output::local"));
+        assert!(!valid_route_app("input::local"));
+        assert!(!valid_route_app("pid:42"));
+        assert!(valid_route_app("game.exe"));
+    }
+
+    #[test]
+    fn portable_scene_omits_local_route_keys_devices_paths_and_presets() {
+        let dir = temp_dir("portable");
+        let mut store = ProfileStore {
+            path: dir.join("config.json"), config: AppConfig::default(),
+            notice: None, persist_disabled: false,
+        };
+        let id = store.config.profiles[0].id.clone();
+        let profile = &mut store.config.profiles[0];
+        let device = "{0.0.0.00000000}.{12345678-1234-1234-1234-123456789abc}";
+        profile.output_device_id = Some(device.into());
+        profile.fallback_output_device_id = Some(device.into());
+        profile.input_device_id = Some("input-id".into());
+        profile.eq_apo_preset = Some("local-preset".into());
+        profile.app_output_routes.push(ProfileAppRoute { app_key:"game.exe".into(), output_device_id: Some(device.into()) });
+        profile.app_settings = serde_json::from_value(serde_json::json!([
+            {"app_key":"input::local","exe_path":"C:\\private\\app.exe"},
+            {"app_key":"GAME.EXE","exe_path":"C:\\private\\game.exe"}
+        ])).unwrap();
+        profile.ducking.enabled = true;
+        profile.ducking.isolated_app_meter = true;
+        profile.ducking.trigger_app_key = " INPUT::local-trigger ".into();
+        profile.ducking.target_app_keys = vec!["OUTPUT::local-target".into(), "GAME.EXE".into()];
+        profile.ducking.whitelist_app_keys = vec!["pid:42".into(), "MUSIC.EXE".into()];
+        let incoming = serde_json::to_value(&*profile).unwrap();
+        let outgoing = store.export_single_profile(&id).unwrap();
+        let exported: AudioProfile = serde_json::from_str(&outgoing).unwrap();
+        let imported = store.import_single_profile(&incoming.to_string()).unwrap();
+        for portable in [exported, imported] {
+            assert!(portable.output_device_id.is_none());
+            assert!(portable.input_device_id.is_none());
+            assert!(portable.fallback_output_device_id.is_none());
+            assert!(portable.eq_apo_preset.is_none());
+            assert!(portable.app_output_routes.is_empty());
+            assert_eq!(portable.app_settings.len(), 1);
+            assert_eq!(portable.app_settings[0].app_key, "game.exe");
+            assert!(portable.app_settings[0].exe_path.is_empty());
+            assert!(!portable.ducking.enabled);
+            assert!(!portable.ducking.isolated_app_meter);
+            assert_eq!(portable.ducking.trigger_app_key, "__mic__");
+            assert_eq!(portable.ducking.target_app_keys, vec!["game.exe"]);
+            assert_eq!(portable.ducking.whitelist_app_keys, vec!["music.exe"]);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_marker_is_local_only_and_failed_import_is_atomic_in_memory() {
+        let dir = temp_dir("recovery");
+        let mut store = ProfileStore {
+            path: dir.join("config.json"), config: AppConfig::default(),
+            notice: None, persist_disabled: false,
+        };
+        store.config.temporary_profile_recovery = Some(crate::models::TemporaryProfileRecovery {
+            previous_profile_id: "normal".into(), owned_profile_id: "gaming".into(),
+        });
+        store.config.auto_scenes.active_rule_id = Some("live-rule".into());
+        store.config.ducking.isolated_app_meter = true;
+        store.config.profiles[0].ducking.isolated_app_meter = true;
+        let backup: serde_json::Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
+        assert!(backup.get("temporary_profile_recovery").is_none());
+        assert!(backup["auto_scenes"]["active_rule_id"].is_null());
+        assert_eq!(backup["ducking"]["isolated_app_meter"],false);
+        assert_eq!(backup["profiles"][0]["ducking"]["isolated_app_meter"],false);
+        let incoming = r#"{"profiles":[{"id":"a","name":"A","ducking":{"isolated_app_meter":true}}],"active_profile_id":"a",
+            "ducking":{"isolated_app_meter":true},
+            "temporary_profile_recovery":{"previous_profile_id":"foreign","owned_profile_id":"a"}}"#;
+        let before = serde_json::to_value(&store.config).unwrap();
+        store.persist_disabled = true;
+        assert!(store.import_json(incoming).is_err());
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        store.persist_disabled = false;
+        store.import_json(incoming).unwrap();
+        assert_eq!(store.config.active_profile_id.as_deref(), Some("a"));
+        assert!(!store.config.ducking.isolated_app_meter);
+        assert!(store.config.profiles.iter().all(|p| !p.ducking.isolated_app_meter));
+        let marker = store.config.temporary_profile_recovery.as_ref().unwrap();
+        assert_eq!(marker.previous_profile_id, "normal");
+        assert_eq!(marker.owned_profile_id, "gaming");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

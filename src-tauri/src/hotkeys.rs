@@ -479,14 +479,13 @@ pub fn build_win32_modifiers(mask: u32, no_repeat: bool) -> HOT_KEY_MODIFIERS {
 fn dispatch_hotkey_action(
     app: &AppHandle,
     audio: &AudioHandle,
-    store: &Arc<Mutex<ProfileStore>>,
+    _store: &Arc<Mutex<ProfileStore>>,
     shared_config: &Arc<Mutex<AppConfig>>,
     osd_seq: &Arc<AtomicU64>,
     action: HotkeyAction,
 ) {
     let app = app.clone();
     let audio = audio.clone();
-    let store = Arc::clone(store);
     let cfg = Arc::clone(shared_config);
     let seq = Arc::clone(osd_seq);
 
@@ -512,44 +511,20 @@ fn dispatch_hotkey_action(
             }
             HotkeyAction::ToggleMicMute => audio.hotkey_toggle_mic_mute().await,
             HotkeyAction::ApplyProfile { profile_id } => {
-                let (profile_opt, next_cfg) = {
-                    let mut st = store.lock();
-                    let found = st.config.profiles.iter().find(|p| p.id == profile_id).cloned();
-                    if let Some(ref p) = found {
-                        st.config.active_profile_id = Some(p.id.clone());
-                        st.config.ducking = p.ducking.clone();
-                        let _ = st.save();
+                match crate::profile_switch::manual_from_app(&app, &profile_id).await {
+                    Ok((snap, cfg)) => {
+                        let name = cfg.profiles.iter().find(|p| p.id == profile_id)
+                            .map(|p| p.name.as_str()).unwrap_or(profile_id.as_str());
+                        Ok(OsdPayload {
+                            title: format!("Profile: {name}"),
+                            subtitle: format!("MASTER {}%", (snap.master_volume * 100.0).round() as i32),
+                            volume: snap.master_volume, muted: snap.master_muted,
+                            show_bar: false, icon_base64: None, kind: "profile".to_string(),
+                            timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64).unwrap_or(0),
+                        })
                     }
-                    let snapshot_cfg = st.config.clone();
-                    (found, snapshot_cfg)
-                };
-                *cfg.lock() = next_cfg.clone();
-                match profile_opt {
-                    Some(profile) => match audio.apply_profile(profile.clone()).await {
-                        Ok(snap) => {
-                            crate::sync_eq_apo_for_profile(&next_cfg, &profile).await;
-                            let _ = app.emit("audio://sessions", &snap);
-                            let _ = app.emit("config://updated", &next_cfg);
-                            Ok(OsdPayload {
-                                title: format!("Profile: {}", profile.name),
-                                subtitle: format!(
-                                    "MASTER {}%",
-                                    (snap.master_volume * 100.0).round() as i32
-                                ),
-                                volume: snap.master_volume,
-                                muted: snap.master_muted,
-                                show_bar: false,
-                                icon_base64: None,
-                                kind: "profile".to_string(),
-                                timestamp_ms: SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0),
-                            })
-                        }
-                        Err(e) => Err(e),
-                    },
-                    None => Err(format!("Profile '{profile_id}' not found")),
+                    Err(e) => Err(e),
                 }
             }
         };

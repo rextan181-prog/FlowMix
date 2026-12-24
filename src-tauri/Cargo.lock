@@ -810,13 +810,17 @@ dependencies = [
 
 [[package]]
 name = "flowmix"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "parking_lot",
  "png 0.17.16",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",

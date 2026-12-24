@@ -23,6 +23,8 @@ export function MiniHud() {
   const [holdingDuck, setHoldingDuck] = useState(false);
   const holdingRef = useRef(false);
   const mountedRef = useRef(true);
+  // Click-through HUD made clickable while Ctrl is held (see spawn_hud_ctrl_watcher).
+  const [ctrlUnlocked, setCtrlUnlocked] = useState(false);
 
   const loadInitial = useCallback(async (attempt = 0) => {
     try {
@@ -53,6 +55,9 @@ export function MiniHud() {
     const unlistenConfig = listen<AppConfig>("config://updated", (e) => {
       setConfig(e.payload);
     });
+    const unlistenCtrl = listen<boolean>("hud://ctrl-unlock", (e) => {
+      setCtrlUnlocked(e.payload);
+    });
     const unlistenMic = listen<boolean>("audio://mic-mute", (e) => {
       setSnapshot((prev) =>
         prev ? { ...prev, default_input_muted: e.payload } : prev
@@ -65,6 +70,7 @@ export function MiniHud() {
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
       void unlistenMic.then((u) => u());
+      void unlistenCtrl.then((u) => u());
     };
   }, [loadInitial]);
 
@@ -167,7 +173,9 @@ export function MiniHud() {
   return (
     <div
       style={{ opacity: Math.max(0.45, Math.min(1, hudCfg.opacity ?? 0.94)) }}
-      className="w-[360px] h-[42px] bg-[#090B0E] border border-[#222A35] rounded flex items-center gap-1 px-1.5 select-none overflow-hidden"
+      className={`w-[360px] h-[42px] bg-studio-bg border ${
+        ctrlUnlocked && hudCfg.click_through ? "border-studio-accent" : "border-studio-border"
+      } rounded flex items-center gap-1 px-1.5 select-none overflow-hidden`}
     >
       {/* Drag Grip */}
       <div
@@ -198,7 +206,7 @@ export function MiniHud() {
         title={micMuted ? t(lang, "micOff") : t(lang, "mic")}
         className={`h-7 px-1.5 rounded-sm border flex items-center gap-1 shrink-0 transition-colors ${
           micMuted
-            ? "bg-studio-danger/20 border-studio-danger text-studio-danger"
+            ? "bg-studio-danger/10 border-studio-danger text-studio-danger"
             : "bg-studio-strip border-studio-border text-studio-green hover:border-studio-green"
         }`}
       >
@@ -230,7 +238,7 @@ export function MiniHud() {
         title={t(lang, "holdDuckTestBtn")}
         className={`h-7 px-1.5 rounded-sm border text-[9px] mono-num font-bold tracking-wider shrink-0 transition-colors ${
           duckActive || holdingDuck
-            ? "bg-studio-warn/25 border-studio-warn text-studio-warn"
+            ? "bg-studio-warn/10 border-studio-warn text-studio-warn"
             : "bg-studio-strip border-studio-border text-studio-muted hover:text-studio-text hover:border-studio-warn/60"
         }`}
       >
@@ -275,7 +283,7 @@ export function MiniHud() {
         title={t(lang, "hudClickThroughTip")}
         className={`w-6 h-7 flex items-center justify-center rounded-sm border shrink-0 transition-colors ${
           hudCfg.click_through
-            ? "bg-studio-accent/20 border-studio-accent text-studio-accent"
+            ? "bg-studio-accent/10 border-studio-accent text-studio-accent"
             : "bg-studio-strip border-studio-border text-studio-muted hover:text-studio-text"
         }`}
       >

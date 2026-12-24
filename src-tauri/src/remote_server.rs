@@ -1,5 +1,5 @@
 use crate::audio_engine::AudioHandle;
-use crate::models::{AudioProfile, RemoteServerConfig, RemoteStatus};
+use crate::models::{RemoteServerConfig, RemoteStatus};
 use crate::profiles::ProfileStore;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -609,25 +609,8 @@ fn handle_http_connection(
                     let _ = app.emit("audio://sessions", &snap);
                 }
                 "apply_profile" => {
-                    if let Some(pid) = req.profile_id {
-                        let profile_opt: Option<AudioProfile> = {
-                            let mut st = store.lock();
-                            let found = st.config.profiles.iter().find(|p| p.id == pid).cloned();
-                            if found.is_some() {
-                                st.config.active_profile_id = Some(pid);
-                                let _ = st.save();
-                            }
-                            found
-                        };
-                        if let Some(profile) = profile_opt {
-                            let snap = audio.apply_profile(profile.clone()).await?;
-                            let cfg = store.lock().config.clone();
-                            crate::sync_eq_apo_for_profile(&cfg, &profile).await;
-                            crate::rebuild_tray_menu(app, &cfg, &snap.outputs);
-                            let _ = app.emit("audio://sessions", &snap);
-                            let _ = app.emit("config://updated", &cfg);
-                        }
-                    }
+                    let pid = req.profile_id.ok_or("Profile id missing")?;
+                    crate::profile_switch::manual_from_app(app, &pid).await?;
                 }
                 _ => return Err("Unknown action".to_string()),
             }

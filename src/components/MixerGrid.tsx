@@ -40,6 +40,10 @@ interface MixerGridProps {
   hiddenApps: HiddenAppConfig[];
   duckingTargetKeys: string[];
   duckingTriggerKey: string;
+  duckingEnabled: boolean;
+  duckingIsolatedAppMeter: boolean;
+  appMeterConfigGeneration?: string;
+  duckingSourcePending?: boolean;
   onChangeOutputFilter: (filter: "all" | "default") => void;
   onChangeSearchQuery: (q: string) => void;
   onToggleCompact: () => void;
@@ -95,6 +99,10 @@ export function MixerGrid({
   hiddenApps,
   duckingTargetKeys,
   duckingTriggerKey,
+  duckingEnabled,
+  duckingIsolatedAppMeter,
+  appMeterConfigGeneration,
+  duckingSourcePending = false,
   onChangeOutputFilter,
   onChangeSearchQuery,
   onToggleCompact,
@@ -152,10 +160,11 @@ export function MixerGrid({
     const ro = new ResizeObserver(syncScrollOverflow);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [syncScrollOverflow, groups.length, showBuses, compactMode, outputFilter, searchQuery]);
+  }, [syncScrollOverflow, groups.length, showBuses, compactMode, simpleMode, outputFilter, searchQuery]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && !compactMode) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -202,6 +211,10 @@ export function MixerGrid({
   };
 
   const handleRibbonWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    // At very small sizes the ribbon may also scroll vertically; leave vertical
+    // wheel input native in that case. Existing per-fader wheel handlers still win.
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) &&
+        e.currentTarget.scrollHeight > e.currentTarget.clientHeight + 1) return;
     const dominant = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
     scrollRibbonHorizontally(dominant);
   };
@@ -211,7 +224,8 @@ export function MixerGrid({
   const busDevices: AudioDevice[] = defaultInputDev ? [...outputs, defaultInputDev] : outputs;
 
   return (
-    <main className="w-full min-w-0 flex-1 min-h-0 bg-studio-bg p-3 overflow-hidden flex flex-col">
+    <main className={"w-full min-w-0 flex-1 bg-studio-bg p-3 overflow-hidden flex flex-col " +
+      (simpleMode ? "min-h-[180px]" : "min-h-min")}>
       {/* Header Bar */}
       <div className="w-full min-w-0 flex items-center justify-between gap-2 mb-2 shrink-0 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -295,8 +309,8 @@ export function MixerGrid({
               onClick={onUnmuteAllApps}
               className={`inline-flex items-center gap-1 px-2 py-1 text-[10px] mono-num font-semibold rounded border transition-colors ${
                 hasSolo
-                  ? "bg-studio-accent/15 border-studio-accent text-studio-accent hover:bg-studio-accent/25"
-                  : "bg-studio-danger/15 border-studio-danger/60 text-studio-danger hover:border-studio-danger"
+                  ? "bg-studio-accent/10 border-studio-accent text-studio-accent hover:bg-studio-accent/10"
+                  : "bg-studio-danger/10 border-studio-danger/60 text-studio-danger hover:border-studio-danger"
               }`}
             >
               <Volume2 className="w-3 h-3" />
@@ -443,7 +457,8 @@ export function MixerGrid({
       </div>
 
       {/* Main Studio Area: Software App Channels (Left) + Hardware I/O Buses (Right) */}
-      <div className="flex-1 min-h-0 w-full min-w-0 flex items-stretch gap-3 overflow-hidden">
+      <div className={"flex-1 w-full min-w-0 flex items-stretch gap-3 overflow-hidden " +
+        (simpleMode ? "min-h-0" : "min-h-[366px]")}>
         {visibleGroups.length === 0 ? (
           <div className="flex-1 min-w-0 border border-dashed border-studio-border rounded flex items-center justify-center text-xs text-studio-muted px-4 text-center">
             {outputFilter === "default" ? t(language, "emptyDefault") : t(language, "emptyAll")}
@@ -452,9 +467,10 @@ export function MixerGrid({
           <div className="relative flex-1 min-h-0 min-w-0 flex items-stretch overflow-hidden">
             <div
               ref={ribbonRef}
-              onWheel={handleRibbonWheel}
-              onScroll={syncScrollOverflow}
-              className="flex-1 min-h-0 min-w-0 flex items-stretch gap-2 overflow-x-auto overflow-y-hidden pb-1.5"
+              onWheel={simpleMode ? undefined : handleRibbonWheel}
+              onScroll={simpleMode ? undefined : syncScrollOverflow}
+              tabIndex={0} role="region" aria-label={t(language, "channelsTitle")}
+              className={`flex-1 min-h-0 min-w-0 flex items-stretch gap-2 pb-1.5 ${simpleMode ? "flex-col overflow-y-auto overflow-x-hidden pr-1" : "overflow-auto"}`}
             >
               {visibleGroups.map((grp) => (
                 <ChannelStrip
@@ -465,6 +481,10 @@ export function MixerGrid({
                   group={grp}
                   isDuckTarget={duckTargetSet.has(grp.app_key)}
                   isDuckTrigger={duckingTriggerKey === grp.app_key}
+                  duckingEnabled={duckingEnabled}
+                  duckingIsolatedAppMeter={duckingIsolatedAppMeter}
+                  appMeterConfigGeneration={appMeterConfigGeneration}
+                  duckingSourcePending={duckingSourcePending}
                   outputs={outputs}
                   perAppRoutingSupported={perAppRoutingSupported}
                   isDragging={dragKey === grp.app_key}
@@ -509,8 +529,8 @@ export function MixerGrid({
               ))}
             </div>
 
-            {canScrollLeft && (
-              <div className="pointer-events-none absolute inset-y-0 left-0 w-7 bg-gradient-to-r from-[#090B0E] to-transparent flex items-center justify-start">
+            {!simpleMode && canScrollLeft && (
+              <div className="pointer-events-none absolute inset-y-0 left-0 w-7 bg-gradient-to-r from-studio-bg to-transparent flex items-center justify-start">
                 <button
                   type="button"
                   onClick={() => scrollRibbonHorizontally(-260)}
@@ -522,8 +542,8 @@ export function MixerGrid({
               </div>
             )}
 
-            {canScrollRight && (
-              <div className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-[#090B0E] via-[#090B0E]/80 to-transparent flex items-center justify-end">
+            {!simpleMode && canScrollRight && (
+              <div className="pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l from-studio-bg via-studio-bg/80 to-transparent flex items-center justify-end">
                 <button
                   type="button"
                   onClick={() => scrollRibbonHorizontally(260)}
@@ -548,7 +568,8 @@ export function MixerGrid({
             </div>
             <div
               ref={busRibbonRef}
-              className="flex-1 min-h-0 flex items-stretch gap-2 overflow-x-auto overflow-y-hidden pb-1.5"
+              tabIndex={0} role="region" aria-label={t(language, "busesTitle")}
+              className="flex-1 min-h-0 flex items-stretch gap-2 overflow-auto pb-1.5"
             >
               {busDevices.map((dev) => (
                 <BusStrip

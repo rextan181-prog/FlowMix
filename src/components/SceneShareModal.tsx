@@ -161,7 +161,7 @@ export function SceneShareModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-studio-scrim/60 p-4" onClick={onClose}>
       <div
         role="dialog"
         aria-modal="true"
@@ -203,7 +203,7 @@ export function SceneShareModal({
                     type="button"
                     disabled={!code}
                     onClick={() => void copyCode()}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-studio-accent text-studio-bg font-semibold disabled:opacity-50"
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-studio-accent text-on-accent font-semibold disabled:opacity-50"
                   >
                     {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                     {copied ? t(language, "shareCopied") : t(language, "shareCopy")}

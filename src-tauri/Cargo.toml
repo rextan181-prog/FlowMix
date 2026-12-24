@@ -1,6 +1,6 @@
 [package]
 name = "flowmix"
-version = "2.2.0"
+version = "2.3.0"
 description = "FlowMix — Professional Windows Audio Mixer, Router, Auto-Ducking & OSD Utility"
 authors = ["FlowMix"]
 license = "GPL-3.0-or-later"
@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
 windows-core = "0.62"
 png = "0.17"
@@ -26,6 +27,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 tracing-appender = "0.2"
 tauri-plugin-updater = "2"
+# Same locked HTTP/TLS stack already used by the updater; only explicit AutoEq fetches.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+# In-memory opt-in verification of one pinned public fixture; already locked.
+sha2 = { version = "=0.11.3", default-features = false }
 
 [dependencies.windows]
 version = "0.62"
@@ -37,6 +45,8 @@ features = [
   "Win32_Devices_FunctionDiscovery",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+  "Win32_System_Performance",
   "Win32_System_Registry",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -16,12 +16,17 @@ import type {
   EqApoActionResult,
   EqApoStatus,
   EqBandConfig,
+  GameModeStatus,
+  GameProcessStatus,
+  HeadphoneAction,
+  HeadphoneModel,
   HoldDuckShortcut,
   HotkeyBinding,
   HudConfig,
   MeterFrame,
   MidiConfig,
   PeakGuardConfig,
+  ProfileRouteStatus,
   RemoteServerConfig,
   RemoteStatus,
   ScheduleConfig,
@@ -29,9 +34,19 @@ import type {
   SidetoneStatus,
   ToggleDevicesConfig,
 } from "./types/audio";
-import { meterStore } from "./lib/meterStore";
+import { isApplicationTrigger, meterStore, prepareGenericDuckingConfig } from "./lib/meterStore";
 import { playMicCue } from "./lib/audioCue";
 import { normalizeLang, t } from "./lib/i18n";
+import {
+  commitAppearance,
+  readStoredAppearance,
+  resolveAppearance,
+  subscribeAppearance,
+  type AppearancePreferences,
+  type StoredAppearance,
+} from "./lib/appearance";
+import { gameStatusIsCurrent, gameStatusConfirmedActive, canDismissGame } from "./components/AutoScenesPanel";
+import { headphoneApplyReady, headphoneCompareReady, headphoneErrorText } from "./components/HeadphoneCorrectionPanel";
 import { TopMasterBar } from "./components/TopMasterBar";
 import { MixerGrid } from "./components/MixerGrid";
 import { StudioDock } from "./components/StudioDock";
@@ -46,6 +61,7 @@ import {
 } from "./components/OnboardingModal";
 import { OsdOverlay } from "./components/OsdOverlay";
 import { TrayFlyout } from "./components/TrayFlyout";
+import { TrayMenu } from "./components/TrayMenu";
 import { SceneShareModal, type SceneShareTab } from "./components/SceneShareModal";
 import { AudioDoctorPanel, doctorText } from "./components/AudioDoctorPanel";
 import { HelpPanel } from "./components/HelpPanel";
@@ -60,7 +76,6 @@ type UndoEntry =
   | { kind: "master_volume"; value: number }
   | { kind: "master_mute"; value: boolean };
 
-const VIEW_MODE_KEY = "flowmix.viewMode";
 /** Problem keys Audio Doctor already announced with the banner; the badge still counts them. */
 const DOCTOR_SEEN_KEY = "flowmix.doctor.seen";
 
@@ -73,9 +88,51 @@ function readDoctorSeen(): string[] {
   }
 }
 
+interface EqOutputTarget {
+  id: string | null;
+  generation: number;
+  minRevision: number;
+}
+
+/** Pure helpers make endpoint transitions and revision ordering testable without Tauri. */
+export function advanceEqTarget(target: EqOutputTarget, id: string | null, lastRevision: number): EqOutputTarget {
+  return target.id === id ? target : { id, generation: target.generation + 1, minRevision: lastRevision + 1 };
+}
+
+export function acceptsEqStatus(previous: EqApoStatus | null, next: EqApoStatus): boolean {
+  const revision = next.revision;
+  return revision != null && Number.isSafeInteger(revision) &&
+    revision >= (previous?.revision ?? 0) &&
+    !(previous && revision === previous.revision && next.output_id !== previous.output_id);
+}
+
+export function freshEqProbeMatches(
+  requested: EqOutputTarget, current: EqOutputTarget, response: EqApoStatus,
+): boolean {
+  return requested.generation === current.generation && requested.id === current.id &&
+    (response.output_id ?? null) === current.id && Number.isSafeInteger(response.revision) &&
+    (response.revision ?? -1) >= current.minRevision;
+}
+
+export function eqStatusForOutput(
+  target: EqOutputTarget, reconciledGeneration: number, renderedId: string | null,
+  status: EqApoStatus | null, newestRevision: number,
+): EqApoStatus | null {
+  return status && reconciledGeneration === target.generation &&
+    target.id === renderedId && (status.output_id ?? null) === renderedId &&
+    (status.revision ?? -1) >= target.minRevision && (status.revision ?? -1) >= newestRevision ? status : null;
+}
+
 function MainMixerApp() {
-  const [snapshot, setSnapshot] = useState<AudioSnapshot | null>(null);
-  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [snapshot, setRawSnapshot] = useState<AudioSnapshot | null>(null);
+  const [config, setRawConfig] = useState<AppConfig | null>(null);
+  const setConfig = useCallback((next: SetStateAction<AppConfig | null>) => {
+    // All full backend config replies/events carry the authoritative meter epoch.
+    // Reject obsolete full contexts before React can batch A→B→A into one render.
+    if (typeof next !== "function" && next &&
+        !meterStore.acceptAppMeterConfigGeneration(next.app_meter_config_generation)) return;
+    setRawConfig(next);
+  }, []);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const initErrorRef = useRef(false);
@@ -83,31 +140,215 @@ function MainMixerApp() {
   const [searchQuery, setSearchQuery] = useState("");
   const [compactMode, setCompactMode] = useState(false);
   const [showBuses, setShowBuses] = useState(true);
-  // null until the config is known: new installs start in Simple view, existing users keep Studio.
-  const [simpleMode, setSimpleMode] = useState<boolean | null>(() => {
-    const saved = localStorage.getItem(VIEW_MODE_KEY);
-    return saved === "simple" ? true : saved === "studio" ? false : null;
-  });
-  const toggleSimpleMode = () =>
-    setSimpleMode((prev) => {
-      const next = !prev;
-      localStorage.setItem(VIEW_MODE_KEY, next ? "simple" : "studio");
-      return next;
-    });
+  const [storedAppearance, setStoredAppearance] = useState<StoredAppearance>(readStoredAppearance);
+  const latestAppearance = useRef(storedAppearance);
+  // Keep the legacy rule: unset layout + new install is Simple, an existing install is Studio.
+  // Merely opening the wizard/preview does not persist the draft.
+  const appearance = resolveAppearance(storedAppearance, config?.onboarding_completed);
+  const simpleMode = appearance.viewMode === "simple";
+  const acceptAppearance = useCallback((next: StoredAppearance) => {
+    latestAppearance.current = next;
+    setStoredAppearance(next);
+  }, []);
+  useEffect(() => {
+    const unsubscribe = subscribeAppearance(acceptAppearance);
+    acceptAppearance(readStoredAppearance());
+    return unsubscribe;
+  }, [acceptAppearance]);
+  const commitAppearanceChoice = useCallback((next: AppearancePreferences) => {
+    const result = commitAppearance(next);
+    acceptAppearance(result.preferences);
+    return result;
+  }, [acceptAppearance]);
+  const toggleSimpleMode = () => {
+    const current = resolveAppearance(latestAppearance.current, config?.onboarding_completed);
+    const result = commitAppearanceChoice({ ...current, viewMode: current.viewMode === "simple" ? "studio" : "simple" });
+    if (!result.persisted) setNoticeMsg(t(normalizeLang(config?.language), "appearanceSaveFailed"));
+  };
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [share, setShare] = useState<{ tab: SceneShareTab; text: string | null } | null>(null);
   const openShare = (tab: SceneShareTab, text: string | null = null) => setShare({ tab, text });
   const [wizardOpen, setWizardOpen] = useState(false);
+  const onboardingHandledThisSession = useRef(false);
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
   const [doctorSeen, setDoctorSeen] = useState<string[]>(readDoctorSeen);
+  const [gameStatus, setGameStatus] = useState<GameModeStatus | null>(null);
+  const latestGameStatus = useRef<GameModeStatus | null>(null);
+  const gameStatusEvents = useRef(0);
+  const [routeReport, setRouteReport] = useState<{ generation: number; context: string; statuses: ProfileRouteStatus[] } | null>(null);
+  const routeRequest = useRef(0);
+  const routeMutationDepth = useRef(0);
+  const [routePending, setRoutePending] = useState(0);
+  const routeGameTransition = useRef(false);
+  const lastRouteSnapshotProfile = useRef<string | null>(null);
+  const routeProfile = config?.profiles.find((item) => item.id === config.active_profile_id);
+  const routeContext = JSON.stringify([
+    config?.active_profile_id ?? null, snapshot?.active_profile_id ?? null,
+    routeProfile?.output_device_id ?? null, routeProfile?.fallback_output_device_id ?? null,
+    routeProfile?.app_output_routes ?? [],
+    gameStatus?.phase ?? null, gameStatus?.profile_id ?? null,
+  ]);
+  const routeContextRef = useRef(routeContext);
+  routeContextRef.current = routeContext;
+  const routeStatuses = routeReport?.context === routeContext &&
+    routeReport.generation === routeRequest.current && routePending === 0 && !routeGameTransition.current
+    ? routeReport.statuses : null;
+
+  const invalidateRouteStatus = useCallback(() => {
+    routeRequest.current++;
+    setRouteReport(null);
+  }, []);
+
+  const refreshRouteStatus = useCallback(async () => {
+    const generation = ++routeRequest.current;
+    const context = routeContextRef.current;
+    setRouteReport(null);
+    if (routeMutationDepth.current > 0 || routeGameTransition.current) return;
+    try {
+      const statuses = await invoke<ProfileRouteStatus[]>("get_profile_route_status");
+      if (routeRequest.current === generation && routeContextRef.current === context &&
+          routeMutationDepth.current === 0 && !routeGameTransition.current) {
+        setRouteReport({ generation, context, statuses });
+      }
+    } catch { /* No current readback: leave the checking/unknown state visible. */ }
+  }, []);
+
+  useEffect(() => { void refreshRouteStatus(); }, [routeContext, refreshRouteStatus]);
+
+  const beginRouteMutation = useCallback(() => {
+    routeMutationDepth.current++;
+    setRoutePending(routeMutationDepth.current);
+    invalidateRouteStatus();
+  }, [invalidateRouteStatus]);
+  const endRouteMutation = useCallback(() => {
+    routeMutationDepth.current--;
+    setRoutePending(routeMutationDepth.current);
+    if (routeMutationDepth.current === 0) void refreshRouteStatus();
+  }, [refreshRouteStatus]);
+  const [sceneMutationPending, setSceneMutationPending] = useState(false);
+  const sceneMutationRef = useRef(false);
+
+  const runSceneMutation = useCallback(async (action: () => Promise<void>): Promise<void> => {
+    if (sceneMutationRef.current) throw new Error("Scene change already in progress");
+    sceneMutationRef.current = true;
+    setSceneMutationPending(true);
+    beginRouteMutation();
+    try { await action(); }
+    finally {
+      sceneMutationRef.current = false;
+      setSceneMutationPending(false);
+      endRouteMutation();
+    }
+  }, [beginRouteMutation, endRouteMutation]);
+
+  const acceptGameStatus = useCallback((status: GameModeStatus) => {
+    const wasTransitioning = routeGameTransition.current;
+    routeGameTransition.current = status.phase === "entering" || status.phase === "restoring";
+    if (routeGameTransition.current) invalidateRouteStatus();
+    else if (wasTransitioning) void refreshRouteStatus();
+    latestGameStatus.current = status;
+    setGameStatus(status);
+  }, [invalidateRouteStatus, refreshRouteStatus]);
   // Help panel: null = closed; `article` is the one to open on (null = the first).
   const [help, setHelp] = useState<{ article: string | null } | null>(null);
   const [dockFocus, setDockFocus] = useState<{ tab: DockTab; seq: number } | null>(null);
   // A newer release found on GitHub; "Later" hides it until the next check finds it again.
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [eqApoStatus, setEqApoStatus] = useState<EqApoStatus | null>(null);
+  const latestEqStatus = useRef<EqApoStatus | null>(null);
+  const eqOutput = useRef<EqOutputTarget>({ id: null, generation: 0, minRevision: 0 });
+  const reconciledEqGeneration = useRef(-1);
+  const [eqReconciled, setEqReconciled] = useState(-1);
+  const eqPendingRef = useRef(0);
+  const [eqPending, setEqPending] = useState(0);
+  const configEvents = useRef(0);
+  const duckingWriteSequence = useRef(0);
+  const duckingWrites = useRef(new Set<Promise<AppConfig>>());
+  const duckingSourceBusy = useRef(false);
+  const [duckingSourcePending, setDuckingSourcePending] = useState(false);
+  const setSnapshot = useCallback((next: SetStateAction<AudioSnapshot | null>) => {
+    // Track every received output transition, even if React batches A→B→A events
+    // into one render. Functional local updates only change volume/mute/group metadata.
+    if (typeof next !== "function") {
+      const id = next?.default_output_id ?? null;
+      eqOutput.current = advanceEqTarget(eqOutput.current, id, latestEqStatus.current?.revision ?? 0);
+      const profileId = next?.active_profile_id ?? null;
+      if (lastRouteSnapshotProfile.current !== profileId) {
+        lastRouteSnapshotProfile.current = profileId;
+        void refreshRouteStatus();
+      }
+    }
+    setRawSnapshot(next);
+  }, [refreshRouteStatus]);
+  const defaultOutputId = snapshot?.default_output_id ?? null;
+  const defaultOutputName = snapshot?.outputs.find((d) => d.id === defaultOutputId)?.name ?? null;
+  const eqOutputGeneration = eqOutput.current.generation;
+  const currentEqStatus = eqStatusForOutput(eqOutput.current, eqReconciled, defaultOutputId, eqApoStatus, latestEqStatus.current?.revision ?? 0);
+  const currentCorrection = defaultOutputId ? config?.headphone_eq?.[defaultOutputId] ?? null : null;
+  const suggestionDismissed = Boolean(defaultOutputId && config?.autoeq_dismissed?.includes(defaultOutputId));
+  const [headphoneSuggestion, setHeadphoneSuggestion] = useState<{ generation: number; model: HeadphoneModel } | null>(null);
+  const [showHeadphoneBanner, setShowHeadphoneBanner] = useState(false);
+  const announcedHeadphones = useRef(new Set<string>());
+  const currentSuggestion = !currentCorrection && !suggestionDismissed &&
+    headphoneSuggestion?.generation === eqOutputGeneration ? headphoneSuggestion.model : null;
+
+  const acceptEqStatus = useCallback((status: EqApoStatus): boolean => {
+    if (!acceptsEqStatus(latestEqStatus.current, status)) return false;
+    latestEqStatus.current = status;
+    setEqApoStatus(status);
+    return true;
+  }, []);
+
+  const beginEq = useCallback(() => {
+    eqPendingRef.current++;
+    setEqPending(eqPendingRef.current);
+  }, []);
+  const endEq = useCallback(() => {
+    eqPendingRef.current--;
+    setEqPending(eqPendingRef.current);
+  }, []);
+
+  const runEqMutation = useCallback(async (
+    command: string,
+    args: Record<string, unknown>,
+    merge: (previous: AppConfig, reply: AppConfig) => AppConfig,
+  ): Promise<EqApoStatus> => {
+    beginEq();
+    const seenConfigEvents = configEvents.current;
+    try {
+      const [cfg, status] = await invoke<[AppConfig, EqApoStatus]>(command, args);
+      const accepted = acceptEqStatus(status);
+      // The backend emits config://updated after every edit. Only use the direct reply as
+      // fallback if no event arrived, and merge just the affected fields, never an old full config.
+      if (accepted && configEvents.current === seenConfigEvents) {
+        setConfig((prev) => prev ? merge(prev, cfg) : cfg);
+      }
+      return status;
+    } finally {
+      endEq();
+    }
+  }, [acceptEqStatus, beginEq, endEq]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const generation = eqOutputGeneration;
+    setHeadphoneSuggestion(null);
+    setShowHeadphoneBanner(false);
+    if (!defaultOutputId || !defaultOutputName || !config || currentCorrection || suggestionDismissed) return;
+    void invoke<HeadphoneModel | null>("autoeq_suggest", { deviceName: defaultOutputName })
+      .then((model) => {
+        if (cancelled || !model?.presets.length || eqOutput.current.generation !== generation) return;
+        setHeadphoneSuggestion({ generation, model });
+        if (!announcedHeadphones.current.has(defaultOutputId)) {
+          announcedHeadphones.current.add(defaultOutputId);
+          setShowHeadphoneBanner(true);
+        }
+      })
+      .catch(() => undefined); // Always-visible manual search remains available.
+    return () => { cancelled = true; };
+  }, [defaultOutputId, defaultOutputName, eqOutputGeneration, Boolean(config), Boolean(currentCorrection), suggestionDismissed]);
   const [undoDepth, setUndoDepth] = useState(0);
   const prevMicMutedRef = useRef<boolean | null>(null);
   const snapshotRef = useRef<AudioSnapshot | null>(null);
@@ -144,7 +385,7 @@ function MainMixerApp() {
       prevMicMutedRef.current = snap.default_input_muted;
       setSnapshot(snap);
       setConfig(cfg);
-      if (cfg.onboarding_completed === false) {
+      if (cfg.onboarding_completed === false && !onboardingHandledThisSession.current) {
         setWizardOpen(true);
       }
       setErrorMsg(null);
@@ -184,8 +425,29 @@ function MainMixerApp() {
       }
     });
     const unlistenConfig = listen<AppConfig>("config://updated", (e) => {
+      configEvents.current++;
       setConfig(e.payload);
     });
+    const unlistenEq = listen<EqApoStatus>("eq://status", (e) => { acceptEqStatus(e.payload); });
+    let gameListenerAlive = true;
+    const unlistenGame = listen<GameModeStatus>("game://status", (e) => {
+      gameStatusEvents.current++;
+      acceptGameStatus(e.payload);
+    });
+    // Subscribe before querying. An event received during the query is newer than its reply.
+    void unlistenGame.then(async () => {
+      const generation = gameStatusEvents.current;
+      const status = await invoke<GameModeStatus>("get_game_mode_status");
+      if (gameListenerAlive && gameStatusEvents.current === generation) acceptGameStatus(status);
+    }).catch(() => undefined);
+    // An event may have queued under a previous profile. It is an invalidation
+    // signal, not readback for the current plan; only the fresh getter can update UI.
+    const unlistenProfileRoutes = listen<ProfileRouteStatus[]>("profile_routes://status", () => {
+      if (gameListenerAlive) void refreshRouteStatus();
+    });
+    void unlistenProfileRoutes.then(() => {
+      if (gameListenerAlive) void refreshRouteStatus();
+    }).catch(() => undefined);
     const unlistenDoctor = listen<DoctorReport>("doctor://findings", (e) => {
       setDoctorReport(e.payload);
     });
@@ -209,19 +471,16 @@ function MainMixerApp() {
       void unlistenMeters.then((u) => u());
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
+      void unlistenEq.then((u) => u());
+      gameListenerAlive = false;
+      routeRequest.current++;
+      void unlistenGame.then((u) => u()).catch(() => undefined);
+      void unlistenProfileRoutes.then((u) => u()).catch(() => undefined);
       void unlistenDoctor.then((u) => u());
       void unlistenDoctorOpen.then((u) => u());
       void unlistenMic.then((u) => u());
     };
-  }, [loadInitial]);
-
-  // First run decides the view once: fresh installs get Simple, existing setups keep Studio.
-  useEffect(() => {
-    if (simpleMode !== null || !config) return;
-    const simple = config.onboarding_completed === false;
-    localStorage.setItem(VIEW_MODE_KEY, simple ? "simple" : "studio");
-    setSimpleMode(simple);
-  }, [config, simpleMode]);
+  }, [loadInitial, acceptEqStatus, acceptGameStatus, setSnapshot, refreshRouteStatus]);
 
   // A .flowmix file opened from Explorer (at launch or while running) lands in the import tab.
   useEffect(() => {
@@ -250,12 +509,13 @@ function MainMixerApp() {
   };
 
   const handleRouteAppOutput = async (appKey: string, deviceId: string | null) => {
+    beginRouteMutation();
     try {
       const snap = await invoke<AudioSnapshot>("set_app_output_device", { appKey, deviceId });
       setSnapshot(snap);
     } catch (err) {
       setErrorMsg(String(err));
-    }
+    } finally { endRouteMutation(); }
   };
 
   const applyMasterVolumeDirect = (volume: number) => {
@@ -453,69 +713,86 @@ function MainMixerApp() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      const blockingDialog = wizardOpen || settingsOpen || doctorOpen || share !== null;
+      const anyDialog = blockingDialog || paletteOpen || help !== null;
       if (e.key === "F1") {
         e.preventDefault();
-        setHelp((h) => (h ? null : { article: null }));
+        if (!blockingDialog && !paletteOpen) setHelp((h) => (h ? null : { article: null }));
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setPaletteOpen((o) => !o);
+        if (!blockingDialog && help === null) setPaletteOpen((o) => !o);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
-        const tag = (document.activeElement?.tagName ?? "").toUpperCase();
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        const focused = document.activeElement;
+        const tag = (focused?.tagName ?? "").toUpperCase();
+        // Keep native text editing, but never undo real audio behind a modal.
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+            (focused instanceof HTMLElement && focused.isContentEditable)) return;
         e.preventDefault();
-        handleUndo();
+        if (!anyDialog) handleUndo();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleUndo]);
+  }, [handleUndo, wizardOpen, settingsOpen, doctorOpen, share, paletteOpen, help]);
 
-  const eqInstalledRef = useRef<boolean>(false);
-  useEffect(() => {
-    eqInstalledRef.current = Boolean(eqApoStatus?.installed);
-  }, [eqApoStatus?.installed]);
+  // Probes never overwrite bands captured from an earlier profile. Explicit Recheck
+  // asks the backend to resync the *current* config (which also includes headphone correction).
+  const readEqStatus = useCallback(async (resync: boolean): Promise<EqApoStatus> => {
+    const requested = eqOutput.current;
+    const next = await invoke<EqApoStatus>("get_eq_apo_status", { resync });
+    acceptEqStatus(next);
+    // Events update the global revision, but may be delayed from a former A→B→A
+    // cycle. Only a response to a probe issued for this generation unlocks mutations.
+    if (freshEqProbeMatches(requested, eqOutput.current, next)) {
+      reconciledEqGeneration.current = requested.generation;
+      setEqReconciled(requested.generation);
+    }
+    return latestEqStatus.current ?? next;
+  }, [acceptEqStatus]);
 
   const refreshEqApoStatus = useCallback(async (): Promise<EqApoStatus> => {
-    const status = await invoke<EqApoStatus>("get_eq_apo_status");
-    const newlyInstalled = !eqInstalledRef.current && status.installed && status.writable;
-    setEqApoStatus(status);
-    if (newlyInstalled && config?.eq_apo_enabled) {
-      const aid = config.active_profile_id ?? snapshot?.active_profile_id;
-      const prof = aid ? config.profiles.find((p) => p.id === aid) : undefined;
-      if (prof?.eq_bands && prof.eq_bands.length > 0) {
-        const [cfg, synced] = await invoke<[AppConfig, EqApoStatus]>("set_profile_eq_bands", {
-          profileId: prof.id,
-          eqBands: prof.eq_bands,
-          eqAutoPreamp: prof.eq_auto_preamp ?? true,
-        });
-        setConfig(cfg);
-        setEqApoStatus(synced);
-        return synced;
-      }
+    const generation = eqOutput.current.generation;
+    beginEq();
+    try {
+      const status = await readEqStatus(true);
+      if (eqOutput.current.generation !== generation || reconciledEqGeneration.current !== generation ||
+          (status.output_id ?? null) !== eqOutput.current.id ||
+          (status.revision ?? -1) < eqOutput.current.minRevision) throw "output_changed:0";
+      return status;
+    } finally {
+      endEq();
     }
-    return status;
-  }, [config?.eq_apo_enabled, config?.active_profile_id, config?.profiles, snapshot?.active_profile_id]);
+  }, [readEqStatus, beginEq, endEq]);
 
   useEffect(() => {
-    void refreshEqApoStatus().catch(() => undefined);
-  }, [snapshot?.default_output_id, config?.eq_apo_enabled, refreshEqApoStatus]);
-
-  useEffect(() => {
-    const needsSetup =
-      !eqApoStatus?.installed ||
-      !eqApoStatus?.writable ||
-      eqApoStatus?.active_device_apo_enabled === false;
-    if (!needsSetup) return;
-    const onFocus = () => {
-      void refreshEqApoStatus().catch(() => undefined);
+    let cancelled = false;
+    let timer: number | undefined;
+    const requestedGeneration = eqOutputGeneration;
+    const probe = async (attempt: number) => {
+      try { await readEqStatus(false); } catch { /* Retry a transient probe failure. */ }
+      if (!cancelled && eqOutput.current.generation === requestedGeneration &&
+          reconciledEqGeneration.current !== requestedGeneration && attempt < 3) {
+        timer = window.setTimeout(() => { void probe(attempt + 1); }, 200 * (attempt + 1));
+      }
     };
+    void probe(0);
+    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [defaultOutputId, eqOutputGeneration, readEqStatus]);
+
+  useEffect(() => {
+    const needsSetup = !currentEqStatus?.installed || !currentEqStatus?.writable ||
+      currentEqStatus.active_device_apo_enabled !== true || Boolean(currentEqStatus.error);
+    if (!needsSetup) return;
+    const onFocus = () => { void readEqStatus(false).catch(() => undefined); };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [eqApoStatus?.installed, eqApoStatus?.writable, eqApoStatus?.active_device_apo_enabled, refreshEqApoStatus]);
+  }, [currentEqStatus?.installed, currentEqStatus?.writable,
+      currentEqStatus?.active_device_apo_enabled, currentEqStatus?.error, readEqStatus]);
 
   const handleSessionMute = (sessionId: string, muted: boolean) => {
     setSnapshot((prev) =>
@@ -704,50 +981,52 @@ function MainMixerApp() {
     }
   };
 
-  const handleSetEqApoEnabled = async (enabled: boolean) => {
-    setConfig((prev) => (prev ? { ...prev, eq_apo_enabled: enabled } : prev));
-    const [cfg, status] = await invoke<[AppConfig, EqApoStatus]>("set_eq_apo_enabled", {
-      enabled,
-    });
-    setConfig(cfg);
-    setEqApoStatus(status);
-    return status;
-  };
+  const handleSetEqApoEnabled = (enabled: boolean) =>
+    runEqMutation("set_eq_apo_enabled", { enabled }, (prev, cfg) => ({
+      ...prev, eq_apo_enabled: cfg.eq_apo_enabled,
+    }));
 
-  const handleSetProfileEqPreset = async (profileId: string, preset: string | null) => {
-    const [cfg, status] = await invoke<[AppConfig, EqApoStatus]>("set_profile_eq_preset", {
-      profileId,
-      preset,
-    });
-    setConfig(cfg);
-    setEqApoStatus(status);
-    return status;
-  };
+  const handleSetProfileEqPreset = (profileId: string, preset: string | null) =>
+    runEqMutation("set_profile_eq_preset", { profileId, preset }, (prev, cfg) => ({
+      ...prev,
+      profiles: prev.profiles.map((p) => p.id === profileId ? {
+        ...p, eq_apo_preset: cfg.profiles.find((item) => item.id === profileId)?.eq_apo_preset,
+      } : p),
+    }));
 
-  const handleSaveProfileEqBands = async (
+  const handleSaveProfileEqBands = (
     profileId: string,
     eqBands: EqBandConfig[],
     eqAutoPreamp: boolean
-  ) => {
-    setConfig((prev) =>
-      prev
-        ? {
-            ...prev,
-            profiles: prev.profiles.map((p) =>
-              p.id === profileId
-                ? { ...p, eq_bands: eqBands, eq_auto_preamp: eqAutoPreamp }
-                : p
-            ),
-          }
-        : prev
-    );
-    const [cfg, status] = await invoke<[AppConfig, EqApoStatus]>("set_profile_eq_bands", {
-      profileId,
-      eqBands,
-      eqAutoPreamp,
-    });
-    setConfig(cfg);
-    setEqApoStatus(status);
+  ) => runEqMutation("set_profile_eq_bands", { profileId, eqBands, eqAutoPreamp }, (prev, cfg) => ({
+    ...prev,
+    profiles: prev.profiles.map((p) => {
+      const saved = cfg.profiles.find((item) => item.id === profileId);
+      return p.id === profileId && saved ? { ...p, eq_bands: saved.eq_bands, eq_auto_preamp: saved.eq_auto_preamp } : p;
+    }),
+  }));
+
+  const handleHeadphoneAction = async (deviceId: string, action: HeadphoneAction): Promise<EqApoStatus> => {
+    const target = eqOutput.current;
+    const observed = latestEqStatus.current;
+    if (target.id !== deviceId || reconciledEqGeneration.current !== target.generation ||
+        observed?.output_id !== deviceId || (observed.revision ?? -1) < target.minRevision) throw "output_changed:0";
+    if (eqPendingRef.current > 0) throw "eq_busy:0";
+    if ((action.kind === "apply" || action.kind === "compare" ||
+        (action.kind === "enable" && action.enabled)) &&
+        !headphoneApplyReady(deviceId, observed, Boolean(config?.eq_apo_enabled))) throw "correction_not_ready:0";
+    if (action.kind === "compare" &&
+        !headphoneCompareReady(deviceId, observed, Boolean(config?.eq_apo_enabled),
+          Boolean(config?.headphone_eq?.[deviceId]?.enabled))) throw "correction_not_ready:0";
+    const status = await runEqMutation("set_headphone_eq", { deviceId, action }, (prev, cfg) => ({
+      ...prev, headphone_eq: cfg.headphone_eq, autoeq_dismissed: cfg.autoeq_dismissed,
+    }));
+    if (eqOutput.current.generation !== target.generation || status.output_id !== deviceId ||
+        latestEqStatus.current?.output_id !== deviceId) throw "output_changed:0";
+    // A newer operation may have completed before this Promise resolved. Its revision
+    // governs the UI; never clear a later candidate on the basis of an old confirmation.
+    if ((latestEqStatus.current?.revision ?? 0) > (status.revision ?? -1)) throw "eq_superseded:0";
+    return status;
   };
 
   const handleInstallEqApo = useCallback(async () => {
@@ -772,15 +1051,14 @@ function MainMixerApp() {
 
   /** Errors propagate so the share dialog can show them next to the import button. */
   const handleImportSingleProfile = async (rawJson: string) => {
-    const [created, cfg] = await invoke<[AudioProfile, AppConfig]>("import_single_profile", {
-      rawJson,
-    });
-    setConfig(cfg);
-    const [snap, nextCfg] = await invoke<[AudioSnapshot, AppConfig]>("apply_profile", {
-      profileId: created.id,
-    });
-    setSnapshot(snap);
-    setConfig(nextCfg);
+    beginRouteMutation();
+    try {
+      const [created, cfg] = await invoke<[AudioProfile, AppConfig]>("import_single_profile", { rawJson });
+      setConfig(cfg);
+      const [snap, nextCfg] = await invoke<[AudioSnapshot, AppConfig]>("apply_profile", { profileId: created.id });
+      setSnapshot(snap);
+      setConfig(nextCfg);
+    } finally { endRouteMutation(); }
   };
 
   const handleHoldDuckSave = async (holdDuck: HoldDuckShortcut) => {
@@ -800,15 +1078,35 @@ function MainMixerApp() {
   };
 
   const handleSkipOnboarding = async () => {
+    // A delayed initial load (including StrictMode's second request) must not
+    // reopen the wizard after a deliberate Skip or Start.
+    onboardingHandledThisSession.current = true;
+    // Skip does not apply the wizard's appearance draft (or its audio choices).
+    // Only pin the fresh-install default if no layout was ever saved; otherwise
+    // preserve both existing preferences. Without this, the next launch would
+    // see onboarding_completed=true and incorrectly resolve unset layout to Studio.
+    if (config?.onboarding_completed === false && latestAppearance.current.viewMode === null) {
+      const result = commitAppearanceChoice(resolveAppearance(latestAppearance.current, false));
+      if (!result.persisted) setNoticeMsg(t(normalizeLang(config.language), "appearanceSaveFailed"));
+    }
     setWizardOpen(false);
-    const cfg = await invoke<AppConfig>("complete_onboarding", { completed: true });
-    setConfig(cfg);
+    if (config?.onboarding_completed !== false) return;
+    try {
+      const cfg = await invoke<AppConfig>("complete_onboarding", { completed: true });
+      setConfig(cfg);
+    } catch (error) {
+      setErrorMsg(String(error));
+    }
   };
 
   const handleCompleteOnboarding = async (result: OnboardingResult) => {
+    onboardingHandledThisSession.current = true;
     setWizardOpen(false);
     const base = config;
     const errors: string[] = [];
+    // Only Start commits the appearance draft, independently of audio onboarding.
+    const committed = commitAppearanceChoice(result.appearance);
+    if (!committed.persisted) errors.push(t(normalizeLang(base?.language), "appearanceSaveFailed"));
     // Each choice is applied on its own: one failure must not drop the rest.
     const attempt = async (step: () => Promise<unknown>) => {
       try {
@@ -862,11 +1160,14 @@ function MainMixerApp() {
   };
 
   const handleApplyProfile = async (profileId: string) => {
-    const [snap, cfg] = await invoke<[AudioSnapshot, AppConfig]>("apply_profile", {
-      profileId,
-    });
-    setSnapshot(snap);
-    setConfig(cfg);
+    beginRouteMutation();
+    try {
+      const [snap, cfg] = await invoke<[AudioSnapshot, AppConfig]>("apply_profile", { profileId });
+      setSnapshot(snap);
+      setConfig(cfg);
+    } catch (error) {
+      setErrorMsg(String(error));
+    } finally { endRouteMutation(); }
   };
 
   const handleCreateProfile = async (name: string) => {
@@ -887,9 +1188,76 @@ function MainMixerApp() {
   };
 
   const handleDuckingChange = async (next: DuckingConfig) => {
-    setConfig((prev) => (prev ? { ...prev, ducking: next } : prev));
-    const cfg = await invoke<AppConfig>("set_ducking_config", { config: next });
-    setConfig(cfg);
+    if (!config || duckingSourceBusy.current) return;
+    const previous = config.ducking;
+    const sourceChanged = next.trigger_app_key !== previous.trigger_app_key;
+    // Generic writers never grant measurement permission; only the dedicated checkbox command does.
+    const requested = prepareGenericDuckingConfig(previous, next);
+    const guardedWrite = sourceChanged || requested.isolated_app_meter !== (previous.isolated_app_meter === true) ||
+      (requested.enabled !== previous.enabled && isApplicationTrigger(requested.trigger_app_key));
+    const sequence = ++duckingWriteSequence.current;
+    if (guardedWrite) {
+      // Do not display a newly granted consent/source until the backend confirms it.
+      // Let earlier slider writes finish first so their old configs cannot revive a source.
+      duckingSourceBusy.current = true;
+      setDuckingSourcePending(true);
+      meterStore.invalidateAppMeter();
+      await Promise.allSettled([...duckingWrites.current]);
+    }
+    const generation = configEvents.current;
+    if (!guardedWrite) setConfig((prev) => prev ? { ...prev, ducking: requested } : prev);
+    let operation: Promise<AppConfig> | null = null;
+    try {
+      operation = invoke<AppConfig>("set_ducking_config", { config: requested });
+      duckingWrites.current.add(operation);
+      const cfg = await operation;
+      if (sequence === duckingWriteSequence.current && configEvents.current === generation &&
+          meterStore.acceptAppMeterConfigGeneration(cfg.app_meter_config_generation)) {
+        setConfig((prev) => prev ? { ...prev, ducking: cfg.ducking,
+          app_meter_config_generation: cfg.app_meter_config_generation } : cfg);
+      }
+    } catch (error) {
+      if (!guardedWrite && sequence === duckingWriteSequence.current && configEvents.current === generation) {
+        setConfig((prev) => prev ? { ...prev, ducking: previous } : prev);
+      }
+      setErrorMsg(t(normalizeLang(config.language), "duckSaveError") + " " + String(error));
+    } finally {
+      if (operation) duckingWrites.current.delete(operation);
+      if (guardedWrite) {
+        meterStore.invalidateAppMeter();
+        duckingSourceBusy.current = false;
+        setDuckingSourcePending(false);
+      }
+    }
+  };
+
+  const handleSetIsolatedAppMeter = async (enabled: boolean) => {
+    if (!config || duckingSourceBusy.current || !config.app_meter_config_generation ||
+        !isApplicationTrigger(config.ducking.trigger_app_key) || (enabled && !config.ducking.enabled)) return;
+    // Capture the exact visible source/context the user explicitly consented to.
+    // A profile/source change while older slider requests finish must not grant a different lease.
+    const expectedAppKey = config.ducking.trigger_app_key;
+    const expectedConfigGeneration = config.app_meter_config_generation;
+    const sequence = ++duckingWriteSequence.current;
+    duckingSourceBusy.current = true;
+    setDuckingSourcePending(true);
+    meterStore.invalidateAppMeter();
+    try {
+      await Promise.allSettled([...duckingWrites.current]);
+      const generation = configEvents.current;
+      const cfg = await invoke<AppConfig>("set_isolated_app_meter", { expectedAppKey, expectedConfigGeneration, enabled });
+      if (sequence === duckingWriteSequence.current && configEvents.current === generation &&
+          meterStore.acceptAppMeterConfigGeneration(cfg.app_meter_config_generation)) {
+        setConfig((prev) => prev ? { ...prev, ducking: cfg.ducking,
+          app_meter_config_generation: cfg.app_meter_config_generation } : cfg);
+      }
+    } catch (error) {
+      setErrorMsg(t(normalizeLang(config.language), "duckSaveError") + " " + String(error));
+    } finally {
+      meterStore.invalidateAppMeter();
+      duckingSourceBusy.current = false;
+      setDuckingSourcePending(false);
+    }
   };
 
   const handleHotkeysSave = async (bindings: HotkeyBinding[]) => {
@@ -902,11 +1270,52 @@ function MainMixerApp() {
     setConfig(cfg);
   };
 
-  const handleAutoScenesSave = async (autoScenes: AutoSceneConfig) => {
-    setConfig((prev) => (prev ? { ...prev, auto_scenes: autoScenes } : prev));
+  const handleAutoScenesSave = (autoScenes: AutoSceneConfig) => runSceneMutation(async () => {
+    const generation = configEvents.current;
     const cfg = await invoke<AppConfig>("set_auto_scenes", { autoScenes });
-    setConfig(cfg);
-  };
+    if (configEvents.current === generation) {
+      setConfig((prev) => prev ? { ...prev, auto_scenes: cfg.auto_scenes } : cfg);
+    }
+  });
+
+  const handleDismissGame = (process: GameProcessStatus) => runSceneMutation(async () => {
+    const latest = latestGameStatus.current;
+    const current = latest?.process;
+    if (!config || !gameStatusIsCurrent(config.auto_scenes, config.active_profile_id, latest) || !canDismissGame(latest) ||
+        !current || current.pid !== process.pid || current.started_at !== process.started_at ||
+        current.exe_name !== process.exe_name) throw new Error(t(normalizeLang(config?.language), "gameCandidateChanged"));
+    const generation = gameStatusEvents.current;
+    const status = await invoke<GameModeStatus>("dismiss_game_candidate", { process });
+    if (gameStatusEvents.current === generation) acceptGameStatus(status);
+  });
+
+  const handleSetProfileRoute = (
+    profileId: string, appKey: string, outputDeviceId: string | null, remember: boolean,
+  ) => runSceneMutation(async () => {
+    const generation = configEvents.current;
+    const cfg = await invoke<AppConfig>("set_profile_app_route", { profileId, appKey, outputDeviceId, remember });
+    if (configEvents.current === generation) {
+      setConfig((prev) => prev ? {
+        ...prev,
+        profiles: prev.profiles.map((profile) => profile.id === profileId ? {
+          ...profile, app_output_routes: cfg.profiles.find((item) => item.id === profileId)?.app_output_routes,
+        } : profile),
+      } : cfg);
+    }
+  });
+
+  const handleSetProfileFallback = (profileId: string, outputDeviceId: string | null) => runSceneMutation(async () => {
+    const generation = configEvents.current;
+    const cfg = await invoke<AppConfig>("set_profile_fallback_output", { profileId, outputDeviceId });
+    if (configEvents.current === generation) {
+      setConfig((prev) => prev ? {
+        ...prev,
+        profiles: prev.profiles.map((profile) => profile.id === profileId ? {
+          ...profile, fallback_output_device_id: cfg.profiles.find((item) => item.id === profileId)?.fallback_output_device_id,
+        } : profile),
+      } : cfg);
+    }
+  });
 
   const handleMidiSave = async (midi: MidiConfig) => {
     setConfig((prev) => (prev ? { ...prev, midi } : prev));
@@ -995,10 +1404,11 @@ function MainMixerApp() {
   };
   const activeAutoRuleExe =
     config?.auto_scenes?.rules.find((r) => r.id === config?.auto_scenes?.active_rule_id)
-      ?.exe_name ?? null;
+      ?.exe_name ?? (config && gameStatusConfirmedActive(config.auto_scenes, config.active_profile_id, gameStatus)
+        ? gameStatus?.process?.exe_name ?? null : null);
 
   return (
-    <div className="h-screen w-screen bg-studio-bg text-studio-text flex flex-col overflow-hidden">
+    <div className="h-screen w-screen bg-studio-bg text-studio-text flex flex-col overflow-x-hidden overflow-y-auto">
       <TopMasterBar
         language={language}
         deviceAliases={deviceAliases}
@@ -1033,7 +1443,7 @@ function MainMixerApp() {
       {updateInfo && <UpdateBanner language={language} info={updateInfo} onDismiss={() => setUpdateInfo(null)} />}
 
       {doctorBannerFinding && !doctorOpen && (
-        <div className="bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
+        <div className="shrink-0 bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
           <span className="min-w-0 break-words">
             {t(language, "doctorBanner").replace("{title}", doctorText(language, doctorBannerFinding).title)}
           </span>
@@ -1048,8 +1458,31 @@ function MainMixerApp() {
         </div>
       )}
 
+      {showHeadphoneBanner && currentSuggestion && defaultOutputId && (
+        <div className="shrink-0 bg-studio-accent/10 border-b border-studio-accent/60 px-3 py-1 text-[11px] text-studio-text flex items-center justify-between gap-2 flex-wrap">
+          <span className="min-w-0 break-words">
+            {t(language, "aeFound").replace("{model}", currentSuggestion.name)}
+          </span>
+          <span className="flex items-center gap-3 flex-wrap">
+            <button type="button" className="font-semibold underline" onClick={() => {
+              setShowHeadphoneBanner(false);
+              handleHelpNavigate("dock:eq");
+            }}>{t(language, "aeReview")}</button>
+            <button type="button" className="underline disabled:opacity-50"
+              disabled={eqPending > 0 || !currentEqStatus}
+              onClick={() => void handleHeadphoneAction(defaultOutputId, { kind: "dismiss" })
+                .then((status) => {
+                  if (!status.error) setShowHeadphoneBanner(false);
+                })
+                .catch((error) => setErrorMsg(headphoneErrorText(language, error)))}>
+              {t(language, "aeDismiss")}
+            </button>
+          </span>
+        </div>
+      )}
+
       {noticeMsg && (
-        <div className="bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
+        <div className="shrink-0 bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
           <span className="min-w-0 break-words">{noticeMsg}</span>
           <button type="button" onClick={() => setNoticeMsg(null)} className="underline shrink-0">
             {language === "ru" ? "Скрыть" : "Dismiss"}
@@ -1058,7 +1491,7 @@ function MainMixerApp() {
       )}
 
       {errorMsg && (
-        <div className="bg-studio-danger/15 border-b border-studio-danger px-3 py-1 text-[11px] mono-num text-studio-danger flex items-center justify-between gap-3">
+        <div className="shrink-0 bg-studio-danger/15 border-b border-studio-danger px-3 py-1 text-[11px] mono-num text-studio-danger flex items-center justify-between gap-3">
           <span className="min-w-0 break-words">{errorMsg}</span>
           <button type="button" onClick={() => setErrorMsg(null)} className="underline shrink-0">
             {language === "ru" ? "Скрыть" : "Dismiss"}
@@ -1082,6 +1515,10 @@ function MainMixerApp() {
         hiddenApps={config?.hidden_apps ?? []}
         duckingTargetKeys={config?.ducking?.target_app_keys ?? []}
         duckingTriggerKey={config?.ducking?.trigger_app_key ?? "__mic__"}
+        duckingEnabled={config?.ducking?.enabled === true}
+        duckingIsolatedAppMeter={config?.ducking?.isolated_app_meter === true}
+        appMeterConfigGeneration={config?.app_meter_config_generation}
+        duckingSourcePending={duckingSourcePending}
         onChangeOutputFilter={setOutputFilter}
         onChangeSearchQuery={setSearchQuery}
         onToggleCompact={handleToggleCompact}
@@ -1114,11 +1551,19 @@ function MainMixerApp() {
           language={language}
           deviceAliases={deviceAliases}
           duckingConfig={config.ducking}
+          appMeterConfigGeneration={config.app_meter_config_generation}
+          duckingSourcePending={duckingSourcePending}
           holdDuck={config.hold_duck ?? { enabled: false, modifiers: 0, vk: 0, shortcut_label: "" }}
           duckingActive={snapshot?.ducking_active ?? false}
           hotkeys={config.hotkeys}
           toggleDevices={config.toggle_devices}
           autoScenes={config.auto_scenes ?? { enabled: true, rules: [], active_rule_id: null }}
+          gameStatus={gameStatus}
+          sceneMutationPending={sceneMutationPending}
+          routeStatuses={routeStatuses}
+          onDismissGame={handleDismissGame}
+          onSetProfileRoute={handleSetProfileRoute}
+          onSetProfileFallback={handleSetProfileFallback}
           schedule={config.schedule ?? { enabled: true, rules: [] }}
           midiConfig={config.midi ?? { enabled: true, bindings: [] }}
           outputs={snapshot?.outputs ?? []}
@@ -1128,13 +1573,19 @@ function MainMixerApp() {
           profiles={config.profiles}
           activeProfileId={config.active_profile_id ?? snapshot?.active_profile_id ?? null}
           eqApoEnabled={Boolean(config.eq_apo_enabled)}
-          eqApoStatus={eqApoStatus}
+          eqApoStatus={currentEqStatus}
+          eqMutationPending={eqPending > 0 || !currentEqStatus}
+          eqOutputGeneration={eqOutputGeneration}
+          headphoneCorrection={currentCorrection}
+          headphoneSuggestion={currentSuggestion}
+          onHeadphoneAction={handleHeadphoneAction}
           perAppRoutingSupported={snapshot?.per_app_routing_supported ?? false}
           mirrorConfig={config.mirror}
           sidetoneConfig={config.sidetone}
           compactMode={compactMode}
           simpleMode={simpleMode === true}
           onDuckingChange={handleDuckingChange}
+          onSetIsolatedAppMeter={handleSetIsolatedAppMeter}
           onHoldDuckSave={handleHoldDuckSave}
           onManualHoldDuck={handleManualHoldDuck}
           onHotkeysSave={handleHotkeysSave}
@@ -1143,8 +1594,8 @@ function MainMixerApp() {
           onScheduleSave={handleScheduleSave}
           onMidiSave={handleMidiSave}
           onRouteAppOutput={handleRouteAppOutput}
-          onSetEqApoEnabled={(en) => void handleSetEqApoEnabled(en)}
-          onSaveProfileEqBands={(pid, bands, pre) => void handleSaveProfileEqBands(pid, bands, pre)}
+          onSetEqApoEnabled={handleSetEqApoEnabled}
+          onSaveProfileEqBands={handleSaveProfileEqBands}
           onRefreshEqApo={refreshEqApoStatus}
           onInstallEqApo={handleInstallEqApo}
           onOpenEqApoConfigurator={handleOpenEqApoConfigurator}
@@ -1187,6 +1638,8 @@ function MainMixerApp() {
       <SettingsModal
         open={settingsOpen}
         language={language}
+        appearance={appearance}
+        onSaveAppearance={commitAppearanceChoice}
         startMinimized={Boolean(config?.start_minimized)}
         autoRestoreOutput={config?.auto_restore_output ?? true}
         deviceAliases={deviceAliases}
@@ -1212,6 +1665,8 @@ function MainMixerApp() {
           }
         }
         eqApoEnabled={Boolean(config?.eq_apo_enabled)}
+        eqApoStatus={currentEqStatus}
+        eqMutationPending={eqPending > 0 || !currentEqStatus}
         safeNewAppCeiling={config?.safe_new_app_ceiling ?? null}
         profiles={config?.profiles ?? []}
         activeProfileId={config?.active_profile_id ?? snapshot?.active_profile_id ?? null}
@@ -1276,6 +1731,7 @@ function MainMixerApp() {
           open={wizardOpen}
           firstRun={config.onboarding_completed === false}
           language={language}
+          appearance={appearance}
           deviceAliases={deviceAliases}
           outputs={snapshot?.outputs ?? []}
           groups={snapshot?.groups ?? []}
@@ -1287,6 +1743,7 @@ function MainMixerApp() {
             void handleSavePreferences(lang, config.start_minimized ?? false, config.device_aliases ?? {})
           }
           onSkip={() => void handleSkipOnboarding()}
+          onCancel={() => setWizardOpen(false)}
           onComplete={(result) => void handleCompleteOnboarding(result)}
         />
       )}
@@ -1298,6 +1755,7 @@ export default function App() {
   const mode = new URLSearchParams(window.location.search).get("window");
   if (mode === "osd") return <OsdOverlay />;
   if (mode === "flyout") return <TrayFlyout />;
+  if (mode === "traymenu") return <TrayMenu />;
   if (mode === "hud") return <MiniHud />;
   return <MainMixerApp />;
 }

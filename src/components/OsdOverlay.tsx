@@ -27,12 +27,12 @@ export function OsdOverlay() {
   const isInfo = payload.kind === "info";
   const isDuck = payload.kind === "duck";
   const accentColor = isInfo
-    ? "#F59E0B"
+    ? "rgb(var(--studio-warn))"
     : payload.muted
-      ? "#EF4444"
+      ? "rgb(var(--studio-danger))"
       : isGuard
-        ? "#22C55E"
-        : "#38BDF8";
+        ? "rgb(var(--studio-green))"
+        : "rgb(var(--studio-accent))";
 
   return (
     <div className="w-[240px] h-[56px] bg-studio-strip border border-studio-border rounded flex items-center gap-2.5 px-2.5 py-1.5 relative overflow-hidden">

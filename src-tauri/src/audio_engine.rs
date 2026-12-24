@@ -1,10 +1,16 @@
+mod session_meter;
+mod process_peak;
+mod profile_routes;
+mod profile_route_io;
+pub use profile_route_io::{ProfileRouteMode, ProfileRouteStatus};
+use session_meter::{session_pid, ProcessSource, SessionMeter, SessionPeaks};
 use crate::ducking_engine::DuckingEngine;
 use crate::icon_extractor::{
     build_pid_exe_map, canonical_app_identity, extract_exe_from_session_instance,
     get_process_image_path, is_background_service_exe, IconCache,
 };
 use crate::models::{
-    AppChannelGroup, AudioDevice, AudioProfile, AudioSessionItem, AudioSnapshot, DeviceFlow,
+    AppChannelGroup, AppMeterState, AppMeterStatus, AudioDevice, AudioProfile, AudioSessionItem, AudioSnapshot, DeviceFlow,
     DuckingConfig, MeterFrame, OsdPayload, PeakGuardConfig, PinnedAppConfig,
 };
 use crate::peak_guard::PeakGuardEngine;
@@ -376,14 +382,12 @@ mod policy_com {
         process_id: u32,
         flow: EDataFlow,
         role: ERole,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, String> {
         let mut out = HSTRING::new();
         let hr =
             unsafe { factory.GetPersistedDefaultAudioEndpoint(process_id, flow, role, &mut out) };
-        if hr.is_err() || out.is_empty() {
-            return None;
-        }
-        Some(out.to_string_lossy())
+        hr.ok().map_err(|e| format!("GetPersistedDefaultAudioEndpoint failed: {e}"))?;
+        Ok((!out.is_empty()).then(|| out.to_string_lossy()))
     }
 }
 
@@ -408,22 +412,9 @@ impl AudioPolicyRouter {
         self.factory.is_some()
     }
 
-    fn set_app_render_endpoint(&self, pid: u32, device_id: Option<&str>) -> Result<(), String> {
-        let Some(ref factory) = self.factory else {
-            return Err("Per-app audio routing is not supported on this Windows build".to_string());
-        };
-        let packed = device_id
-            .filter(|id| !id.is_empty())
-            .map(|id| format!("\\\\?\\SWD#MMDEVAPI#{id}#{DEVINTERFACE_AUDIO_RENDER_GUID}"));
-        for role in [eConsole, eMultimedia, eCommunications] {
-            policy_com::set_persisted_endpoint(factory, pid, eRender, role, packed.as_deref())?;
-        }
-        Ok(())
-    }
-
     fn get_app_render_endpoint(&self, pid: u32) -> Option<String> {
         let factory = self.factory.as_ref()?;
-        let raw = policy_com::get_persisted_endpoint(factory, pid, eRender, eConsole)?;
+        let raw = policy_com::get_persisted_endpoint(factory, pid, eRender, eConsole).ok()??;
         extract_mmdevice_id(&raw)
     }
 }
@@ -526,6 +517,17 @@ pub enum AudioCommand {
     GetSnapshot {
         resp: oneshot::Sender<Result<AudioSnapshot, String>>,
     },
+    GetDefaultOutput {
+        resp: oneshot::Sender<Option<String>>,
+    },
+    GetCommunicationsInput {
+        resp: oneshot::Sender<Option<String>>,
+    },
+    SetCommunicationsInput {
+        expected_id: String,
+        device_id: String,
+        resp: oneshot::Sender<Result<(), String>>,
+    },
     ProbeAudio {
         resp: oneshot::Sender<Result<AudioProbeReport, String>>,
     },
@@ -538,6 +540,17 @@ pub enum AudioCommand {
         app_key: String,
         device_id: Option<String>,
         resp: oneshot::Sender<Result<AudioSnapshot, String>>,
+    },
+    SetProfileRoutes {
+        routes: Vec<(String, Option<String>)>,
+        mode: ProfileRouteMode,
+        resp: oneshot::Sender<Result<(), String>>,
+    },
+    GetProfileRouteStatus {
+        resp: oneshot::Sender<Vec<ProfileRouteStatus>>,
+    },
+    RestoreTemporaryRoutesForShutdown {
+        resp: oneshot::Sender<Vec<ProfileRouteStatus>>,
     },
     SetMasterVolume {
         volume: f32,
@@ -613,7 +626,7 @@ pub enum AudioCommand {
         resp: oneshot::Sender<()>,
     },
     ApplyProfile {
-        profile: AudioProfile,
+        profile: Box<AudioProfile>,
         resp: oneshot::Sender<Result<AudioSnapshot, String>>,
     },
     SetDisplayPrefs {
@@ -690,16 +703,57 @@ pub enum AudioCommand {
     },
 }
 
+/// Runtime-only consent context ties config DTOs to meter frames. Comparing
+/// the actual config avoids tagging a concurrent pre-acknowledgement save
+/// with an epoch belonging to a different source.
+struct AppMeterContext {
+    generation: u64,
+    app_key: String,
+    enabled: bool,
+    consent: bool,
+}
+impl AppMeterContext {
+    fn new(config: &DuckingConfig) -> Self {
+        Self { generation: 1, app_key: config.trigger_app_key.clone(), enabled: config.enabled, consent: config.isolated_app_meter }
+    }
+    fn matches(&self, config: &DuckingConfig) -> bool {
+        self.app_key == config.trigger_app_key && self.enabled == config.enabled && self.consent == config.isolated_app_meter
+    }
+    fn update(&mut self, config: &DuckingConfig, force: bool) -> bool {
+        if !force && self.matches(config) { return false; }
+        self.generation = self.generation.saturating_add(1);
+        self.app_key.clone_from(&config.trigger_app_key);
+        self.enabled = config.enabled;
+        self.consent = config.isolated_app_meter;
+        true
+    }
+}
+
+fn redact_isolated_level(mut frame: MeterFrame) -> MeterFrame {
+    if let Some(status) = frame.app_meter_status.take() {
+        frame.groups.remove(&status.app_key);
+        frame.app_peaks.remove(&status.app_key);
+        frame.trigger_peak = 0.0;
+    }
+    frame
+}
+
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: mpsc::UnboundedSender<AudioCommand>,
     worker_thread: Thread,
     latest_meters: Arc<parking_lot::Mutex<MeterFrame>>,
+    app_meter_context: Arc<parking_lot::Mutex<AppMeterContext>>,
 }
 
 impl AudioHandle {
+    /// Used by the optional LAN remote; process-derived levels stay local.
     pub fn get_latest_meters(&self) -> MeterFrame {
-        self.latest_meters.lock().clone()
+        redact_isolated_level(self.latest_meters.lock().clone())
+    }
+    pub(crate) fn app_meter_config_generation(&self, cfg: &DuckingConfig) -> Option<String> {
+        let context = self.app_meter_context.lock();
+        context.matches(cfg).then(|| context.generation.to_string())
     }
 
     pub fn set_manual_duck_hold(&self, hold: bool) {
@@ -714,6 +768,26 @@ impl AudioHandle {
     pub async fn get_snapshot(&self) -> Result<AudioSnapshot, String> {
         let (resp, rx) = oneshot::channel();
         self.send(AudioCommand::GetSnapshot { resp })?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())?
+    }
+
+    /// Read just the Windows render endpoint. No session enumeration or icon transfer
+    /// on each EQ drag, and no stale profile device when Windows fell back to speakers.
+    pub async fn default_output(&self) -> Result<Option<String>, String> {
+        let (resp, rx) = oneshot::channel();
+        self.send(AudioCommand::GetDefaultOutput { resp })?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())
+    }
+
+    pub async fn communications_input(&self) -> Result<Option<String>, String> {
+        let (resp, rx) = oneshot::channel();
+        self.send(AudioCommand::GetCommunicationsInput { resp })?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())
+    }
+
+    pub async fn set_communications_input(&self, expected_id: String, device_id: String) -> Result<(), String> {
+        let (resp, rx) = oneshot::channel();
+        self.send(AudioCommand::SetCommunicationsInput { expected_id, device_id, resp })?;
         rx.await.map_err(|_| "COM MTA channel closed".to_string())?
     }
 
@@ -749,6 +823,30 @@ impl AudioHandle {
             resp,
         })?;
         rx.await.map_err(|_| "COM MTA channel closed".to_string())?
+    }
+
+    /// Register the explicit route plan after a successful profile selection.
+    /// Accepted is not proof every app is running or its route was applied.
+    pub(crate) async fn set_profile_routes(
+        &self, routes: Vec<(String, Option<String>)>, mode: ProfileRouteMode,
+    ) -> Result<(), String> {
+        let (resp, rx) = oneshot::channel();
+        self.send(AudioCommand::SetProfileRoutes { routes, mode, resp })?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())?
+    }
+
+    pub(crate) async fn get_profile_route_status(&self) -> Result<Vec<ProfileRouteStatus>, String> {
+        let (resp, rx) = oneshot::channel();
+        self.send(AudioCommand::GetProfileRouteStatus { resp })?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())
+    }
+
+    /// Quiesce profile-route automation and attempt only safe temporary restores.
+    /// The caller can inspect unresolved restore items before final audio shutdown.
+    pub(crate) async fn restore_temporary_routes_for_shutdown(&self) -> Result<Vec<ProfileRouteStatus>, String> {
+        let (resp,rx)=oneshot::channel();
+        self.send(AudioCommand::RestoreTemporaryRoutesForShutdown {resp})?;
+        rx.await.map_err(|_| "COM MTA channel closed".to_string())
     }
 
     pub async fn set_master_volume(&self, volume: f32) -> Result<(), String> {
@@ -940,7 +1038,7 @@ impl AudioHandle {
 
     pub async fn apply_profile(&self, profile: AudioProfile) -> Result<AudioSnapshot, String> {
         let (resp, rx) = oneshot::channel();
-        self.send(AudioCommand::ApplyProfile { profile, resp })?;
+        self.send(AudioCommand::ApplyProfile { profile:Box::new(profile), resp })?;
         rx.await.map_err(|_| "COM MTA channel closed".to_string())?
     }
 
@@ -1293,11 +1391,36 @@ struct LiveSession {
     is_active_session: bool,
     volume_iface: ISimpleAudioVolume,
     channel_vol_iface: Option<IChannelAudioVolume>,
-    meter_iface: Option<IAudioMeterInformation>,
+    meter: SessionMeter,
     /// Perceptual UI volume in `0.0..=1.0` (mapped to `ISimpleAudioVolume` via `ui_to_linear`).
     volume: f32,
     balance: f32,
     muted: bool,
+}
+
+/// Complete, un-deduplicated selected render-session evidence. The ordinary
+/// mixer can continue to show partial results, but process loopback spans all
+/// outputs, and must never infer a complete source from an incomplete scan.
+struct IsolatedSession {
+    pid: u32,
+    device_id: String,
+    is_system_sounds: bool,
+    is_system_service: bool,
+    volume_iface: ISimpleAudioVolume,
+    meter: SessionMeter,
+    isolated_identity: Option<process_peak::Identity>,
+}
+struct IsolatedScan {
+    at: Instant,
+    config_generation: u64,
+    sessions: Vec<IsolatedSession>,
+    blocked_pids: HashSet<u32>,
+}
+impl IsolatedScan {
+    fn current(&self, generation: u64, now: Instant, topology_dirty: bool) -> bool {
+        !topology_dirty && self.config_generation == generation
+            && now.saturating_duration_since(self.at) <= Duration::from_secs(1)
+    }
 }
 
 /// A session FlowMix is temporarily attenuating (Auto-Ducking and/or Peak Guard).
@@ -1372,6 +1495,9 @@ struct WasapiRuntime {
     icon_cache: IconCache,
     self_tree_cache: HashMap<u32, bool>,
     ducking: DuckingEngine,
+    process_peak: process_peak::Controller,
+    isolated_scan: Option<IsolatedScan>,
+    app_meter_context: Arc<parking_lot::Mutex<AppMeterContext>>,
     peak_guard: PeakGuardEngine,
     auto_restore_output: bool,
     safe_new_app_ceiling: Option<f32>,
@@ -1405,10 +1531,13 @@ struct WasapiRuntime {
     /// A snapshot event is owed to the UI (command or delayed refresh between two meter ticks).
     force_emit: bool,
     last_sig_check: Instant,
+    next_meter_log: Option<Instant>,
     /// App icons already sent to the webviews; events after that carry no base64 payloads.
     emitted_icon_keys: HashSet<String>,
     /// pid → (looked up at, per-app render endpoint). The WinRT lookup is not free.
     route_cache: HashMap<u32, (Instant, Option<String>)>,
+    // Explicit profile routing never uses the display cache.
+    profile_routes: profile_route_io::RouteWorker,
     /// When the user was last told that Ear Guard (Peak Guard) pulled an app down.
     ear_guard_notified: HashMap<String, Instant>,
     /// Last moment Auto-Ducking was active, and when its "what just happened" hint was shown.
@@ -1434,6 +1563,7 @@ impl WasapiRuntime {
         safe_new_app_ceiling: Option<f32>,
         active_profile_app_keys: Vec<String>,
         journal_path: Option<std::path::PathBuf>,
+        app_meter_context: Arc<parking_lot::Mutex<AppMeterContext>>,
     ) -> Self {
         let pending_restore = journal_path
             .as_deref()
@@ -1488,6 +1618,9 @@ impl WasapiRuntime {
             icon_cache,
             self_tree_cache: HashMap::new(),
             ducking: DuckingEngine::new(initial_ducking),
+            process_peak: process_peak::Controller::default(),
+            isolated_scan: None,
+            app_meter_context,
             peak_guard: PeakGuardEngine::new(initial_peak_guard),
             auto_restore_output,
             safe_new_app_ceiling,
@@ -1513,8 +1646,10 @@ impl WasapiRuntime {
             initial_scan_done: false,
             force_emit: false,
             last_sig_check: Instant::now(),
+            next_meter_log: crate::logging::meter_debug_enabled().then(Instant::now),
             emitted_icon_keys: HashSet::new(),
             route_cache: HashMap::new(),
+            profile_routes: profile_route_io::RouteWorker::default(),
             ear_guard_notified: HashMap::new(),
             duck_last_active: None,
             duck_hint_shown: None,
@@ -1684,6 +1819,17 @@ impl WasapiRuntime {
     }
 
     fn refresh_sessions(&mut self) {
+        self.isolated_scan = None;
+        let check_isolated = self.ducking.config.enabled && self.ducking.config.isolated_app_meter
+            && self.ducking.config.has_app_source();
+        let selected_source = self.ducking.config.trigger_app_key.clone();
+        let isolated_generation = self.app_meter_context.lock().generation;
+        let scan_started = Instant::now();
+        let mut scan_complete = check_isolated && active_render_ids_for_meter(&self.enumerator)
+            .is_some_and(|active| exact_meter_endpoint_coverage(
+                active.iter().map(String::as_str), self.render_session_managers.iter().map(|m| m.device_id.as_str()),
+            ));
+        let mut scan_blocked = HashSet::new();
         if self.render_session_managers.is_empty() {
             self.sessions.clear();
             self.park_vanished_attenuations();
@@ -1704,7 +1850,8 @@ impl WasapiRuntime {
             state: SessionPlayState,
             volume_iface: ISimpleAudioVolume,
             channel_vol_iface: Option<IChannelAudioVolume>,
-            meter_iface: Option<IAudioMeterInformation>,
+            meter: SessionMeter,
+            isolated_identity: Option<process_peak::Identity>,
         }
 
         let mut raw_list: Vec<RawCollected> = Vec::new();
@@ -1716,38 +1863,46 @@ impl WasapiRuntime {
             let enumerator = match unsafe { slot.session_manager.GetSessionEnumerator() } {
                 Ok(e) => e,
                 Err(_) => {
+                    scan_complete=false;
                     self.endpoint_dirty.store(true, Ordering::Release);
                     continue;
                 }
             };
 
-            let count = unsafe { enumerator.GetCount() }.unwrap_or(0);
+            let count = match unsafe { enumerator.GetCount() } {
+                Ok(count) => count,
+                Err(_) => { scan_complete=false; continue; }
+            };
             for idx in 0..count {
                 let Ok(ctrl) = (unsafe { enumerator.GetSession(idx) }) else {
+                    scan_complete=false;
                     continue;
                 };
                 let state = match unsafe { ctrl.GetState() } {
                     Ok(s) if s == AudioSessionStateActive => SessionPlayState::Active,
                     Ok(s) if s == AudioSessionStateExpired => SessionPlayState::Expired,
                     Ok(s) if s == AudioSessionStateInactive => SessionPlayState::Inactive,
-                    _ => SessionPlayState::Inactive,
+                    _ => { scan_complete=false; SessionPlayState::Inactive },
                 };
                 if state == SessionPlayState::Expired {
                     continue;
                 }
 
                 let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    if state==SessionPlayState::Active { scan_complete=false; }
                     continue;
                 };
                 let Ok(vol_iface) = ctrl.cast::<ISimpleAudioVolume>() else {
+                    if state==SessionPlayState::Active { scan_complete=false; }
                     continue;
                 };
                 let channel_vol_iface = ctrl.cast::<IChannelAudioVolume>().ok();
-                let meter_iface = ctrl.cast::<IAudioMeterInformation>().ok();
-
-                let is_system_sounds = unsafe { ctrl2.IsSystemSoundsSession() } == S_OK;
-                let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+                let system_result = unsafe { ctrl2.IsSystemSoundsSession() };
+                if system_result.is_err() && state==SessionPlayState::Active { scan_complete=false; }
+                let is_system_sounds = system_result == S_OK;
+                let (pid, single_owner) = session_pid(&ctrl2);
                 if !is_system_sounds && pid == 0 {
+                    if state==SessionPlayState::Active { scan_complete=false; }
                     continue;
                 }
 
@@ -1762,6 +1917,7 @@ impl WasapiRuntime {
                     .map(pwstr_to_string_free)
                     .unwrap_or_default();
 
+                let mut verified_owner = is_system_sounds;
                 let (app_key, exe_path, app_name, is_system_service) = if is_system_sounds {
                     (
                         "__system_sounds__".to_string(),
@@ -1785,7 +1941,9 @@ impl WasapiRuntime {
                         continue;
                     }
 
-                    if path.is_empty() {
+                    // A name recovered from an opaque instance string alone is for display only.
+                    verified_owner = single_owner && (!path.is_empty() || th_exe.is_some());
+                    if path.is_empty() && th_exe.is_none() {
                         if let Some(inst_path) = extract_exe_from_session_instance(&session_instance)
                         {
                             path = inst_path;
@@ -1794,6 +1952,7 @@ impl WasapiRuntime {
 
                     let lower_path = path.to_ascii_lowercase();
                     if lower_path.ends_with("\\audiodg.exe") || lower_path == "audiodg.exe" {
+                        if check_isolated { scan_blocked.insert(pid); }
                         continue;
                     }
                     if pid == std::process::id()
@@ -1804,6 +1963,7 @@ impl WasapiRuntime {
                                 .entry(pid)
                                 .or_insert_with(|| crate::auto_scenes::is_self_process_tree_pid(pid)))
                     {
+                        if check_isolated { scan_blocked.insert(pid); }
                         continue;
                     }
                     let (key, name) = if !path.is_empty() {
@@ -1812,6 +1972,7 @@ impl WasapiRuntime {
                     } else if let Some(exe_only) = th_exe {
                         let lower_exe = exe_only.to_ascii_lowercase();
                         if lower_exe == "audiodg.exe" {
+                            if check_isolated { scan_blocked.insert(pid); }
                             continue;
                         }
                         let stem = Path::new(&exe_only)
@@ -1869,6 +2030,13 @@ impl WasapiRuntime {
                     is_system_sounds,
                 });
 
+                if check_isolated && pid!=0 && (app_key != selected_source || !single_owner || is_system_sounds || is_system_service) {
+                    scan_blocked.insert(pid);
+                }
+                let isolated_identity = if check_isolated && app_key == selected_source
+                    && single_owner && !is_system_sounds && !is_system_service {
+                    process_peak::verify_identity(pid, &exe_path, &app_key)
+                } else { None };
                 raw_list.push(RawCollected {
                     session_id: session_instance,
                     app_key,
@@ -1883,11 +2051,20 @@ impl WasapiRuntime {
                     state,
                     volume_iface: vol_iface,
                     channel_vol_iface,
-                    meter_iface,
+                    meter: SessionMeter::new(ctrl2, verified_owner, &slot.device_name),
+                    isolated_identity,
                 });
             }
         }
 
+        if scan_complete {
+            let sessions=raw_list.iter().filter(|s| s.app_key==selected_source).map(|s| IsolatedSession {
+                pid:s.pid, device_id:s.device_id.clone(), is_system_sounds:s.is_system_sounds,
+                is_system_service:s.is_system_service, volume_iface:s.volume_iface.clone(), meter:s.meter.clone(),
+                isolated_identity:s.isolated_identity.clone(),
+            }).collect();
+            self.isolated_scan=Some(IsolatedScan {at:scan_started, config_generation:isolated_generation, sessions, blocked_pids:scan_blocked});
+        }
         let kept = deduplicate_multi_device_sessions(
             &dedupe_items,
             self.active_render_id.as_deref(),
@@ -2045,7 +2222,7 @@ impl WasapiRuntime {
                 is_active_session: item.state == SessionPlayState::Active,
                 volume_iface: item.volume_iface.clone(),
                 channel_vol_iface: item.channel_vol_iface.clone(),
-                meter_iface: item.meter_iface.clone(),
+                meter: item.meter.clone(),
                 volume,
                 balance: target_balance,
                 muted,
@@ -2144,6 +2321,7 @@ impl WasapiRuntime {
 
     /// Ends all ducking / peak limiting / solo and puts every app back at the user's level.
     fn release_all_attenuation(&mut self) {
+        self.process_peak.cancel();
         self.ducking.reset();
         self.peak_guard.reset();
         self.apply_gain_stack();
@@ -2192,6 +2370,77 @@ impl WasapiRuntime {
         }
     }
 
+    /// Only opted-in selected app sessions with fresh, single-owner,
+    /// active render evidence can authorize a process loopback lease.
+    fn isolated_app_level(&mut self) -> Option<(AppMeterStatus, f32)> {
+        let config = &self.ducking.config;
+        if !config.enabled || !process_peak::is_app_source(&config.trigger_app_key) {
+            self.process_peak.cancel();
+            return None;
+        }
+        let app_key = config.trigger_app_key.clone();
+        let config_epoch = self.app_meter_context.lock().generation;
+        let config_generation = config_epoch.to_string();
+        let status = |state,generation:u64| AppMeterStatus { app_key: app_key.clone(), state, config_generation:config_generation.clone(), generation:generation.to_string() };
+        if !config.isolated_app_meter {
+            let generation=self.process_peak.cancel();
+            return Some((status(AppMeterState::ConsentRequired,generation), 0.0));
+        }
+
+        let Some(scan)=self.isolated_scan.as_ref().filter(|s| s.current(config_epoch,Instant::now(),self.endpoint_dirty.load(Ordering::Acquire))) else {
+            let generation=self.process_peak.cancel();
+            return Some((status(AppMeterState::Ambiguous,generation),0.0));
+        };
+        let mut roots = Vec::new();
+        let mut excluded = Vec::new();
+        let mut blocked = scan.blocked_pids.clone();
+        let mut ambiguous = false;
+        for s in &scan.sessions {
+            let excluded_evidence = match s.meter.process_source(s.pid, s.is_system_sounds) {
+                Ok(ProcessSource::Inactive) => continue,
+                Ok(ProcessSource::VerifiedExcludedActive) => true,
+                Err(()) => { ambiguous = true; break; }
+                Ok(ProcessSource::VerifiedActive) => false,
+            };
+            if s.is_system_service { ambiguous = true; break; }
+            // Never authorize from a stale/guessed PID. Do not rely on a
+            // positive COM scalar; a silent app may have active streams.
+            let Some(identity) = &s.isolated_identity else { ambiguous = true; break; };
+            let endpoint = self.render_session_managers.iter().find(|slot| slot.device_id == s.device_id)
+                .and_then(|slot| slot.volume_iface.as_ref());
+            let session_muted = unsafe { s.volume_iface.GetMute() }.ok().map(|v| v.as_bool());
+            let session_gain = unsafe { s.volume_iface.GetMasterVolume() }.ok().filter(|v| v.is_finite());
+            let endpoint_muted = endpoint.and_then(|v| unsafe {v.GetMute()}.ok()).map(|v|v.as_bool());
+            let endpoint_gain = endpoint.and_then(|v| unsafe {v.GetMasterVolumeLevelScalar()}.ok()).filter(|v|v.is_finite());
+            match (session_muted, session_gain, endpoint_muted, endpoint_gain) {
+                (Some(m), Some(g), Some(em), Some(eg)) if m || em || g <= 0.0 || eg <= 0.0 => { blocked.insert(s.pid); }
+                (Some(false), Some(_), Some(false), Some(_)) => {
+                    if excluded_evidence { excluded.push(identity.clone()); }
+                    else { roots.push(identity.clone()); }
+                }
+                _ => { ambiguous = true; break; }
+            }
+        }
+        // A process stream may include several sessions. If some are muted
+        // and others not, or a PID is also associated with another app, a
+        // process-wide peak cannot safely be attributed to an audible source.
+        ambiguous |= roots.iter().any(|r| blocked.contains(&r.pid));
+        if ambiguous {
+            let generation=self.process_peak.cancel();
+            return Some((status(AppMeterState::Ambiguous,generation), 0.0));
+        }
+        if roots.is_empty() {
+            let generation=self.process_peak.cancel();
+            return Some((status(AppMeterState::WaitingForApp,generation), 0.0));
+        }
+        let Some(plan) = process_peak::Plan::with_excluded_evidence(&app_key, roots, excluded, blocked.into_iter().collect()) else {
+            let generation=self.process_peak.cancel();
+            return Some((status(AppMeterState::Ambiguous,generation), 0.0));
+        };
+        let (state, peak, generation) = self.process_peak.update(Some(plan));
+        Some((status(state,generation), peak))
+    }
+
     fn read_meter_frame(&mut self) -> MeterFrame {
         let master_peak = self
             .render_meter
@@ -2207,17 +2456,6 @@ impl WasapiRuntime {
             .unwrap_or(0.0)
             .clamp(0.0, 1.0);
 
-        let mut output_peaks: HashMap<String, f32> = HashMap::new();
-        for slot in &self.render_session_managers {
-            let p = slot
-                .meter_iface
-                .as_ref()
-                .and_then(|m| unsafe { m.GetPeakValue() }.ok())
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            output_peaks.insert(format!("output::{}", slot.device_id), p);
-        }
-
         let mut input_peaks: HashMap<String, f32> = HashMap::new();
         for slot in &self.capture_device_meters {
             let p = slot
@@ -2229,54 +2467,85 @@ impl WasapiRuntime {
             input_peaks.insert(format!("input::{}", slot.device_id), p);
         }
 
-        let mut group_peaks: HashMap<String, f32> = HashMap::new();
-        let mut app_peaks: HashMap<String, f32> = HashMap::new();
-        let mut session_peaks: HashMap<String, f32> = HashMap::with_capacity(self.sessions.len());
-
-        for sess in &self.sessions {
-            let is_default_muted =
-                Some(sess.device_id.as_str()) == self.active_render_id.as_deref() && self.master_muted;
-            let peak = if sess.muted || is_default_muted {
-                0.0
-            } else {
-                sess.meter_iface
-                    .as_ref()
+        let log = self.next_meter_log.is_some_and(|at| Instant::now() >= at);
+        let mut peaks = SessionPeaks::default();
+        let mut output_peaks = HashMap::new();
+        let mut samples = Vec::with_capacity(self.sessions.len());
+        for slot in &self.render_session_managers {
+            let bus_peak = || {
+                slot.meter_iface.as_ref()
                     .and_then(|m| unsafe { m.GetPeakValue() }.ok())
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0)
+                    .filter(|p| p.is_finite())
             };
-            session_peaks.insert(sess.session_id.clone(), peak);
-            let g_entry = group_peaks.entry(sess.app_key.clone()).or_insert(0.0);
-            if peak > *g_entry {
-                *g_entry = peak;
+            let muted = if Some(slot.device_id.as_str()) == self.active_render_id.as_deref() {
+                self.master_muted
+            } else {
+                self.outputs.iter().any(|out| out.id == slot.device_id && out.muted)
+            };
+            let mut before = bus_peak();
+            let mut after = None;
+            // Re-read once if the audio engine advanced during the comparison.
+            for attempt in 0..2 {
+                samples.clear();
+                for s in self.sessions.iter().filter(|s| s.device_id == slot.device_id) {
+                    samples.push((s, s.meter.read(s.pid, s.is_system_sounds, s.muted || muted)));
+                }
+                if samples.iter().filter(|(_, m)| m.peak() > 0.0).nth(1).is_none() {
+                    break;
+                }
+                after = bus_peak();
+                if attempt == 1 || before == after || before.is_none() || after.is_none() {
+                    break;
+                }
+                before = after;
             }
-            let a_entry = app_peaks.entry(sess.app_key.clone()).or_insert(0.0);
-            if peak > *a_entry {
-                *a_entry = peak;
+            output_peaks.insert(
+                format!("output::{}", slot.device_id),
+                before.unwrap_or_default().clamp(0.0, 1.0),
+            );
+            for (s, sample) in &samples {
+                let others = samples.iter().map(|(other, m)| (other.app_key.as_str(), m.peak()));
+                let result = sample.playback(&s.app_key, before, after, others);
+                if log {
+                    sample.log(s, result);
+                }
+                peaks.add(
+                    &self.ducking, &s.app_key, &s.session_id, &s.device_id,
+                    result.unwrap_or_default(),
+                );
             }
         }
-
+        let isolated_level = self.isolated_app_level();
+        let app_meter_status = if let Some((status, peak)) = isolated_level {
+            // Same verified group peak for the trigger, UI and Peak Guard.
+            // Never invent an individual-session peak from a process mix.
+            peaks.isolate_app(&status.app_key, status.state, peak);
+            Some(status)
+        } else { None };
         let trig = self.ducking.config.trigger_app_key.as_str();
-        let trigger_peak = if trig == "__mic__" {
-            mic_peak
-        } else if trig.starts_with("input::") {
-            input_peaks.get(trig).copied().unwrap_or(0.0)
-        } else if trig.starts_with("output::") {
-            output_peaks.get(trig).copied().unwrap_or(0.0)
-        } else {
-            app_peaks.get(trig).copied().unwrap_or(0.0)
-        };
+        let trigger_peak = peaks.trigger(trig, mic_peak, &input_peaks);
+        if log {
+            self.next_meter_log = Some(Instant::now() + Duration::from_secs(1));
+            if let Some(status) = &app_meter_status {
+                // No process-loopback-derived levels are logged/persisted.
+                tracing::debug!(trigger = trig, state = ?status.state, "selected app level status");
+            } else {
+                tracing::debug!(trigger = trig, trigger_peak, threshold = self.ducking.config.threshold,
+                    enabled = self.ducking.config.enabled, "ducking meter");
+            }
+        }
 
         MeterFrame {
             master_peak,
             mic_peak,
             trigger_peak,
             ducking_active: self.ducking.is_ducking,
-            groups: group_peaks,
-            app_peaks,
+            app_meter_status,
+            groups: peaks.apps.clone(),
+            app_peaks: peaks.apps,
             output_peaks,
             input_peaks,
-            sessions: session_peaks,
+            sessions: peaks.sessions,
         }
     }
 
@@ -2742,35 +3011,61 @@ impl WasapiRuntime {
         Ok(())
     }
 
+    /// Doctor fixes calls only. Never change Console or Multimedia capture preferences.
+    fn set_communications_input(&mut self, expected_id: &str, device_id: &str) -> Result<(), String> {
+        self.refresh_devices_and_sessions();
+        let current = get_default_device_id_for_role(&self.enumerator, eCapture, eCommunications);
+        if current.as_deref() != Some(expected_id)
+            || !self.inputs.iter().any(|d| d.id == expected_id)
+            || !self.inputs.iter().any(|d| d.id == device_id)
+            || expected_id == device_id
+        {
+            return Err("Communications microphones changed; run Audio Doctor again".into());
+        }
+        let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+        policy_com::set_default_endpoint(PCWSTR(wide.as_ptr()), eCommunications)?;
+        if get_default_device_id_for_role(&self.enumerator, eCapture, eCommunications).as_deref() != Some(device_id) {
+            return Err("Windows did not confirm the communications microphone change".into());
+        }
+        Ok(())
+    }
+
     fn set_app_output_device(
         &mut self,
         app_key: &str,
         device_id: Option<&str>,
     ) -> Result<(), String> {
+        // Explicit manual action always supersedes automation, including a same-value choice.
+        self.profile_routes.manual_override(app_key);
         if !self.policy_router.is_supported() {
-            return Err("Per-app audio routing is not supported on this Windows build".to_string());
+            return Err("Per-app audio routing is not supported on this Windows build".into());
         }
-        let pids: Vec<u32> = self
-            .sessions
-            .iter()
-            .filter(|s| s.app_key == app_key && s.pid != 0)
-            .map(|s| s.pid)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        if pids.is_empty() {
-            return Err("No active PID found for this application".to_string());
-        }
+        self.reconnect_endpoints_if_changed(true);
+        let result=profile_route_io::apply_manual(&self.enumerator, &self.render_session_managers,
+            &self.policy_router, app_key, device_id);
         self.route_cache.clear();
-
-        for pid in pids {
-            self.policy_router.set_app_render_endpoint(pid, device_id)?;
-        }
-
         self.delayed_refresh_at = Some(Instant::now() + Duration::from_millis(120));
         self.refresh_devices_and_sessions();
-        Ok(())
+        result
+    }
+
+    fn reconcile_profile_routes(&mut self, app: Option<&tauri::AppHandle>) {
+        if self.profile_routes.tick(&self.enumerator,&self.render_session_managers,&self.policy_router,false) {
+            self.route_cache.clear();
+            self.delayed_refresh_at=Some(Instant::now()+Duration::from_millis(120));
+            self.force_emit=true;
+        }
+        if let Some(report)=self.profile_routes.take_report() {
+            if let Some(app)=app { let _=app.emit("profile_routes://status",&report); }
+        }
+    }
+
+    fn restore_profile_routes_for_shutdown(&mut self,app:Option<&tauri::AppHandle>) -> Vec<ProfileRouteStatus> {
+        self.profile_routes.shutdown(&self.enumerator,&self.render_session_managers,&self.policy_router);
+        if let Some(report)=self.profile_routes.take_report() {
+            if let Some(app)=app { let _=app.emit("profile_routes://status",&report); }
+        }
+        self.profile_routes.status()
     }
 
     fn set_master_volume(&mut self, volume: f32) -> Result<(), String> {
@@ -3149,10 +3444,18 @@ impl WasapiRuntime {
     }
 
     fn apply_profile(&mut self, profile: &AudioProfile) -> Result<(), String> {
-        if let Some(ref out_id) = profile.output_device_id {
-            if self.outputs.iter().any(|d| &d.id == out_id) {
-                self.preferred_output_id = Some(out_id.clone());
-                let _ = set_default_endpoint_policy(out_id);
+        if let Some(ref primary) = profile.output_device_id {
+            // Use only configured outputs and a fresh complete render device list.
+            // If both are missing (or enumeration failed) keep Windows' current output.
+            if let Some(active)=profile_route_io::active_output_ids(&self.enumerator) {
+                let chosen=if active.contains(&primary.to_ascii_lowercase()) {Some(primary)}
+                    else {profile.fallback_output_device_id.as_ref().filter(|id| active.contains(&id.to_ascii_lowercase()))};
+                if let Some(out_id)=chosen {
+                    match set_default_endpoint_policy(out_id) {
+                        Ok(()) => self.preferred_output_id=Some(out_id.clone()),
+                        Err(e) => tracing::warn!("Profile output change failed: {e}"),
+                    }
+                }
             }
         }
         if let Some(ref in_id) = profile.input_device_id {
@@ -3198,6 +3501,8 @@ impl WasapiRuntime {
             self.scene_fade = None;
         }
 
+        self.process_peak.cancel();
+        self.app_meter_context.lock().update(&profile.ducking,true);
         self.ducking.update_config(profile.ducking.clone());
         self.active_profile_id = Some(profile.id.clone());
         self.active_profile_app_keys = profile
@@ -3325,6 +3630,7 @@ pub fn spawn_audio_engine(
         mic_peak: 0.0,
         trigger_peak: 0.0,
         ducking_active: false,
+        app_meter_status: None,
         groups: HashMap::new(),
         app_peaks: HashMap::new(),
         output_peaks: HashMap::new(),
@@ -3332,6 +3638,8 @@ pub fn spawn_audio_engine(
         sessions: HashMap::new(),
     }));
     let meters_thread = Arc::clone(&latest_meters);
+    let app_meter_context = Arc::new(parking_lot::Mutex::new(AppMeterContext::new(&initial_ducking)));
+    let app_meter_context_thread = Arc::clone(&app_meter_context);
 
     let join_handle = std::thread::Builder::new()
         .name("flowmix-com-mta".to_string())
@@ -3383,12 +3691,15 @@ pub fn spawn_audio_engine(
                 app_handle
                     .as_ref()
                     .map(|_| crate::logging::app_data_dir().join("volatile_state.json")),
+                app_meter_context_thread,
             );
 
             let _ = ready_tx.send(Ok(()));
 
             let mut last_meter_tick = Instant::now();
             let mut last_topology_tick = Instant::now();
+            let mut last_profile_route_tick = Instant::now();
+            let mut last_eq_output = runtime.active_render_id.clone();
             let mut panic_streak: u32 = 0;
             let mut last_panic_at = Instant::now();
 
@@ -3421,10 +3732,21 @@ pub fn spawn_audio_engine(
                                 let snap = runtime.build_snapshot();
                                 let _ = resp.send(Ok(snap));
                             }
+                            AudioCommand::GetDefaultOutput { resp } => {
+                                let _ = resp.send(get_default_device_id(&runtime.enumerator, eRender));
+                            }
+                            AudioCommand::GetCommunicationsInput { resp } => {
+                                let _ = resp.send(get_default_device_id_for_role(&runtime.enumerator, eCapture, eCommunications));
+                            }
+                            AudioCommand::SetCommunicationsInput { expected_id, device_id, resp } => {
+                                let res = runtime.set_communications_input(&expected_id, &device_id);
+                                topology_changed_by_cmd = res.is_ok();
+                                let _ = resp.send(res);
+                            }
                             AudioCommand::ProbeAudio { resp } => {
                                 runtime.refresh_devices_and_sessions();
                                 let snap = runtime.build_snapshot();
-                                let meters = runtime.read_meter_frame();
+                                let meters = redact_isolated_level(runtime.read_meter_frame());
                                 let health = ComHealthReport {
                                     thread_name: std::thread::current()
                                         .name()
@@ -3463,6 +3785,23 @@ pub fn spawn_audio_engine(
                                     .map(|_| runtime.build_snapshot());
                                 topology_changed_by_cmd = true;
                                 let _ = resp.send(res);
+                            }
+                            AudioCommand::SetProfileRoutes { routes, mode, resp } => {
+                                // This only accepts a plan; pending/unavailable/failure states are
+                                // separately reported from fresh policy readback.
+                                let result=runtime.profile_routes.set_plan(routes,mode);
+                                if result.is_ok() {
+                                    runtime.reconcile_profile_routes(app_handle.as_ref());
+                                    last_profile_route_tick=Instant::now();
+                                }
+                                let _=resp.send(result);
+                            }
+                            AudioCommand::GetProfileRouteStatus { resp } => {
+                                let _=resp.send(runtime.profile_routes.status());
+                            }
+                            AudioCommand::RestoreTemporaryRoutesForShutdown {resp} => {
+                                let report=runtime.restore_profile_routes_for_shutdown(app_handle.as_ref());
+                                let _=resp.send(report);
                             }
                             AudioCommand::SetMasterVolume { volume, resp } => {
                                 let res = runtime.set_master_volume(volume);
@@ -3580,6 +3919,9 @@ pub fn spawn_audio_engine(
                             AudioCommand::SetDuckingConfig { config, resp } => {
                                 if !config.enabled && !runtime.ducking.manual_hold {
                                     runtime.ducking.reset();
+                                }
+                                if runtime.app_meter_context.lock().update(&config,false) {
+                                    runtime.process_peak.cancel();
                                 }
                                 runtime.ducking.update_config(config);
                                 runtime.apply_gain_stack();
@@ -3841,6 +4183,7 @@ pub fn spawn_audio_engine(
                                 runtime.scene_fade = None;
                                 runtime.sleep_fade = None;
                                 runtime.release_all_attenuation();
+                                runtime.restore_profile_routes_for_shutdown(app_handle.as_ref());
                                 tracing::info!("audio engine shut down; app volumes restored");
                                 exit_ack = Some(resp);
                                 break;
@@ -3871,6 +4214,23 @@ pub fn spawn_audio_engine(
                     {
                         last_topology_tick = now;
                         runtime.refresh_devices_and_sessions();
+                    }
+
+                    // Keep the extra policy reads off the fader/meter command path.
+                    // Explicit plan changes reconcile immediately; late apps/devices
+                    // are picked up on this bounded cadence.
+                    if now.duration_since(last_profile_route_tick)>=Duration::from_millis(800) {
+                        runtime.reconcile_profile_routes(app_handle.as_ref());
+                        last_profile_route_tick=Instant::now();
+                    }
+
+                    // Device switches can originate in Windows, the tray, a profile or
+                    // a hotkey, including while every webview is hidden. Never do I/O here.
+                    if last_eq_output != runtime.active_render_id {
+                        last_eq_output.clone_from(&runtime.active_render_id);
+                        if let Some(app) = app_handle.as_ref() {
+                            crate::eq_sync::output_changed(app);
+                        }
                     }
 
                     if now.duration_since(last_meter_tick) >= runtime.meter_interval() {
@@ -4004,7 +4364,41 @@ pub fn spawn_audio_engine(
         tx,
         worker_thread: join_handle.thread().clone(),
         latest_meters,
+        app_meter_context,
     })
+}
+
+/// Meter coverage only: IMMDevice::GetId returns opaque endpoint IDs. Do not
+/// apply the policy writer's GUID parser, trim, or case-normalize these IDs.
+/// A COM failure or incomplete/duplicate coverage still fails closed.
+fn active_render_ids_for_meter(enumerator: &IMMDeviceEnumerator) -> Option<Vec<String>> {
+    let devices = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+    let count = unsafe { devices.GetCount() }.ok()?;
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let device = unsafe { devices.Item(index) }.ok()?;
+        let id = pwstr_to_string_free(unsafe { device.GetId() }.ok()?);
+        if id.is_empty() { return None; }
+        ids.push(id);
+    }
+    Some(ids)
+}
+
+fn exact_meter_endpoint_coverage<'a>(
+    active: impl IntoIterator<Item = &'a str>,
+    managers: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    fn unique<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<HashSet<&'a str>> {
+        let mut unique = HashSet::new();
+        for id in ids {
+            if id.is_empty() || !unique.insert(id) { return None; }
+        }
+        (!unique.is_empty()).then_some(unique)
+    }
+    match (unique(active), unique(managers)) {
+        (Some(active), Some(managers)) => active == managers,
+        _ => false,
+    }
 }
 
 fn enumerate_render_session_managers(
@@ -4159,7 +4553,11 @@ fn set_default_endpoint_policy(device_id: &str) -> Result<(), String> {
 }
 
 fn get_default_device_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<String> {
-    let dev: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()? };
+    get_default_device_id_for_role(enumerator, flow, eConsole)
+}
+
+fn get_default_device_id_for_role(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, role: ERole) -> Option<String> {
+    let dev: IMMDevice = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role).ok()? };
     let id_pwstr = unsafe { dev.GetId().ok()? };
     Some(pwstr_to_string_free(id_pwstr))
 }
@@ -4339,6 +4737,73 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_consent_cannot_be_regranted_by_cached_preferences_or_profiles() {
+        let revoked=DuckingConfig { enabled:true, trigger_app_key:"voice.exe".into(), ..Default::default() };
+        let stale=DuckingConfig {isolated_app_meter:true,..revoked.clone()};
+        let mut generic=stale.clone(); generic.restrict_consent(&revoked);
+        assert!(!generic.isolated_app_meter);
+        let mut profile=stale.clone(); profile.inherit_current_consent(&revoked);
+        assert!(!profile.isolated_app_meter);
+        let mut changed=DuckingConfig{trigger_app_key:"other.exe".into(),..stale.clone()};
+        changed.inherit_current_consent(&stale);
+        assert!(!changed.isolated_app_meter);
+        let mut same=revoked.clone(); same.inherit_current_consent(&stale);
+        assert!(same.isolated_app_meter);
+    }
+
+    #[test]
+    fn meter_context_rejects_stale_aba_and_opt_in_generation() {
+        let a=DuckingConfig {enabled:true,trigger_app_key:"a.exe".into(),..Default::default()};
+        let mut ctx=AppMeterContext::new(&a);
+        let first=ctx.generation;
+        let b=DuckingConfig {trigger_app_key:"b.exe".into(),..a.clone()};
+        assert!(ctx.update(&b,false));
+        assert!(!ctx.matches(&a));
+        assert!(ctx.update(&a,false));
+        assert!(ctx.generation>first && ctx.matches(&a));
+        let before=ctx.generation;
+        assert!(ctx.update(&DuckingConfig{isolated_app_meter:true,..a.clone()},false));
+        assert!(ctx.generation>before && !ctx.matches(&a));
+    }
+
+    #[test]
+    fn opaque_meter_endpoint_coverage_compares_exact_complete_unique_ids() {
+        let active = ["Vendor:Headset#Audio", "virtual-render/Media"];
+        assert!(exact_meter_endpoint_coverage(active, ["virtual-render/Media", "Vendor:Headset#Audio"]));
+        // Opaque symbolic IDs are valid; case-distinct IDs remain distinct.
+        assert!(exact_meter_endpoint_coverage(["A", "a"], ["a", "A"]));
+        assert!(!exact_meter_endpoint_coverage(active, ["Vendor:headset#Audio", "virtual-render/Media"]));
+        assert!(!exact_meter_endpoint_coverage(active, ["Vendor:Headset#Audio"]));
+        assert!(!exact_meter_endpoint_coverage(active, ["Vendor:Headset#Audio", "virtual-render/Media", "extra"]));
+        assert!(!exact_meter_endpoint_coverage(["A", "A"], ["A"]));
+        assert!(!exact_meter_endpoint_coverage(["A"], ["A", "A"]));
+        assert!(!exact_meter_endpoint_coverage([""], [""]));
+        assert!(!exact_meter_endpoint_coverage([], []));
+    }
+
+    #[test]
+    fn isolated_scan_requires_current_generation_complete_recent_topology() {
+        let at=Instant::now(); let scan=IsolatedScan{at,config_generation:5,sessions:vec![],blocked_pids:HashSet::new()};
+        assert!(scan.current(5,at,false));
+        assert!(!scan.current(4,at,false));
+        assert!(!scan.current(5,at,true));
+        assert!(!scan.current(5,at+Duration::from_secs(2),false));
+    }
+
+    #[test]
+    fn process_derived_peak_never_leaves_local_meter_via_remote_or_probe() {
+        let f=MeterFrame {master_peak:0.4,mic_peak:0.1,trigger_peak:0.7,ducking_active:true,
+            app_meter_status:Some(AppMeterStatus{app_key:"voice.exe".into(),state:AppMeterState::Ready,config_generation:"2".into(),generation:"3".into()}),
+            groups:HashMap::from([("voice.exe".into(),0.7),("music.exe".into(),0.5)]),
+            app_peaks:HashMap::from([("voice.exe".into(),0.7),("music.exe".into(),0.5)]),
+            output_peaks:HashMap::new(),input_peaks:HashMap::new(),sessions:HashMap::new()};
+        let f=redact_isolated_level(f);
+        assert!(f.app_meter_status.is_none()); assert_eq!(f.trigger_peak,0.0);
+        assert!(!f.groups.contains_key("voice.exe") && !f.app_peaks.contains_key("voice.exe"));
+        assert_eq!(f.groups["music.exe"],0.5); assert_eq!(f.master_peak,0.4);
+    }
 
     #[test]
     fn duck_hint_only_at_the_start_of_a_conversation() {

@@ -400,8 +400,8 @@ pub fn spawn_midi_engine(
 fn dispatch_midi_binding(
     app: &AppHandle,
     audio: &AudioHandle,
-    store: &Arc<Mutex<ProfileStore>>,
-    shared_config: &Arc<Mutex<AppConfig>>,
+    _store: &Arc<Mutex<ProfileStore>>,
+    _shared_config: &Arc<Mutex<AppConfig>>,
     osd_seq: &Arc<AtomicU64>,
     latches: &mut HashMap<(String, u8, MidiKind, u8), bool>,
     ev: &DecodedMidi,
@@ -461,46 +461,23 @@ fn dispatch_midi_binding(
             latches.insert(latch_key, is_pressed);
             if is_pressed && !was_pressed {
                 let app_c = app.clone();
-                let a = audio.clone();
-                let st = Arc::clone(store);
-                let cfg_arc = Arc::clone(shared_config);
                 let seq = Arc::clone(osd_seq);
                 tauri::async_runtime::spawn(async move {
-                    let profile = {
-                        let mut s = st.lock();
-                        let found = s.config.profiles.iter().find(|p| p.id == profile_id).cloned();
-                        if let Some(ref p) = found {
-                            s.config.active_profile_id = Some(p.id.clone());
-                            s.config.ducking = p.ducking.clone();
-                            let _ = s.save();
-                        }
-                        found
-                    };
-                    if let Some(p) = profile {
-                        let next_cfg = st.lock().config.clone();
-                        *cfg_arc.lock() = next_cfg.clone();
-                        if let Ok(snap) = a.apply_profile(p.clone()).await {
-                            crate::sync_eq_apo_for_profile(&next_cfg, &p).await;
-                            let _ = app_c.emit("audio://sessions", &snap);
-                            let _ = app_c.emit("config://updated", &next_cfg);
+                    match crate::profile_switch::manual_from_app(&app_c, &profile_id).await {
+                        Ok((snap, cfg)) => {
+                            let name = cfg.profiles.iter().find(|p| p.id == profile_id)
+                                .map(|p| p.name.as_str()).unwrap_or(profile_id.as_str());
                             let osd = OsdPayload {
-                                title: format!("MIDI Profile: {}", p.name),
-                                subtitle: format!(
-                                    "MASTER {}%",
-                                    (snap.master_volume * 100.0).round() as i32
-                                ),
-                                volume: snap.master_volume,
-                                muted: snap.master_muted,
-                                show_bar: false,
-                                icon_base64: None,
-                                kind: "profile".to_string(),
-                                timestamp_ms: SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0),
+                                title: format!("MIDI Profile: {name}"),
+                                subtitle: format!("MASTER {}%", (snap.master_volume * 100.0).round() as i32),
+                                volume: snap.master_volume, muted: snap.master_muted,
+                                show_bar: false, icon_base64: None, kind: "profile".to_string(),
+                                timestamp_ms: SystemTime::now().duration_since(UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64).unwrap_or(0),
                             };
                             show_osd_overlay(&app_c, &seq, osd).await;
                         }
+                        Err(e) => tracing::warn!("MIDI profile switch failed: {e}"),
                     }
                 });
             }

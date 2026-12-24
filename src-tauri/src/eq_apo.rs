@@ -1,4 +1,4 @@
-use crate::models::{EqApoStatus, EqBandConfig};
+use crate::models::{EqApoStatus, EqBandConfig, HeadphoneCorrection};
 use serde::Serialize;
 use std::f64::consts::PI;
 use std::fs;
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const BEGIN_MARKER: &str = "# --- BEGIN FLOWMIX MANAGED EQ ---";
 const END_MARKER: &str = "# --- END FLOWMIX MANAGED EQ ---";
+const ADDED_EOL: &str = "# FlowMix added the preceding line break";
 pub const EQUALIZER_APO_DOWNLOAD_URL: &str =
     "https://sourceforge.net/projects/equalizerapo/files/latest/download";
 
@@ -224,22 +225,21 @@ pub fn default_eq_apo_dir() -> PathBuf {
     program_files_eq_apo_root().join("config")
 }
 
+/// APO matches the braced endpoint GUID, not the full MMDevice render ID.
+pub fn endpoint_guid(id: &str) -> Option<&str> {
+    let guid = id.strip_prefix("{0.0.0.00000000}.").unwrap_or(id);
+    let hex = guid.strip_prefix('{')?.strip_suffix('}')?;
+    let valid = hex.bytes().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    });
+    (hex.len() == 36 && valid).then_some(guid)
+}
+
 /// Inspects `HKLM\SOFTWARE\EqualizerAPO\Child APOs` to see whether Equalizer APO
 /// is configured on the currently selected Windows output endpoint GUID.
 pub fn check_equalizer_apo_device_enabled(active_output_id: Option<&str>) -> Option<bool> {
-    let dev_id = active_output_id?.trim();
-    if dev_id.is_empty() {
-        return None;
-    }
-    let guid_suffix = dev_id
-        .rsplit('.')
-        .next()
-        .unwrap_or(dev_id)
-        .trim()
-        .to_ascii_lowercase();
-    if !guid_suffix.contains('{') {
-        return None;
-    }
+    let guid_suffix = endpoint_guid(active_output_id?)?.to_ascii_lowercase();
 
     use windows::core::{w, PWSTR};
     use windows::Win32::System::Registry::{
@@ -321,6 +321,7 @@ pub fn probe_eq_apo_dir_for_device(
             active_preset: None,
             active_device_apo_enabled: None,
             error: None,
+            ..Default::default()
         };
     }
 
@@ -328,6 +329,7 @@ pub fn probe_eq_apo_dir_for_device(
     let presets = collect_preset_files(config_dir);
     let raw = fs::read_to_string(&config_file).unwrap_or_default();
     let active_preset = extract_active_preset(&raw);
+    let (preamp_db, correction_written) = managed_levels(&raw, active_output_id);
     let active_device_apo_enabled = check_equalizer_apo_device_enabled(active_output_id);
 
     EqApoStatus {
@@ -337,6 +339,8 @@ pub fn probe_eq_apo_dir_for_device(
         presets,
         active_preset,
         active_device_apo_enabled,
+        preamp_db,
+        correction_written,
         error: if writable {
             None
         } else {
@@ -345,7 +349,30 @@ pub fn probe_eq_apo_dir_for_device(
                     .to_string(),
             )
         },
+        ..Default::default()
     }
+}
+
+/// Report the exact saved value to the graph instead of estimating it in JavaScript.
+/// Do not count the user's own Preamp directives or the contents of an Include.
+fn managed_levels(raw: &str, output: Option<&str>) -> (Option<f32>, bool) {
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let Ok(range) = managed_range(body) else { return (None, false) };
+    if range.is_empty() { return (None, false) }
+    let target = output.and_then(endpoint_guid);
+    let (mut selected, mut correction, mut db) = (true, false, 0.0_f32);
+    for line in body[range].lines() {
+        if let Some(id) = line.strip_prefix("Device: ") {
+            let is_target = target.is_some_and(|t| t.eq_ignore_ascii_case(id));
+            selected = id == "all" || is_target;
+            correction |= is_target;
+        } else if selected {
+            if let Some(value) = line.strip_prefix("Preamp: ").and_then(|s| s.strip_suffix(" dB")) {
+                db += value.parse::<f32>().unwrap_or(0.0);
+            }
+        }
+    }
+    (db.is_finite().then_some(db), correction)
 }
 
 /// The band exactly as it is written to `config.txt` (clamped and rounded), or `None` when it
@@ -480,20 +507,121 @@ pub fn compute_summed_auto_preamp_db(bands: &[EqBandConfig]) -> f32 {
     }
 }
 
+/// RBJ magnitude in bilinear-transform coordinates. Sampling log(tan(pi*f/fs))
+/// resolves high-Q resonances near Nyquist as well as those at low frequencies.
+struct Response {
+    center: f64,
+    a: f64,
+    q: f64,
+    shelf: i8,
+}
+
+impl Response {
+    fn new(b: &EqBandConfig) -> Self {
+        Self {
+            center: (PI * b.freq_hz as f64 / 48000.0).tan(),
+            a: 10.0_f64.powf(b.gain_db as f64 / 40.0),
+            q: b.q as f64,
+            shelf: match b.kind.as_str() {
+                "LSC" => -1,
+                "HSC" => 1,
+                _ => 0,
+            },
+        }
+    }
+
+    fn db(&self, t: f64) -> f64 {
+        let a = self.a;
+        // A high shelf is a low shelf with inverted frequency ratio.
+        let x = if self.shelf == 1 { self.center / t } else { t / self.center };
+        if x.is_infinite() {
+            return 0.0;
+        }
+        let x2 = x * x;
+        let d = (x / self.q).powi(2);
+        let power = if self.shelf == 0 {
+            let r = (1.0 - x2).powi(2);
+            (r + d * a * a) / (r + d / (a * a))
+        } else {
+            a * a * ((a - x2).powi(2) + a * d) / ((1.0 - a * x2).powi(2) + a * d)
+        };
+        10.0 * power.log10()
+    }
+}
+
+/// For validated, unrounded import bands (or their union with written manual
+/// bands). Never cap the result: an import below -48 dB must be rejected.
+pub fn correction_preamp_db(bands: &[EqBandConfig]) -> f32 {
+    let curves: Vec<_> = bands
+        .iter()
+        .filter(|b| b.enabled && b.gain_db != 0.0)
+        .map(Response::new)
+        .collect();
+    if curves.is_empty() {
+        return 0.0;
+    }
+    let sum = |t: f64| curves.iter().map(|c| c.db(t)).sum::<f64>();
+    let mut peak = sum(0.0).max(sum(f64::INFINITY));
+    let mut grid: Vec<_> = (-1792..=1792).map(|i| i as f64 / 128.0).collect();
+    for c in &curves {
+        let center = c.center.ln();
+        grid.push(center);
+        if c.shelf != 0 {
+            grid.push(center + c.shelf as f64 * c.a.ln() / 2.0);
+        }
+    }
+    grid.sort_unstable_by(f64::total_cmp);
+    grid.dedup();
+    let values: Vec<_> = grid.iter().map(|x| sum(x.exp())).collect();
+    // Refine every local maximum: the tallest sampled point need not be
+    // adjacent to the tallest true peak when narrow filters overlap.
+    for (i, v) in values.windows(3).enumerate() {
+        peak = peak.max(v[1]);
+        if v[1] <= v[0] || v[1] < v[2] || v[1] <= 0.0 || v[1] - v[0].min(v[2]) < 1e-10 {
+            continue;
+        }
+        let (mut lo, mut hi) = (grid[i], grid[i + 2]);
+        for _ in 0..16 {
+            let third = (hi - lo) / 3.0;
+            let left = sum((lo + third).exp());
+            let right = sum((hi - third).exp());
+            peak = peak.max(left).max(right);
+            if left < right {
+                lo += third;
+            } else {
+                hi -= third;
+            }
+        }
+    }
+    if peak <= 1e-8 {
+        0.0
+    } else {
+        -((peak + 0.1) as f32)
+    }
+}
+
+fn global_preamp_cents(bands: &[EqBandConfig], auto_preamp: bool) -> i32 {
+    if auto_preamp {
+        (compute_summed_auto_preamp_db(bands) * 100.0).floor() as i32
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
 pub fn render_parametric_eq_lines(bands: &[EqBandConfig], auto_preamp: bool) -> Vec<String> {
+    manual_lines(bands, global_preamp_cents(bands, auto_preamp))
+}
+
+fn manual_lines(bands: &[EqBandConfig], preamp_cents: i32) -> Vec<String> {
     let active: Vec<EqBandConfig> = bands.iter().filter_map(written_band).collect();
     if active.is_empty() {
         return Vec::new();
     }
 
     let mut lines = Vec::new();
-    if auto_preamp {
-        let preamp = compute_summed_auto_preamp_db(bands);
-        if preamp < -0.05 {
-            // Round towards more attenuation so the written value never under-compensates.
-            let preamp = (preamp * 100.0).floor() / 100.0;
-            lines.push(format!("Preamp: {:.2} dB", preamp));
-        }
+    if preamp_cents != 0 {
+        lines.push(format!("Preamp: {:.2} dB", preamp_cents as f64 / 100.0));
     }
     for b in active {
         lines.push(format!(
@@ -544,7 +672,7 @@ fn collect_preset_files(dir: &Path) -> Vec<String> {
 
 pub fn extract_active_preset(raw: &str) -> Option<String> {
     let mut inside = false;
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{feff}').lines() {
         let trimmed = line.trim();
         if trimmed == BEGIN_MARKER {
             inside = true;
@@ -565,63 +693,157 @@ pub fn extract_active_preset(raw: &str) -> Option<String> {
     None
 }
 
+fn checked_preset(preset: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(rel) = preset.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if rel.chars().any(|c| c.is_control() || matches!(c, '`' | ':' | ';' | '\u{2028}' | '\u{2029}'))
+        || rel.split(['/', '\\']).any(|part| {
+            part.is_empty() || part.trim() != part || part.ends_with('.')
+        })
+        || !rel.to_ascii_lowercase().ends_with(".txt")
+        || rel.eq_ignore_ascii_case("config.txt")
+    {
+        return Err("Invalid EQ preset path".into());
+    }
+    Ok(Some(rel))
+}
+
+// Keep offsets into the original UTF-8 string so editing a block never
+// normalizes unrelated whitespace, line endings, or a leading BOM.
+fn managed_range(body: &str) -> Result<std::ops::Range<usize>, String> {
+    let mut start = None;
+    let mut end = None;
+    let mut offset = 0;
+    let error = "Damaged or duplicate FlowMix EQ markers in config.txt";
+    for line in body.split_inclusive('\n') {
+        match line.trim() {
+            BEGIN_MARKER if start.is_none() => start = Some(offset),
+            END_MARKER if start.is_some() && end.is_none() => end = Some(offset + line.len()),
+            s if s.starts_with("# --- BEGIN FLOWMIX MANAGED EQ")
+                || s.starts_with("# --- END FLOWMIX MANAGED EQ") => return Err(error.into()),
+            _ => {}
+        }
+        offset += line.len();
+    }
+    match (start, end) {
+        (None, None) => Ok(offset..offset),
+        (Some(a), Some(b)) => Ok(a..b),
+        _ => Err(error.into()),
+    }
+}
+
+fn correction_lines(
+    correction: &HeadphoneCorrection,
+    active_output_id: Option<&str>,
+    bands: &[EqBandConfig],
+    auto_preamp: bool,
+    global_cents: i32,
+) -> Result<Vec<String>, String> {
+    let guid = active_output_id
+        .and_then(endpoint_guid)
+        .ok_or("Invalid AutoEq output GUID")?;
+    if !correction.is_valid() {
+        return Err("Invalid headphone correction".into());
+    }
+    let mut total = correction.preamp_db;
+    if auto_preamp {
+        let mut combined: Vec<_> = bands.iter().filter_map(written_band).collect();
+        combined.extend(correction.bands.iter().filter(|b| b.enabled).cloned());
+        total = total.min(correction_preamp_db(&combined));
+    }
+    // APO adds preamps. Only compensate attenuation actually written above.
+    // Treat f32 noise around an exact hundredth as that hundredth.
+    let cents = total.min(0.0) * 100.0;
+    let total_cents = if (cents - cents.round()).abs() < 0.0005 {
+        cents.round()
+    } else {
+        cents.floor()
+    };
+    let delta = total_cents as i32 - global_cents;
+    let mut lines = vec![format!("Device: {guid}"), "Channel: all".into()];
+    if delta != 0 {
+        lines.push(format!("Preamp: {:.2} dB", delta as f64 / 100.0));
+    }
+    for b in correction.bands.iter().filter(|b| b.enabled) {
+        if !matches!(b.kind.as_str(), "PK" | "LSC" | "HSC") {
+            return Err("Invalid AutoEq filter type".into());
+        }
+        lines.push(format!(
+            "Filter: ON {} Fc {} Hz Gain {:+} dB Q {}",
+            b.kind, b.freq_hz, b.gain_db, b.q
+        ));
+    }
+    lines.push("Device: all".into());
+    lines.push("Channel: all".into());
+    Ok(lines)
+}
+
+fn updated_config(
+    existing: &str,
+    preset_rel: Option<&str>,
+    bands: &[EqBandConfig],
+    auto_preamp: bool,
+    active_output_id: Option<&str>,
+    correction: Option<&HeadphoneCorrection>,
+) -> Result<String, String> {
+    let body = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let range = managed_range(body)?;
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let preset = checked_preset(preset_rel)?;
+    let global = global_preamp_cents(bands, auto_preamp);
+    let manual = manual_lines(bands, global);
+    let mut lines = Vec::new();
+    if preset.is_some() || !manual.is_empty() {
+        lines.push("Device: all".into());
+        lines.push("Channel: all".into());
+        if let Some(rel) = preset {
+            lines.push(format!("Include: {rel}"));
+            if !manual.is_empty() {
+                lines.push("Device: all".into());
+                lines.push("Channel: all".into());
+            }
+        }
+        lines.extend(manual);
+    }
+    if let Some(c) = correction.filter(|c| c.enabled) {
+        lines.extend(correction_lines(c, active_output_id, bands, auto_preamp, global)?);
+    }
+    let mut result = existing[..existing.len() - body.len() + range.start].to_owned();
+    let added_eol = body[range.clone()].lines().nth(1) == Some(ADDED_EOL);
+    if !lines.is_empty() {
+        let needs_eol = range.start > 0 && !result.ends_with('\n');
+        if needs_eol {
+            result.push_str(newline);
+        }
+        if needs_eol || added_eol {
+            lines.insert(0, ADDED_EOL.to_owned());
+        }
+        result.push_str(BEGIN_MARKER);
+        result.push_str(newline);
+        result.push_str(&lines.join(newline));
+        result.push_str(newline);
+        result.push_str(END_MARKER);
+        result.push_str(newline);
+    } else if added_eol && range.end == body.len() && result.ends_with('\n') {
+        result.pop();
+        if result.ends_with('\r') {
+            result.pop();
+        }
+    }
+    result.push_str(&body[range.end..]);
+    Ok(result)
+}
+
+#[cfg(test)]
 pub fn update_eq_apo_block_with_eq(
     existing: &str,
     preset_rel: Option<&str>,
     bands: &[EqBandConfig],
     auto_preamp: bool,
 ) -> String {
-    let mut kept_lines: Vec<String> = Vec::new();
-    let mut skipping = false;
-    for line in existing.lines() {
-        let t = line.trim();
-        if t == BEGIN_MARKER {
-            skipping = true;
-            continue;
-        }
-        if t == END_MARKER {
-            skipping = false;
-            continue;
-        }
-        if !skipping {
-            kept_lines.push(line.to_string());
-        }
-    }
-
-    while kept_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-        kept_lines.pop();
-    }
-
-    let clean_preset = preset_rel.map(str::trim).filter(|s| !s.is_empty());
-    let param_lines = render_parametric_eq_lines(bands, auto_preamp);
-
-    if clean_preset.is_some() || !param_lines.is_empty() {
-        if !kept_lines.is_empty() {
-            kept_lines.push(String::new());
-        }
-        kept_lines.push(BEGIN_MARKER.to_string());
-        // Reset any `Device:` / `Channel:` selector left by the user's own lines above (or by an
-        // included preset), otherwise FlowMix's EQ would silently apply to one device/channel only.
-        kept_lines.push("Device: all".to_string());
-        kept_lines.push("Channel: all".to_string());
-        if let Some(preset) = clean_preset {
-            kept_lines.push(format!("Include: {preset}"));
-            if !param_lines.is_empty() {
-                kept_lines.push("Device: all".to_string());
-                kept_lines.push("Channel: all".to_string());
-            }
-        }
-        for l in param_lines {
-            kept_lines.push(l);
-        }
-        kept_lines.push(END_MARKER.to_string());
-    }
-
-    let mut result = kept_lines.join("\n");
-    if !result.is_empty() && !result.ends_with('\n') {
-        result.push('\n');
-    }
-    result
+    updated_config(existing, preset_rel, bands, auto_preamp, None, None)
+        .unwrap_or_else(|_| existing.to_owned())
 }
 
 #[cfg(test)]
@@ -637,6 +859,7 @@ pub fn apply_eq_apo_preset_in_dir(
     apply_eq_apo_profile_in_dir(config_dir, preset_rel, &[], true, None)
 }
 
+#[cfg(test)]
 pub fn apply_eq_apo_profile_in_dir(
     config_dir: &Path,
     preset_rel: Option<&str>,
@@ -644,26 +867,135 @@ pub fn apply_eq_apo_profile_in_dir(
     auto_preamp: bool,
     active_output_id: Option<&str>,
 ) -> Result<EqApoStatus, String> {
+    apply_in_dir(config_dir, preset_rel, bands, auto_preamp, active_output_id, None)
+}
+
+fn apply_in_dir(
+    config_dir: &Path,
+    preset_rel: Option<&str>,
+    bands: &[EqBandConfig],
+    auto_preamp: bool,
+    active_output_id: Option<&str>,
+    correction: Option<&HeadphoneCorrection>,
+) -> Result<EqApoStatus, String> {
+    let (existing, next) = proposed_config(config_dir, preset_rel, bands, auto_preamp, active_output_id, correction)?;
+    if next != existing {
+        write_config_atomically(&config_dir.join("config.txt"), &next)?;
+    }
+    Ok(probe_eq_apo_dir_for_device(config_dir, active_output_id))
+}
+
+fn proposed_config(
+    config_dir: &Path,
+    preset_rel: Option<&str>,
+    bands: &[EqBandConfig],
+    auto_preamp: bool,
+    active_output_id: Option<&str>,
+    correction: Option<&HeadphoneCorrection>,
+) -> Result<(String, String), String> {
     let config_file = config_dir.join("config.txt");
-    if !config_file.exists() {
+    if !config_file.is_file() {
         return Err("Equalizer APO config.txt not found".to_string());
     }
-    if let Some(rel) = preset_rel.map(str::trim).filter(|s| !s.is_empty()) {
-        if rel.contains("..") {
-            return Err("Invalid EQ preset path".to_string());
-        }
-        let target = config_dir.join(rel);
-        if !target.exists() {
-            return Err(format!("Preset '{rel}' not found"));
+    if let Some(rel) = checked_preset(preset_rel)? {
+        let root = config_dir.canonicalize().map_err(|e| e.to_string())?;
+        let target = config_dir.join(rel).canonicalize()
+            .map_err(|e| format!("Cannot open EQ preset '{rel}': {e}"))?;
+        if !target.is_file() || !target.starts_with(root)
+            || target == config_file.canonicalize().map_err(|e| e.to_string())?
+        {
+            return Err("Invalid EQ preset path".into());
         }
     }
     let existing = fs::read_to_string(&config_file)
         .map_err(|e| format!("Failed to read config.txt: {e}"))?;
-    let next = update_eq_apo_block_with_eq(&existing, preset_rel, bands, auto_preamp);
-    if next != existing {
-        write_config_atomically(&config_file, &next)?;
+    let next = updated_config(&existing, preset_rel, bands, auto_preamp, active_output_id, correction)?;
+    Ok((existing, next))
+}
+
+// Commit the new EQ block before committing settings. On any failure restore exactly
+// the previous file, but only if it still contains our write (do not overwrite a concurrent edit).
+fn commit_eq_file<T>(
+    existing: &str,
+    next: &str,
+    mut read: impl FnMut() -> Result<String, String>,
+    mut write: impl FnMut(&str) -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    if read()? != existing { return Err("Equalizer APO config changed; retry".into()); }
+    let changed = next != existing;
+    let result = (|| {
+        if changed { write(next)?; }
+        if read()? != next { return Err("Equalizer APO write could not be verified".into()); }
+        commit()
+    })();
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if changed => {
+            let rollback = (|| {
+                let actual = read()?;
+                if actual == existing { return Ok(()); }
+                if actual != next {
+                    return Err("config.txt changed outside this operation; it was not overwritten".to_string());
+                }
+                write(existing)?;
+                if read()? != existing { return Err("could not verify restored config.txt".into()); }
+                Ok(())
+            })();
+            match rollback {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!("{error}; Equalizer APO rollback not confirmed: {rollback}")),
+            }
+        }
+        Err(error) => Err(error),
     }
-    Ok(probe_eq_apo_dir_for_device(config_dir, active_output_id))
+}
+
+/// Explicit per-device correction edits are a transaction. No in-place write is allowed:
+/// on a failure the old audible correction and old saved settings remain the default.
+pub(crate) struct CorrectionTransaction<'a> {
+    pub generation: u64,
+    pub config_dir: &'a Path,
+    pub preset_rel: Option<&'a str>,
+    pub bands: &'a [EqBandConfig],
+    pub auto_preamp: bool,
+    pub active_output_id: Option<&'a str>,
+    pub correction: Option<&'a HeadphoneCorrection>,
+    pub require_attached: bool,
+}
+
+pub(crate) fn apply_correction_transaction(
+    request: CorrectionTransaction<'_>,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<EqApoStatus, String> {
+    let CorrectionTransaction { generation, config_dir, preset_rel, bands, auto_preamp,
+        active_output_id, correction, require_attached } = request;
+    let _guard = EQ_WRITE_LOCK.lock();
+    if generation != EQ_WRITE_REQUESTED.load(Ordering::Acquire) {
+        return Err("Equalizer APO update superseded; retry".into());
+    }
+    let file = config_dir.join("config.txt");
+    if require_attached && check_equalizer_apo_device_enabled(active_output_id) == Some(false) {
+        return Err("Equalizer APO is not attached to this output".into());
+    }
+    let (existing, next) = proposed_config(config_dir, preset_rel, bands, auto_preamp, active_output_id, correction)?;
+    commit_eq_file(
+        &existing, &next,
+        || fs::read_to_string(&file).map_err(|e| format!("Cannot read config.txt: {e}")),
+        |data| write_config_with_policy(&file, data, false),
+        || {
+            let status = probe_eq_apo_dir_for_device(config_dir, active_output_id);
+            if let Some(error) = &status.error { return Err(error.clone()); }
+            if !status.installed || status.correction_written != correction.is_some() {
+                return Err("Equalizer APO correction write was not confirmed".into());
+            }
+            if require_attached && status.active_device_apo_enabled == Some(false) {
+                return Err("Equalizer APO is not attached to this output".into());
+            }
+            save_settings()?;
+            Ok(status)
+        },
+    )
 }
 
 /// Equalizer APO reloads `config.txt` as soon as it changes; a truncate-then-write would let it
@@ -672,6 +1004,10 @@ pub fn apply_eq_apo_profile_in_dir(
 /// write access to `config.txt` only). Falls back to an in-place write when the folder itself is
 /// not writable.
 fn write_config_atomically(config_file: &Path, contents: &str) -> Result<(), String> {
+    write_config_with_policy(config_file, contents, true)
+}
+
+fn write_config_with_policy(config_file: &Path, contents: &str, allow_in_place: bool) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::{
         MoveFileExW, ReplaceFileW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -711,8 +1047,11 @@ fn write_config_atomically(config_file: &Path, contents: &str) -> Result<(), Str
         if moved.is_ok() {
             return Ok(());
         }
-        tracing::warn!("EQ: atomic replace of config.txt failed ({replaced:?}); writing in place");
-        let _ = fs::remove_file(&tmp);
+        tracing::warn!("EQ: atomic replace of config.txt failed ({replaced:?})");
+    }
+    let _ = fs::remove_file(&tmp);
+    if !allow_in_place {
+        return Err("Cannot atomically replace Equalizer APO config.txt; settings not committed".into());
     }
 
     // In-place fallback: overwrite without truncating first (the file is never empty), then trim.
@@ -751,18 +1090,172 @@ pub fn apply_profile_if_latest(
     bands: &[EqBandConfig],
     auto_preamp: bool,
     active_output_id: Option<&str>,
+    correction: Option<&HeadphoneCorrection>,
 ) -> Result<Option<EqApoStatus>, String> {
     let _guard = EQ_WRITE_LOCK.lock();
     if generation < EQ_WRITE_REQUESTED.load(Ordering::Acquire) {
         return Ok(None);
     }
-    apply_eq_apo_profile_in_dir(config_dir, preset_rel, bands, auto_preamp, active_output_id)
+    apply_in_dir(config_dir, preset_rel, bands, auto_preamp, active_output_id, correction)
         .map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GUID_A: &str = "{12345678-90AB-cdef-1234-567890abcdef}";
+    const GUID_B: &str = "{87654321-4321-4321-4321-0987654321ab}";
+
+    fn band(kind: &str, freq_hz: f32, gain_db: f32, q: f32) -> EqBandConfig {
+        EqBandConfig { kind: kind.into(), freq_hz, gain_db, q, enabled: true }
+    }
+
+    fn correction() -> HeadphoneCorrection {
+        HeadphoneCorrection {
+            model: "Test headphones".into(),
+            source: "AutoEq".into(),
+            preamp_db: -5.25,
+            bands: vec![band("PK", 1000.0, -4.0, 1.0)],
+            enabled: true,
+        }
+    }
+
+    fn preamps(text: &str) -> Vec<i32> {
+        text.lines().filter_map(|l| {
+            let db = l.strip_prefix("Preamp: ")?.strip_suffix(" dB")?;
+            Some((db.parse::<f64>().unwrap() * 100.0).round() as i32)
+        }).collect()
+    }
+
+    #[test]
+    fn only_braced_guids_and_render_endpoints_are_accepted() {
+        assert_eq!(endpoint_guid(GUID_A), Some(GUID_A));
+        assert_eq!(endpoint_guid(&format!("{{0.0.0.00000000}}.{GUID_A}")), Some(GUID_A));
+        for bad in ["", &GUID_A[1..37], &format!(" {GUID_A}"), &format!("{GUID_A}\n"),
+            &format!("{{0.0.1.00000000}}.{GUID_A}"), &format!("foo.{GUID_A}"),
+            &format!("{GUID_A}; all"), &GUID_A.replace('-', "0"), &GUID_A.replace('A', "G")] {
+            assert_eq!(endpoint_guid(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn correction_moves_between_outputs_and_leaves_global_rules_unchanged() {
+        let mut c = correction();
+        let manual = [band("PK", 1000.0, 4.0, 1.0)];
+        let base = "\u{feff}Channel: L  \r\n\r\n";
+        let preset = Some("presets/music.txt");
+        let global = updated_config(base, preset, &manual, true, None, None).unwrap();
+        let id = format!("{{0.0.0.00000000}}.{GUID_A}");
+        let a = updated_config(base, preset, &manual, true, Some(&id), Some(&c)).unwrap();
+        assert!(a.starts_with(global.split(END_MARKER).next().unwrap()));
+        assert!(a.contains(&format!("Device: {GUID_A}\r\nChannel: all\r\n")));
+        assert!(a.ends_with(&format!("Device: all\r\nChannel: all\r\n{END_MARKER}\r\n")));
+        assert!(!a.replace("\r\n", "").contains('\n'));
+        assert_eq!(preamps(&a).iter().sum::<i32>(), -525);
+        assert_eq!(managed_levels(&a, Some(&id)), (Some(-5.25), true));
+        assert_eq!(managed_levels(&a, Some(GUID_B)), managed_levels(&global, Some(GUID_B)));
+        assert_eq!(managed_levels("Preamp: -6 dB\n", Some(&id)), (None, false));
+        let b = updated_config(&a, preset, &manual, true, Some(GUID_B), Some(&c)).unwrap();
+        assert_eq!(b, a.replace(GUID_A, GUID_B));
+        assert_eq!(b, updated_config(&b, preset, &manual, true, Some(GUID_B), Some(&c)).unwrap());
+        c.enabled = false;
+        assert_eq!(updated_config(&b, preset, &manual, true, None, Some(&c)).unwrap(), global);
+        assert_eq!(updated_config(&b, None, &[], true, None, None).unwrap(), base);
+    }
+
+    #[test]
+    fn correction_only_preserves_raw_shelves_q_and_all_32_filters() {
+        let mut c = correction();
+        c.preamp_db = -48.0;
+        c.bands = vec![band("LSC", 10.0, 24.0, 0.1), band("HSC", 22000.0, -24.0, 20.0)];
+        c.bands.extend(vec![band("PK", 1234.567, 0.012, 0.7041); 30]);
+        let out = updated_config("", None, &[], false, Some(GUID_A), Some(&c)).unwrap();
+        assert!(out.starts_with(&format!("{BEGIN_MARKER}\nDevice: {GUID_A}\nChannel: all\n")));
+        assert!(out.contains("LSC Fc 10 Hz Gain +24 dB Q 0.1"));
+        assert!(out.contains("HSC Fc 22000 Hz Gain -24 dB Q 20"));
+        assert_eq!(out.matches("PK Fc 1234.567 Hz Gain +0.012 dB Q 0.7041").count(), 30);
+        assert_eq!(preamps(&out), [-4800]);
+        assert_eq!(updated_config(&out, None, &[], false, None, None).unwrap(), "");
+    }
+
+    #[test]
+    fn correction_delta_compensates_only_written_global_attenuation() {
+        let mut c = correction();
+        c.preamp_db = -1.23;
+        c.bands = vec![band("PK", 1000.0, -15.0, 1.0)];
+        let manual = [band("PK", 1000.4, 20.0, 1.001)]; // written as 1000 / +15 / Q 1
+        let render = |c: &HeadphoneCorrection, auto| {
+            preamps(&updated_config("", None, &manual, auto, Some(GUID_A), Some(c)).unwrap())
+        };
+        let gains = render(&c, true);
+        assert!(gains[0] < 0 && gains[1] > 0);
+        assert_eq!(gains.iter().sum::<i32>(), -123);
+        c.bands = vec![band("PK", 1000.0, 24.0, 20.0); 2];
+        assert_eq!(render(&c, false), [-123]);
+        assert_eq!(render(&c, true).iter().sum::<i32>(), -6310);
+    }
+
+    #[test]
+    fn imported_peaks_and_shelf_resonances_are_not_clamped() {
+        let narrow = band("PK", 21987.125, 24.0, 20.0);
+        assert!((correction_preamp_db(&[narrow.clone(), narrow]) + 48.1).abs() < 0.001);
+        let pair = [band("PK", 21990.0, 24.0, 20.0), band("PK", 22000.0, 24.0, 20.0)];
+        assert!((correction_preamp_db(&pair) + 46.80615).abs() < 0.001);
+        for b in [band("LSC", 10.0, 8.0, 0.7), band("HSC", 22000.0, 8.0, 0.7)] {
+            assert!((correction_preamp_db(&[b]) + 8.1).abs() < 0.001);
+        }
+        for b in [band("LSC", 33.0, 12.0, 20.0), band("HSC", 21999.0, 12.0, 20.0)] {
+            let pre = correction_preamp_db(std::slice::from_ref(&b));
+            assert!(pre < -30.0);
+            let response = Response::new(&b);
+            for f in [10.0, 23.4, 1000.0, 21990.0, 22555.0, 23999.0] {
+                let reference = eval_band_db_at(&b, f, 48000.0);
+                assert!((response.db((PI * f / 48000.0).tan()) - reference).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn editing_preserves_user_bytes_and_marker_position() {
+        for base in ["\u{feff}", "\u{feff}# user", "a\r\nb  ", "line\n \n\n"] {
+            let once = update_eq_apo_block(base, Some("x.txt"));
+            assert_eq!(extract_active_preset(&once).as_deref(), Some("x.txt"));
+            assert_eq!(update_eq_apo_block(&once, Some("x.txt")), once);
+            assert_eq!(update_eq_apo_block(&once, None), base);
+        }
+        let base = format!("\u{feff}{BEGIN_MARKER}\r\n{END_MARKER}\r\n# user\n  ");
+        let out = update_eq_apo_block(&base, Some("x.txt"));
+        assert!(out.ends_with("\r\n# user\n  "));
+        assert_eq!(update_eq_apo_block(&out, None), "\u{feff}# user\n  ");
+    }
+
+    #[test]
+    fn damaged_markers_invalid_guid_and_unsafe_includes_never_write() {
+        let tmp = std::env::temp_dir().join(format!("flowmix-eq-invalid-{}", std::process::id()));
+        fs::create_dir(&tmp).unwrap();
+        let cfg = tmp.join("config.txt");
+        let pair = format!("{BEGIN_MARKER}\n{END_MARKER}\n");
+        for raw in [format!("{BEGIN_MARKER}\nuser"), END_MARKER.to_owned(),
+            format!("{BEGIN_MARKER}\n{pair}"), pair.repeat(2), format!("{END_MARKER}\n{pair}")] {
+            fs::write(&cfg, &raw).unwrap();
+            assert!(apply_in_dir(&tmp, None, &[], true, None, None).is_err());
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), raw);
+        }
+        fs::write(&cfg, &pair).unwrap();
+        for id in [None, Some("all"), Some("bad\nDevice: all")] {
+            assert!(apply_in_dir(&tmp, None, &[], true, id, Some(&correction())).is_err());
+        }
+        let mut bad = correction();
+        bad.bands[0].kind = "PK\nDevice: all".into();
+        assert!(apply_in_dir(&tmp, None, &[], true, Some(GUID_A), Some(&bad)).is_err());
+        for rel in ["../a.txt", "..\\a.txt", "C:\\a.txt", "\\a.txt", "config.txt",
+            "a\r\nDevice: all\nx.txt", "`deviceName`.txt", "a.txt:stream.txt", "a\0.txt"] {
+            assert!(checked_preset(Some(rel)).is_err(), "{rel:?}");
+        }
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), pair);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn eq_apo_block_updates_and_removes_cleanly_preserving_user_rules() {
@@ -886,6 +1379,43 @@ mod tests {
     }
 
     #[test]
+    fn correction_transaction_rolls_back_after_failed_settings_save_or_apowrite() {
+        use std::cell::{Cell, RefCell};
+        let raw = "# user rule\nold managed correction\n";
+        let next = "# user rule\nnew managed correction\n";
+        let body = RefCell::new(raw.to_owned());
+        let saved = Cell::new(false);
+        let read = || Ok(body.borrow().clone());
+        let write = |data: &str| { *body.borrow_mut() = data.to_owned(); Ok(()) };
+        let res = commit_eq_file(raw, next, read, write, || {
+            Err::<(), _>("settings write failed".into())
+        });
+        assert!(res.is_err());
+        assert_eq!(&*body.borrow(), raw);
+        let res = commit_eq_file(raw, next, read, |_| Err("APO write denied".into()), || {
+            saved.set(true); Ok(())
+        });
+        assert!(res.is_err());
+        assert!(!saved.get());
+        assert_eq!(&*body.borrow(), raw);
+        commit_eq_file(raw, next, read, write, || { saved.set(true); Ok(()) }).unwrap();
+        assert_eq!(&*body.borrow(), next);
+        assert!(saved.get());
+    }
+
+    #[test]
+    fn correction_transaction_does_not_overwrite_an_external_edit() {
+        use std::cell::RefCell;
+        let body = RefCell::new("old".to_owned());
+        let err = commit_eq_file("old", "new", || Ok(body.borrow().clone()),
+            |data| { *body.borrow_mut() = data.to_owned(); Ok(()) },
+            || { *body.borrow_mut() = "user changed".into(); Err::<(), _>("save failed".into()) }
+        ).unwrap_err();
+        assert!(err.contains("rollback not confirmed"));
+        assert_eq!(&*body.borrow(), "user changed");
+    }
+
+    #[test]
     fn atomic_write_replaces_content_and_leaves_no_temp_file() {
         let tmp = std::env::temp_dir().join(format!(
             "flowmix-eq-atomic-{}",
@@ -916,12 +1446,16 @@ mod tests {
         fs::write(tmp.join("config.txt"), "").unwrap();
         let old = next_write_generation();
         let new = next_write_generation();
-        assert!(apply_profile_if_latest(old, &tmp, None, &[], true, None)
+        let c = correction();
+        assert!(apply_profile_if_latest(old, &tmp, None, &[], true, None, Some(&c))
             .unwrap()
             .is_none());
-        assert!(apply_profile_if_latest(new, &tmp, None, &[], true, None)
+        assert!(apply_profile_if_latest(new, &tmp, None, &[], true, Some(GUID_A), Some(&c))
             .unwrap()
             .is_some());
+        assert!(apply_profile_if_latest(old, &tmp, None, &[], true, None, None)
+            .unwrap().is_none());
+        assert!(fs::read_to_string(tmp.join("config.txt")).unwrap().contains(GUID_A));
         let _ = fs::remove_dir_all(tmp);
     }
 

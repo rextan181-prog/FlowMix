@@ -1,10 +1,9 @@
 name: Release
 
-# Push a tag like v2.2.0 to build the installer on GitHub's servers from that exact commit,
-# attach a build-provenance attestation and publish it as a GitHub Release.
+# Only official, stable vMAJOR.MINOR.PATCH tags may publish Latest.
 on:
   push:
-    tags: ["v*"]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: write
@@ -13,17 +12,22 @@ permissions:
 
 jobs:
   release:
+    if: github.repository == 'rextan181-prog/FlowMix' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Tag must match the app version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate stable tag, all source versions and updater trust anchor
+        id: source
         shell: pwsh
         run: |
-          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} does not match tauri.conf.json version $version"
-          }
+          python -B tools/check_release.py $env:GITHUB_REF_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "name=FlowMix_$($env:GITHUB_REF_NAME.Substring(1))_x64-setup.exe" >> $env:GITHUB_OUTPUT
 
       - uses: actions/setup-node@v4
         with:
@@ -37,66 +41,44 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
-      - name: Updater signing key must be set
-        shell: pwsh
-        env:
-          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          if (-not $env:KEY) { throw "Add the TAURI_SIGNING_PRIVATE_KEY secret: without it FlowMix cannot verify updates" }
-
-      # tauri.release.conf.json turns on the signed updater artifacts (setup.exe + .sig). Local
-      # builds skip it, so they need no private key.
       - name: Build installer
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run tauri build -- --config src-tauri/tauri.release.conf.json
 
-      - name: Collect installer and SHA-256
-        id: collect
+      - name: Stage exact artifacts, generate latest.json and verify signed installer
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out | Out-Null
-          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          Copy-Item $exe.FullName out/
-          $hash = (Get-FileHash "out/$($exe.Name)" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $($exe.Name)" | Out-File -Encoding ascii out/SHA256SUMS.txt
-
-          # latest.json is what installed copies of FlowMix read to find this release.
-          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $signature = (Get-Content "$($exe.FullName).sig" -Raw).Trim()
-          [ordered]@{
-            version   = $version
-            notes     = "https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
-            pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            platforms = [ordered]@{
-              "windows-x86_64" = [ordered]@{
-                signature = $signature
-                url       = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/$($exe.Name)"
-              }
-            }
-          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM out/latest.json
-          "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
-          "sha=$hash" >> $env:GITHUB_OUTPUT
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign-2.0.1-win64.zip'
+          # check_release.py verifies the official archive digest before extracting/running the verifier.
+          Invoke-WebRequest 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip' -OutFile $zip
+          python -B tools/check_release.py $env:GITHUB_REF_NAME --stage-from src-tauri/target/release/bundle/nsis --assets "$env:RUNNER_TEMP/flowmix-release-assets" --minisign-zip $zip
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: out/${{ steps.collect.outputs.name }}
+          subject-path: ${{ runner.temp }}/flowmix-release-assets/${{ steps.source.outputs.name }}
 
-      - name: Publish release
+      - name: Publish verified release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          INSTALLER: ${{ steps.source.outputs.name }}
         run: |
-          $notes = @"
-          Установщик собран GitHub Actions из коммита ${{ github.sha }}.
-
-          **SHA-256:** ``${{ steps.collect.outputs.sha }}``
-
-          Проверить, что файл собран из этого репозитория:
-          ``````powershell
-          gh attestation verify .\${{ steps.collect.outputs.name }} --repo ${{ github.repository }}
-          ``````
-          "@
-          gh release create "${{ github.ref_name }}" out/* --title "FlowMix ${{ github.ref_name }}" --notes $notes
+          $tag = $env:GITHUB_REF_NAME
+          $out = Join-Path $env:RUNNER_TEMP 'flowmix-release-assets'
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign-2.0.1-win64.zip'
+          python -B tools/check_release.py $tag --assets $out --minisign-zip $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $assets = @("$out/$env:INSTALLER", "$out/$env:INSTALLER.sig", "$out/latest.json", "$out/SHA256SUMS.txt")
+          $sha = ((Get-Content -LiteralPath "$out/SHA256SUMS.txt" -Raw) -split '  ')[0]
+          $releaseNotes = "docs/releases/$($tag.Substring(1)).md"
+          $intro = if (Test-Path -LiteralPath $releaseNotes -PathType Leaf) {
+            Get-Content -LiteralPath $releaseNotes -Raw -Encoding utf8
+          } else { "Built by GitHub Actions from commit $env:GITHUB_SHA." }
+          $body = @($intro, '', ('**SHA-256:** `{0}`' -f $sha), '', '```powershell',
+            ('gh attestation verify .\{0} --repo {1}' -f $env:INSTALLER,$env:GITHUB_REPOSITORY), '```') -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'flowmix-release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $body -Encoding utf8NoBOM
+          gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --title "FlowMix $tag" --notes-file $notesFile
