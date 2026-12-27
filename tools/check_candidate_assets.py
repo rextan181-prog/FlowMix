@@ -1,5 +1,6 @@
 """Stage/verify manual candidate assets; never a stable updater release."""
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -9,11 +10,15 @@ from pathlib import Path
 
 import check_release as stable
 
-SCHEMA = "flowmix.manual-prerelease.v2"
+SCHEMA = "flowmix.manual-prerelease.v3"
 MANIFEST = "CANDIDATE.json"
 CHECKSUMS = "CANDIDATE-SHA256SUMS.txt"
 FEATURES = ["tauri/custom-protocol", "recovery-v2-native", "local-control-v1", "midi-surface-v2"]
 CLI_NAME = "flowmixctl.exe"
+# Locked tauri-utils 2.11.1 platform.rs documents build-time bundle type patching.
+# NSIS packaging temporarily changes this unique marker then restores the raw executable.
+TAURI_RAW_MARKER = b"__TAURI_BUNDLE_TYPE_VAR_UNK"
+TAURI_NSIS_MARKER = b"__TAURI_BUNDLE_TYPE_VAR_NSS"
 CLI_SIDECAR = "binaries/flowmixctl"
 CLI_TRIPLE_FILE = "flowmixctl-x86_64-pc-windows-msvc.exe"
 OVERLAY = {"bundle": {"createUpdaterArtifacts": False, "externalBin": [CLI_SIDECAR]}}
@@ -105,9 +110,22 @@ def nsis_contract(root, script, app, cli, version):
     return stable.digest(script)
 
 
-def receipt(tag, commit, installer, app_sha, cli_sha, cli_bytes, nsis_sha):
-    for value in (app_sha, cli_sha, nsis_sha):
+def expected_nsis_app(app):
+    """Predict the installed NSIS application digest from the locked bundler's
+    single documented metadata replacement; never write or patch the executable.
+    Missing/duplicated marker is an unsupported bundler state, not a bypass.
+    Actual installer execution and digest comparison remain mandatory.
+    """
+    raw = app.read_bytes()
+    stable.require(raw.count(TAURI_RAW_MARKER) == 1, "expected exactly one raw Tauri bundle type marker")
+    patched = raw.replace(TAURI_RAW_MARKER, TAURI_NSIS_MARKER, 1)
+    return hashlib.sha256(raw).hexdigest(), hashlib.sha256(patched).hexdigest(), len(raw)
+
+
+def receipt(tag, commit, installer, app_sha, compiled_sha, app_bytes, cli_sha, cli_bytes, nsis_sha):
+    for value in (app_sha, compiled_sha, cli_sha, nsis_sha):
         stable.require(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value), "invalid candidate digest")
+    stable.require(type(app_bytes) is int and app_bytes > 0 and app_sha != compiled_sha, "invalid application size or NSIS patched digest")
     stable.require(type(cli_bytes) is int and cli_bytes > 0, "invalid CLI size")
     return {
         "schema": SCHEMA,
@@ -117,7 +135,9 @@ def receipt(tag, commit, installer, app_sha, cli_sha, cli_bytes, nsis_sha):
         "updater_artifacts": False,
         "features": FEATURES,
         "installer": {"file": installer.name, "sha256": stable.digest(installer), "bytes": installer.stat().st_size},
-        "application": {"file": "flowmix.exe", "file_version": tag[1:], "sha256": app_sha},
+        "application": {"file": "flowmix.exe", "file_version": tag[1:], "sha256": app_sha,
+                        "compiled_sha256": compiled_sha, "bytes": app_bytes,
+                        "expected_nsis_marker_patch": "UNK->NSS"},
         "cli": {"file": CLI_NAME, "sha256": cli_sha, "bytes": cli_bytes, "bundled": True},
         "nsis_recipe_sha256": nsis_sha,
     }
@@ -132,11 +152,12 @@ def stage(tag, commit, source, output, app_exe, app_version, cli_exe, root, nsis
     stable.require(cli_exe.name == CLI_NAME, "expected built flowmixctl.exe")
     pe_header(cli_exe, x64=True)
     script_sha = nsis_contract(root, nsis_script, app_exe, cli_exe, version)
-    app_sha, cli_sha = stable.digest(app_exe), stable.digest(cli_exe)
+    compiled_sha, app_sha, app_bytes = expected_nsis_app(app_exe)
+    cli_sha = stable.digest(cli_exe)
     output.mkdir()  # fresh directory only
     installer = output / name
     shutil.copyfile(source / name, installer)
-    doc = receipt(tag, commit, installer, app_sha, cli_sha, cli_exe.stat().st_size, script_sha)
+    doc = receipt(tag, commit, installer, app_sha, compiled_sha, app_bytes, cli_sha, cli_exe.stat().st_size, script_sha)
     (output / MANIFEST).write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (output / CHECKSUMS).write_text(f"{doc['installer']['sha256']}  {name}\n", encoding="ascii")
 
@@ -150,7 +171,7 @@ def verify(tag, commit, assets):
     stable.require(isinstance(doc, dict) and isinstance(doc.get("application"), dict) and
                    isinstance(doc.get("cli"), dict), "candidate receipt differs from expected tag, commit or assets")
     app, cli = doc["application"], doc["cli"]
-    expected = receipt(tag, commit, installer, app.get("sha256"), cli.get("sha256"),
+    expected = receipt(tag, commit, installer, app.get("sha256"), app.get("compiled_sha256"), app.get("bytes"), cli.get("sha256"),
                        cli.get("bytes"), doc.get("nsis_recipe_sha256"))
     stable.require(doc == expected and doc["updater_artifacts"] is False and
                    cli["bundled"] is True and type(doc["installer"]["bytes"]) is int,
@@ -167,7 +188,7 @@ def main():
     p.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     p.add_argument("--assets", type=Path, required=True)
     p.add_argument("--stage-from", type=Path, help="fresh NSIS bundle directory, without updater files")
-    p.add_argument("--app-exe", type=Path, help="actual bundled application executable")
+    p.add_argument("--app-exe", type=Path, help="raw compiled application executable (before/after temporary NSIS marker patch)")
     p.add_argument("--app-version", help="application FileVersion/ProductVersion verified by caller")
     p.add_argument("--cli-exe", type=Path, help="exact built CLI executable")
     p.add_argument("--nsis-script", type=Path, help="generated Tauri NSIS installer recipe")

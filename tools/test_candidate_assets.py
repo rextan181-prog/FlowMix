@@ -1,4 +1,5 @@
 """Synthetic packaging-contract tests. Never download, sign or run an installer."""
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -34,7 +35,7 @@ class CandidateAssetTests(unittest.TestCase):
         (self.source / INSTALLER).write_bytes(pe_bytes(b"installer", x64=False))
         self.app = self.root / "flowmix.exe"
         self.cli = self.root / candidate.CLI_NAME
-        self.app.write_bytes(pe_bytes(b"app"))
+        self.app.write_bytes(pe_bytes(b"app" + candidate.TAURI_RAW_MARKER))
         self.cli.write_bytes(pe_bytes(b"cli"))
         (self.root / "src-tauri").mkdir()
         (self.root / "tools").mkdir()
@@ -63,10 +64,30 @@ class CandidateAssetTests(unittest.TestCase):
         self.assertNotIn("platforms", doc)
         self.assertEqual({p.name for p in self.assets.iterdir()}, {INSTALLER, candidate.MANIFEST, candidate.CHECKSUMS})
         self.assertEqual(doc["installer"]["sha256"], candidate.stable.digest(self.source / INSTALLER))
-        self.assertEqual(doc["application"]["sha256"], candidate.stable.digest(self.app))
+        self.assertEqual(doc["application"]["compiled_sha256"], candidate.stable.digest(self.app))
+        expected = self.app.read_bytes().replace(candidate.TAURI_RAW_MARKER, candidate.TAURI_NSIS_MARKER)
+        self.assertEqual(doc["application"]["sha256"], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(doc["application"]["bytes"], self.app.stat().st_size)
+        self.assertEqual(doc["application"]["expected_nsis_marker_patch"], "UNK->NSS")
         self.assertEqual(doc["cli"], {"file": "flowmixctl.exe", "sha256": candidate.stable.digest(self.cli),
                                         "bytes": self.cli.stat().st_size, "bundled": True})
         self.assertEqual(doc["nsis_recipe_sha256"], candidate.stable.digest(self.script))
+
+    def test_bundle_marker_unique_immutability_and_no_other_changes(self):
+        before = self.app.read_bytes()
+        raw, expected, size = candidate.expected_nsis_app(self.app)
+        patched = before.replace(candidate.TAURI_RAW_MARKER, candidate.TAURI_NSIS_MARKER, 1)
+        self.assertEqual(raw, hashlib.sha256(before).hexdigest())
+        self.assertEqual(expected, hashlib.sha256(patched).hexdigest())
+        self.assertEqual(size, len(before))
+        self.assertEqual(sum(a != b for a, b in zip(before, patched)), 3)
+        self.assertEqual(self.app.read_bytes(), before)
+        for marker in (b"missing", candidate.TAURI_RAW_MARKER * 2, candidate.TAURI_NSIS_MARKER):
+            with self.subTest(marker=marker):
+                self.app.write_bytes(pe_bytes(marker))
+                with self.assertRaisesRegex(ValueError, "exactly one"):
+                    self.stage()
+                self.assertFalse(self.assets.exists())
 
     def test_candidate_only_tag_and_exact_commit(self):
         for tag in ("v2.5.0", "2.5.0-beta.1", "v2.5.0-preview.1", "v2.5.0-beta.0"):
@@ -155,6 +176,11 @@ class CandidateAssetTests(unittest.TestCase):
             bad = dict(original, **{key: value})
             manifest.write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "receipt differs"):
+                candidate.verify(TAG, COMMIT, self.assets)
+        for key, value in (("expected_nsis_marker_patch", "ANY"), ("compiled_sha256", original["application"]["sha256"]), ("bytes", True)):
+            bad = dict(original, application=dict(original["application"], **{key: value}))
+            manifest.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
                 candidate.verify(TAG, COMMIT, self.assets)
         for key, value in (("bundled", False), ("bundled", 1), ("file", "other.exe"), ("bytes", True)):
             bad = dict(original, cli=dict(original["cli"], **{key: value}))
