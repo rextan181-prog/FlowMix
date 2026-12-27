@@ -1,45 +1,75 @@
-"""Synthetic packaging-contract tests. Never build, download, sign or run an installer."""
+"""Synthetic packaging-contract tests. Never download, sign or run an installer."""
 import json
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import check_candidate_assets as candidate
 
-TAG = "v2.4.0-beta.4"
+TAG = "v2.5.0-beta.1"
 COMMIT = "a" * 40
-INSTALLER = "FlowMix_2.4.0-beta.4_x64-setup.exe"
+INSTALLER = "FlowMix_2.5.0-beta.1_x64-setup.exe"
+
+
+def pe_bytes(marker, x64=True):
+    p = bytearray(128)
+    p[:2] = b"MZ"
+    struct.pack_into("<I", p, 60, 64)
+    p[64:68] = b"PE\0\0"
+    struct.pack_into("<H", p, 68, 0x8664 if x64 else 0x14C)
+    struct.pack_into("<H", p, 88, 0x20B if x64 else 0x10B)
+    return bytes(p) + marker
 
 
 class CandidateAssetTests(unittest.TestCase):
     def setUp(self):
-        # Explicit test workspace; TemporaryDirectory only cleans its own unique fixture.
         self.temp = tempfile.TemporaryDirectory(prefix="candidate-fixture-", dir=Path(__file__).resolve().parent)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.source = self.root / "nsis"
         self.assets = self.root / "assets"
         self.source.mkdir()
-        (self.source / INSTALLER).write_bytes(b"MZsynthetic-installer-fixture")
+        (self.source / INSTALLER).write_bytes(pe_bytes(b"installer", x64=False))
         self.app = self.root / "flowmix.exe"
-        self.app.write_bytes(b"MZsynthetic-app-fixture")
+        self.cli = self.root / candidate.CLI_NAME
+        self.app.write_bytes(pe_bytes(b"app"))
+        self.cli.write_bytes(pe_bytes(b"cli"))
+        (self.root / "src-tauri").mkdir()
+        (self.root / "tools").mkdir()
+        (self.root / "tools" / "tauri.candidate.conf.json").write_text(json.dumps(candidate.OVERLAY), encoding="utf-8")
+        self.sidecar = candidate.stage_cli(self.root, self.cli)
+        self.script = self.root / "installer.nsi"
+        self.write_script()
+
+    def write_script(self, *, extra_copy=False, omit_delete=False, source=None, main=None):
+        copy = f'  File /a "/oname=flowmixctl.exe" "{source or self.sidecar}"\n'
+        self.script.write_text(f'!define VERSION "{TAG[1:]}"\n!define MAINBINARYSRCPATH "{main or self.app}"\n'
+                               'Section Install\n  SetOutPath $INSTDIR\n  File "${MAINBINARYSRCPATH}"\n'
+                               + copy + (copy if extra_copy else "") + 'SectionEnd\nSection Uninstall\n'
+                               + ('' if omit_delete else '  Delete "$INSTDIR\\flowmixctl.exe"\n')
+                               + 'SectionEnd\n', encoding="utf-8")
 
     def stage(self, version=TAG[1:]):
-        candidate.stage(TAG, COMMIT, self.source, self.assets, self.app, version)
+        candidate.stage(TAG, COMMIT, self.source, self.assets, self.app, version, self.cli, self.root, self.script)
 
-    def test_exact_manual_asset_set_and_source_receipt(self):
+    def test_exact_manual_asset_set_source_and_cli_receipt(self):
         self.stage()
-        receipt = candidate.verify(TAG, COMMIT, self.assets)
-        self.assertEqual(receipt["source_commit"], COMMIT)
-        self.assertFalse(receipt["updater_artifacts"])
-        self.assertNotIn("platforms", receipt)
+        doc = candidate.verify(TAG, COMMIT, self.assets)
+        self.assertEqual(doc["source_commit"], COMMIT)
+        self.assertFalse(doc["updater_artifacts"])
+        self.assertEqual(doc["features"], candidate.FEATURES)
+        self.assertNotIn("platforms", doc)
         self.assertEqual({p.name for p in self.assets.iterdir()}, {INSTALLER, candidate.MANIFEST, candidate.CHECKSUMS})
-        self.assertEqual(receipt["installer"]["sha256"], candidate.stable.digest(self.source / INSTALLER))
-        self.assertEqual(receipt["application"]["sha256"], candidate.stable.digest(self.app))
+        self.assertEqual(doc["installer"]["sha256"], candidate.stable.digest(self.source / INSTALLER))
+        self.assertEqual(doc["application"]["sha256"], candidate.stable.digest(self.app))
+        self.assertEqual(doc["cli"], {"file": "flowmixctl.exe", "sha256": candidate.stable.digest(self.cli),
+                                        "bytes": self.cli.stat().st_size, "bundled": True})
+        self.assertEqual(doc["nsis_recipe_sha256"], candidate.stable.digest(self.script))
 
     def test_candidate_only_tag_and_exact_commit(self):
-        for tag in ("v2.4.0", "2.4.0-beta.4", "v2.4.0-preview.4", "v2.4.0-beta.0"):
+        for tag in ("v2.5.0", "2.5.0-beta.1", "v2.5.0-preview.1", "v2.5.0-beta.0"):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 candidate.identity(tag, COMMIT)
         for commit in ("a" * 39, "b" * 41, "A" * 40, "g" * 40):
@@ -48,7 +78,7 @@ class CandidateAssetTests(unittest.TestCase):
         self.assertEqual(candidate.identity(TAG, COMMIT), (TAG[1:], INSTALLER))
 
     def test_stage_rejects_updater_file_or_extra_artifact(self):
-        for extra in ("latest.json", INSTALLER + ".sig", "extra.zip", "SHA256SUMS.txt"):
+        for extra in ("latest.json", INSTALLER + ".sig", "extra.zip", "SHA256SUMS.txt", "flowmixctl.exe"):
             with self.subTest(extra=extra):
                 extra_path = self.source / extra
                 extra_path.write_text("synthetic", encoding="utf-8")
@@ -61,10 +91,39 @@ class CandidateAssetTests(unittest.TestCase):
 
     def test_bad_app_version_or_invalid_executable_cannot_stage(self):
         with self.assertRaisesRegex(ValueError, "version"):
-            self.stage("2.4.0")
+            self.stage("2.5.0")
         self.assertFalse(self.assets.exists())
-        self.app.write_bytes(b"synthetic-not-an-exe")
+        self.app.write_bytes(b"MZsynthetic-not-an-exe")
         with self.assertRaisesRegex(ValueError, "PE header"):
+            self.stage()
+        self.assertFalse(self.assets.exists())
+
+    def test_cli_must_be_x64_and_exact_generated_copy(self):
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            candidate.stage_cli(self.root, self.cli)
+        self.cli.write_bytes(pe_bytes(b"wrong-architecture", x64=False))
+        with self.assertRaisesRegex(ValueError, "x64"):
+            self.stage()
+        self.cli.write_bytes(pe_bytes(b"cli"))
+        self.sidecar.write_bytes(pe_bytes(b"different-sidecar"))
+        with self.assertRaisesRegex(ValueError, "sidecar differs"):
+            self.stage()
+        self.assertFalse(self.assets.exists())
+
+    def test_nsis_requires_exact_cli_inclusion_uninstall_and_app(self):
+        self.write_script(extra_copy=True)
+        with self.assertRaisesRegex(ValueError, "CLI inclusion"):
+            self.stage()
+        self.write_script(omit_delete=True)
+        with self.assertRaisesRegex(ValueError, "uninstall path"):
+            self.stage()
+        wrong = self.root / "renamed.exe"
+        wrong.write_bytes(self.cli.read_bytes())
+        self.write_script(source=wrong)
+        with self.assertRaisesRegex(ValueError, "outside approved"):
+            self.stage()
+        self.write_script(main=wrong)
+        with self.assertRaisesRegex(ValueError, "main executable source"):
             self.stage()
         self.assertFalse(self.assets.exists())
 
@@ -82,31 +141,33 @@ class CandidateAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra candidate assets"):
             candidate.verify(TAG, COMMIT, self.assets)
         extra.unlink()
-        (self.assets / INSTALLER).write_bytes(b"MZmodified-fixture")
+        (self.assets / INSTALLER).write_bytes(pe_bytes(b"modified", x64=False))
         with self.assertRaisesRegex(ValueError, "receipt differs"):
             candidate.verify(TAG, COMMIT, self.assets)
 
-    def test_verifier_rejects_commit_or_channel_conflict(self):
+    def test_verifier_rejects_commit_channel_features_and_cli_conflict(self):
         self.stage()
         with self.assertRaisesRegex(ValueError, "receipt differs"):
             candidate.verify(TAG, "b" * 40, self.assets)
         manifest = self.assets / candidate.MANIFEST
         original = json.loads(manifest.read_text(encoding="utf-8"))
-        original["updater_artifacts"] = True
-        manifest.write_text(json.dumps(original), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "receipt differs"):
-            candidate.verify(TAG, COMMIT, self.assets)
-        original["updater_artifacts"] = 0  # JSON number is not an explicit boolean false
-        manifest.write_text(json.dumps(original), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "receipt differs"):
-            candidate.verify(TAG, COMMIT, self.assets)
+        for key, value in (("updater_artifacts", True), ("updater_artifacts", 0), ("features", [])):
+            bad = dict(original, **{key: value})
+            manifest.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "receipt differs"):
+                candidate.verify(TAG, COMMIT, self.assets)
+        for key, value in (("bundled", False), ("bundled", 1), ("file", "other.exe"), ("bytes", True)):
+            bad = dict(original, cli=dict(original["cli"], **{key: value}))
+            manifest.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                candidate.verify(TAG, COMMIT, self.assets)
 
-    def test_overlay_cannot_enable_updater_assets_or_override_identity(self):
-        for invalid in ({"bundle": {"createUpdaterArtifacts": True}}, {"bundle": {"createUpdaterArtifacts": 0}}, {"bundle": {"createUpdaterArtifacts": False}, "identifier": "fixture"}):
+    def test_overlay_cannot_enable_updater_assets_or_override_identity_or_sidecar(self):
+        for invalid in ({"bundle": {"createUpdaterArtifacts": True}}, {"bundle": {"createUpdaterArtifacts": 0, "externalBin": [candidate.CLI_SIDECAR]}}, {"bundle": {"createUpdaterArtifacts": False}}, {"bundle": {"createUpdaterArtifacts": False, "externalBin": ["other"]}}, dict(candidate.OVERLAY, identifier="fixture")):
             with self.subTest(overlay=invalid), patch.object(candidate.stable, "read_json", return_value=invalid):
                 with self.assertRaisesRegex(ValueError, "disable updater"):
                     candidate.require_manual_overlay(Path("fixture"))
-        with patch.object(candidate.stable, "read_json", return_value={"bundle": {"createUpdaterArtifacts": False}}):
+        with patch.object(candidate.stable, "read_json", return_value=candidate.OVERLAY):
             candidate.require_manual_overlay(Path("fixture"))
 
 

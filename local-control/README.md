@@ -1,5 +1,5 @@
 # FlowMix local control preview (v1)
-Experimental, not a release. This source clone starts from the Windows 2.4 candidate at 842c341e68f4379522dda4cb3c66c06be5314c43. No instance is started by the console. GUI integration is **off by default** and is **not part of any published 2.4 binary**. Do not copy into an installation or call against live audio to test.
+Experimental, not a release. This source clone starts from the Windows 2.4 candidate at 842c341e68f4379522dda4cb3c66c06be5314c43. No instance is started by the console. GUI integration is **off by default** in Cargo and is **not part of any published 2.4 binary**. The manual 2.5 candidate profile explicitly compiles the flag and stages the locked x64 CLI alongside the installed GUI; exact installer acceptance is still required. Do not copy into an existing installation or call against live audio to test.
 
 ## Stream Deck / scripting
 Invoke the known absolute path to flowmixctl.exe using argv (never a shell command string). Every invocation except --help produces one UTF-8 JSON object on stdout, success or failure.
