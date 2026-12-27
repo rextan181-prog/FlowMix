@@ -96,11 +96,12 @@ jobs:
         run: cargo test --release --locked
 
       - name: CLI tests and locked sidecar build
+        timeout-minutes: 10
         shell: pwsh
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
-          cargo test --manifest-path local-control/Cargo.toml --release --locked
+          ./tools/test_candidate_cli_windows.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --manifest-path local-control/Cargo.toml --release --bin flowmixctl --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

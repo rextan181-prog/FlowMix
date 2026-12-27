@@ -309,6 +309,72 @@ async fn client_at(req: Request, p: &str, me: &Identity) -> Result<Reply> {
 mod tests {
     use super::*;
     use crate::{applied, Command};
+    // Test the actual process token independently. The privileged CI path must
+    // prove rejection; the real roundtrip below must still run as a normal user.
+    fn process_is_elevated() -> bool {
+        unsafe {
+            let mut handle = null_mut();
+            assert_ne!(
+                OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut handle),
+                0
+            );
+            let token = Owned(handle);
+            let mut value = 0u32;
+            let mut got = 0u32;
+            assert_ne!(
+                GetTokenInformation(
+                    token.0,
+                    TokenElevation,
+                    (&mut value as *mut u32).cast(),
+                    4,
+                    &mut got
+                ),
+                0
+            );
+            assert_eq!(got, 4);
+            value != 0
+        }
+    }
+
+    #[test]
+    fn local_control_identity_respects_actual_elevation() {
+        let elevated = process_is_elevated();
+        if !elevated {
+            assert!(
+                own().is_ok(),
+                "non-elevated token must have verified identity"
+            );
+            println!("FlowMix CLI identity test: ordinary identity verified");
+            return;
+        }
+
+        let denied = own().expect_err("elevated token must be refused");
+        assert_eq!(denied.code, "permission_denied");
+        assert_eq!(
+            denied.message,
+            "Local controls require ordinary, non-elevated processes"
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let request = Request {
+                v: 1,
+                command: Command::AppsList {},
+            };
+            let client_denied = client(request)
+                .await
+                .expect_err("elevated client must be refused");
+            assert_eq!(client_denied, denied);
+            let server_denied = serve(|_| async { panic!("elevated server must not dispatch") })
+                .await
+                .expect_err("elevated server must be refused before binding");
+            assert_eq!(server_denied, denied);
+        });
+        println!("FlowMix CLI identity test: elevated client and server rejected");
+    }
+
     #[test]
     fn local_native_roundtrip_with_fake_dispatch_only() {
         let rt = tokio::runtime::Builder::new_current_thread()

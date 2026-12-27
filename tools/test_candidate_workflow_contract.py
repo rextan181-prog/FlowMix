@@ -20,6 +20,27 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn('--cli-exe local-control/target/release/flowmixctl.exe --nsis-script src-tauri/target/release/nsis/x64/installer.nsi', workflow)
         candidate.require_manual_overlay(ROOT)
 
+    def test_cli_token_gate_delegates_the_exact_native_test_without_weakening_identity(self):
+        workflow = (ROOT / '.github/workflows/candidate.yml').read_text(encoding='utf-8')
+        helper = (ROOT / 'tools/test_candidate_cli_windows.ps1').read_text(encoding='utf-8')
+        pipe = (ROOT / 'local-control/src/pipe.rs').read_text(encoding='utf-8')
+        self.assertIn('./tools/test_candidate_cli_windows.ps1', workflow)
+        self.assertIn('timeout-minutes: 10', workflow)
+        self.assertIn('-Wait -PassThru', helper)
+        self.assertIn("RUNNER_ENVIRONMENT -ceq 'github-hosted'", helper)
+        self.assertIn("pipe::tests::local_native_roundtrip_with_fake_dispatch_only", helper)
+        self.assertIn("pipe::tests::local_control_identity_respects_actual_elevation", helper)
+        self.assertIn("--skip $roundtrip --nocapture", helper)
+        self.assertIn("'--exact',$test.name,'--nocapture'", helper)
+        self.assertIn("elevated client and server rejected", helper)
+        self.assertIn("ordinary identity verified", helper)
+        self.assertIn("New-LocalUser", helper)
+        self.assertIn("Remove-LocalUser -SID $created.SID", helper)
+        self.assertNotIn("ExecutionPolicy Bypass", helper)
+        self.assertNotIn("#[ignore", pipe)
+        self.assertIn('if elevation != 0 {', pipe)
+        self.assertIn('own().expect("requires ordinary Windows user")', pipe)
+
     def test_manual_workflow_never_publishes_or_writes_repository(self):
         workflow = (ROOT / '.github/workflows/candidate.yml').read_text(encoding='utf-8')
         self.assertIn('workflow_dispatch:', workflow)
