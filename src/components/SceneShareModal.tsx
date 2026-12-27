@@ -1,3 +1,4 @@
+import { installDialogFocus } from "../lib/appearance";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, FileDown, FolderOpen, Share2, X } from "lucide-react";
@@ -102,6 +103,14 @@ export function SceneShareModal({
     };
   }, [importText, language]);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!open || !dialogRef.current) return;
+    return installDialogFocus(dialogRef.current, () => closeRef.current());
+  }, [open]);
+
   if (!open) return null;
 
   const copyCode = async () => {
@@ -163,8 +172,11 @@ export function SceneShareModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-studio-scrim/60 p-4" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
+        aria-label={t(language, "shareTitle")}
         className="w-full max-w-[520px] max-h-full overflow-y-auto bg-studio-strip border border-studio-border rounded-lg shadow-2xl flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
@@ -173,7 +185,7 @@ export function SceneShareModal({
             <Share2 className="w-4 h-4 text-studio-accent" />
             <span className="text-sm font-semibold text-studio-text">{t(language, "shareTitle")}</span>
           </div>
-          <button type="button" onClick={onClose} className="p-1 text-studio-muted hover:text-studio-text" aria-label="Close">
+          <button type="button" onClick={onClose} className="p-1 text-studio-muted hover:text-studio-text" aria-label={language === "ru" ? "Закрыть" : "Close"}>
             <X className="w-4 h-4" />
           </button>
         </div>

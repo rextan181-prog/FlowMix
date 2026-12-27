@@ -21,7 +21,11 @@ pub(super) fn parse(text: &str) -> Result<(f32, Vec<EqBandConfig>), String> {
     }
     // Some compatible files contain filters only. Give the correction its own
     // headroom even when the profile's automatic preamp is switched off.
-    let safe = crate::eq_apo::correction_preamp_db(&bands);
+    let safe = if preamp.is_some() {
+        crate::eq_apo::correction_preamp_db(&bands)
+    } else {
+        crate::eq_apo::rate_robust_auto_preamp_db(&bands)
+    };
     if safe < -48.0 {
         return Err("preamp_range:0".into());
     }
@@ -161,6 +165,18 @@ mod tests {
     use super::*;
 
     const BAND: &str = "Filter: ON PK Fc 1000 Hz Gain +5.00 dB Q 1.41";
+
+    #[test]
+    fn omitted_preamp_protects_high_rate_overlapping_filters() {
+        let text = concat!("Filter 1: ON PK Fc 15000 Hz Gain +12 dB Q 2\n",
+                           "Filter 2: ON PK Fc 19000 Hz Gain +12 dB Q 2");
+        let (preamp, _) = parse(text).unwrap();
+        assert!(preamp < -18.57 && preamp > -21.0);
+        // Explicit imported attenuation remains the user's preset value.
+        // Enabled automatic headroom is a separate runtime safety layer.
+        let (explicit, _) = parse(&format!("Preamp: -16 dB\n{text}")).unwrap();
+        assert_eq!(explicit, -16.0);
+    }
 
     #[test]
     fn autoeq_with_bom_crlf_and_comments() {

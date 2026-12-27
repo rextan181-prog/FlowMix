@@ -50,7 +50,7 @@ export function UpdateBanner({ language, info, onDismiss }: UpdateBannerProps) {
     setError("");
     try {
       // On success FlowMix exits here and the installer starts the new version.
-      await invoke("install_update");
+      await invoke("install_update", { expectedVersion: info.version });
     } catch (err) {
       setPhase("error");
       setError(String(err));
@@ -112,11 +112,10 @@ interface UpdateSettingsSectionProps {
   language: AppLanguage;
   checkUpdates: boolean;
   onSetCheckUpdates: (enabled: boolean) => Promise<void>;
-  onUpdateFound: (info: UpdateInfo) => void;
 }
 
 /** Settings → Updates: current version, the automatic-check switch and "Check now". */
-export function UpdateSettingsSection({ language, checkUpdates, onSetCheckUpdates, onUpdateFound }: UpdateSettingsSectionProps) {
+export function UpdateSettingsSection({ language, checkUpdates, onSetCheckUpdates }: UpdateSettingsSectionProps) {
   const [version, setVersion] = useState<string | null>(null);
   const [status, setStatus] = useState<
     { kind: "idle" } | { kind: "checking" } | { kind: "latest" } | { kind: "found"; info: UpdateInfo } | { kind: "error"; message: string }
@@ -134,7 +133,6 @@ export function UpdateSettingsSection({ language, checkUpdates, onSetCheckUpdate
       const info = await invoke<UpdateInfo | null>("check_for_update");
       if (info) {
         setStatus({ kind: "found", info });
-        onUpdateFound(info);
       } else {
         setStatus({ kind: "latest" });
       }

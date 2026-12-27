@@ -1,10 +1,16 @@
 mod session_meter;
+mod attenuation_recovery;
 mod process_peak;
 mod profile_routes;
 mod profile_route_io;
+mod output_restore;
+mod default_role_tx;
+mod snapshot_state;
+#[cfg(feature="midi-surface-v2")]
+mod surface_io;
 pub use profile_route_io::{ProfileRouteMode, ProfileRouteStatus};
 use session_meter::{session_pid, ProcessSource, SessionMeter, SessionPeaks};
-use crate::ducking_engine::DuckingEngine;
+use crate::ducking_engine::{DuckingEngine, UiDuckHoldSource};
 use crate::icon_extractor::{
     build_pid_exe_map, canonical_app_identity, extract_exe_from_session_instance,
     get_process_image_path, is_background_service_exe, IconCache,
@@ -511,6 +517,10 @@ pub struct AudioProbeReport {
 }
 
 pub enum AudioCommand {
+    #[cfg(feature="local-control-v1")]
+    LocalAppWrite { action: flowmix_local_control::Command, resp: oneshot::Sender<flowmix_local_control::Result<()>> },
+    #[cfg(feature="midi-surface-v2")]
+    MidiSurfaceIo { request: crate::midi_engine::surface::AudioRequest, resp: oneshot::Sender<Result<crate::midi_engine::surface::Readings,String>> },
     PingComMta {
         resp: oneshot::Sender<Result<ComHealthReport, String>>,
     },
@@ -617,8 +627,15 @@ pub enum AudioCommand {
     GetPinnedApps {
         resp: oneshot::Sender<Vec<PinnedAppConfig>>,
     },
+    #[cfg(feature="recovery-v2-native")]
+    RefreshRecoveryReview{resp:oneshot::Sender<Result<serde_json::Value,String>>},
+    #[cfg(feature="recovery-v2-native")]
+    PrepareRecoveryReview{row_id:String,candidate_id:Option<String>,expected_revision:String,resp:oneshot::Sender<Result<serde_json::Value,String>>},
+    #[cfg(feature="recovery-v2-native")]
+    ConfirmRecoveryReview{ticket_id:String,resp:oneshot::Sender<Result<serde_json::Value,String>>},
     SetDuckingConfig {
         config: DuckingConfig,
+        force_context_epoch: bool,
         resp: oneshot::Sender<Result<(), String>>,
     },
     SetActiveProfileId {
@@ -627,6 +644,7 @@ pub enum AudioCommand {
     },
     ApplyProfile {
         profile: Box<AudioProfile>,
+        automatic: bool,
         resp: oneshot::Sender<Result<AudioSnapshot, String>>,
     },
     SetDisplayPrefs {
@@ -698,33 +716,65 @@ pub enum AudioCommand {
     SetManualDuckHold {
         hold: bool,
     },
+    SetUiDuckHold {
+        source: UiDuckHoldSource,
+        hold: bool,
+        issued_at: Instant,
+    },
     Shutdown {
         resp: oneshot::Sender<()>,
     },
 }
 
-/// Runtime-only consent context ties config DTOs to meter frames. Comparing
-/// the actual config avoids tagging a concurrent pre-acknowledgement save
-/// with an epoch belonging to a different source.
+/// Runtime-only ducking context ties config DTOs to meter frames. Non-numeric
+/// selection changes rotate the epoch; numeric edits keep it but must still be
+/// acknowledged by the engine before a persisted config is called confirmed.
 struct AppMeterContext {
     generation: u64,
     app_key: String,
     enabled: bool,
     consent: bool,
+    duck_mode: String,
+    target_app_keys: Vec<String>,
+    whitelist_app_keys: Vec<String>,
+    numeric: (f32,f32,u64,u64),
+    confirmed: bool,
 }
 impl AppMeterContext {
     fn new(config: &DuckingConfig) -> Self {
-        Self { generation: 1, app_key: config.trigger_app_key.clone(), enabled: config.enabled, consent: config.isolated_app_meter }
+        Self { generation: 1, app_key: config.trigger_app_key.clone(), enabled: config.enabled, consent: config.isolated_app_meter,
+            duck_mode: config.duck_mode.clone(), target_app_keys: config.target_app_keys.clone(),
+            whitelist_app_keys: config.whitelist_app_keys.clone(),
+            numeric: Self::numeric(config), confirmed:true }
     }
     fn matches(&self, config: &DuckingConfig) -> bool {
         self.app_key == config.trigger_app_key && self.enabled == config.enabled && self.consent == config.isolated_app_meter
+            && self.duck_mode == config.duck_mode && self.target_app_keys == config.target_app_keys
+            && self.whitelist_app_keys == config.whitelist_app_keys
+    }
+    fn numeric(config: &DuckingConfig) -> (f32,f32,u64,u64) {
+        (config.threshold,config.duck_level,config.release_hold_ms,config.fade_ms)
+    }
+    fn matches_confirmed(&self, config: &DuckingConfig) -> bool {
+        self.confirmed && self.matches(config) && self.numeric==Self::numeric(config)
+    }
+    fn invalidate_confirmation(&mut self) {
+        // Retain the old selection token solely for an explicit revoke. The
+        // confirmed accessor returns None; a successful update rotates the epoch.
+        self.confirmed=false;
     }
     fn update(&mut self, config: &DuckingConfig, force: bool) -> bool {
-        if !force && self.matches(config) { return false; }
+        let changed=force || !self.confirmed || !self.matches(config);
+        self.numeric=Self::numeric(config);
+        self.confirmed=true;
+        if !changed { return false; }
         self.generation = self.generation.saturating_add(1);
         self.app_key.clone_from(&config.trigger_app_key);
         self.enabled = config.enabled;
         self.consent = config.isolated_app_meter;
+        self.duck_mode.clone_from(&config.duck_mode);
+        self.target_app_keys.clone_from(&config.target_app_keys);
+        self.whitelist_app_keys.clone_from(&config.whitelist_app_keys);
         true
     }
 }
@@ -741,23 +791,64 @@ fn redact_isolated_level(mut frame: MeterFrame) -> MeterFrame {
 #[derive(Clone)]
 pub struct AudioHandle {
     tx: mpsc::UnboundedSender<AudioCommand>,
+    #[cfg(feature="recovery-v2-native")]
+    recovery_review: crate::recovery_runtime::SharedReview,
     worker_thread: Thread,
     latest_meters: Arc<parking_lot::Mutex<MeterFrame>>,
     app_meter_context: Arc<parking_lot::Mutex<AppMeterContext>>,
 }
 
 impl AudioHandle {
+    #[cfg(feature="midi-surface-v2")]
+    pub(crate) async fn midi_surface_io(&self,request:crate::midi_engine::surface::AudioRequest)->Result<crate::midi_engine::surface::Readings,String>{
+        let (resp,rx)=oneshot::channel();self.send(AudioCommand::MidiSurfaceIo{request,resp})?;
+        rx.await.map_err(|_|"MIDI surface audio channel closed".to_string())?
+    }
+    #[cfg(feature="recovery-v2-native")]
+    pub(crate) fn recovery_review(&self)->serde_json::Value { self.recovery_review.lock().clone() }
+    #[cfg(feature="recovery-v2-native")]
+    pub(crate) async fn refresh_recovery_review(&self)->Result<serde_json::Value,String>{
+        let(resp,rx)=oneshot::channel();self.send(AudioCommand::RefreshRecoveryReview{resp})?;
+        rx.await.map_err(|_|"recovery review channel closed".to_string())?
+    }
+    #[cfg(feature="recovery-v2-native")]
+    pub(crate) async fn prepare_recovery_review(&self,row_id:String,candidate_id:Option<String>,expected_revision:String)->Result<serde_json::Value,String>{
+        if row_id.len()!=64||!row_id.bytes().all(|b|b.is_ascii_hexdigit())||candidate_id.is_some()||expected_revision.len()>20{return Err("invalid or legacy read-only review selection".into());}
+        let(resp,rx)=oneshot::channel();self.send(AudioCommand::PrepareRecoveryReview{row_id,candidate_id,expected_revision,resp})?;
+        rx.await.map_err(|_|"recovery review channel closed".to_string())?
+    }
+    #[cfg(feature="recovery-v2-native")]
+    pub(crate) async fn confirm_recovery_review(&self,ticket_id:String)->Result<serde_json::Value,String>{
+        if ticket_id.is_empty()||ticket_id.len()>128{return Err("invalid review ticket".into());}
+        let(resp,rx)=oneshot::channel();self.send(AudioCommand::ConfirmRecoveryReview{ticket_id,resp})?;
+        rx.await.map_err(|_|"recovery review result unconfirmed".to_string())?
+    }
+    pub(crate) fn recovery_allows_automatic_profile(&self)->bool {
+        #[cfg(feature="recovery-v2-native")]
+        { !self.recovery_review.lock()["automation_paused"].as_bool().unwrap_or(true) }
+        #[cfg(not(feature="recovery-v2-native"))]
+        { true }
+    }
     /// Used by the optional LAN remote; process-derived levels stay local.
     pub fn get_latest_meters(&self) -> MeterFrame {
         redact_isolated_level(self.latest_meters.lock().clone())
     }
     pub(crate) fn app_meter_config_generation(&self, cfg: &DuckingConfig) -> Option<String> {
         let context = self.app_meter_context.lock();
-        context.matches(cfg).then(|| context.generation.to_string())
+        context.matches_confirmed(cfg).then(|| context.generation.to_string())
+    }
+    /// A known selection may always revoke its own consent, even after audio
+    /// acknowledgement fails. Never use this accessor for grant or edits.
+    pub(crate) fn app_meter_selection_generation_for_revoke(&self, cfg:&DuckingConfig)->Option<String> {
+        let context=self.app_meter_context.lock();
+        context.matches(cfg).then(||context.generation.to_string())
     }
 
     pub fn set_manual_duck_hold(&self, hold: bool) {
         let _ = self.send(AudioCommand::SetManualDuckHold { hold });
+    }
+    pub fn set_ui_manual_duck_hold(&self, source: UiDuckHoldSource, hold: bool) -> Result<(), String> {
+        self.send(AudioCommand::SetUiDuckHold { source, hold, issued_at: Instant::now() })
     }
     pub async fn ping_com_mta(&self) -> Result<ComHealthReport, String> {
         let (resp, rx) = oneshot::channel();
@@ -867,6 +958,13 @@ impl AudioHandle {
         rx.await.map_err(|_| "COM MTA channel closed".to_string())?
     }
 
+    #[cfg(feature="local-control-v1")]
+    pub(crate) async fn local_app_write(&self, action:flowmix_local_control::Command)->flowmix_local_control::Result<()> {
+        use flowmix_local_control::Failure;
+        let (resp,rx)=oneshot::channel();
+        self.send(AudioCommand::LocalAppWrite{action,resp}).map_err(|_|Failure::new("not_ready","Audio worker unavailable"))?;
+        rx.await.map_err(|_|Failure::new("outcome_unknown","Audio worker stopped before confirmation"))?
+    }
     pub async fn set_app_volume(&self, app_key: String, volume: f32) -> Result<(), String> {
         let (resp, rx) = oneshot::channel();
         self.send(AudioCommand::SetAppVolume {
@@ -1021,9 +1119,21 @@ impl AudioHandle {
     }
 
     pub async fn set_ducking_config(&self, config: DuckingConfig) -> Result<(), String> {
+        self.set_ducking_config_with_epoch(config,false).await
+    }
+    /// A complete settings replacement is a new intent even if every
+    /// nonnumeric source/target field happens to match the previous values.
+    pub(crate) async fn replace_ducking_config(&self, config: DuckingConfig) -> Result<(), String> {
+        self.set_ducking_config_with_epoch(config,true).await
+    }
+    async fn set_ducking_config_with_epoch(&self, config: DuckingConfig, force_context_epoch: bool) -> Result<(), String> {
         let (resp, rx) = oneshot::channel();
-        self.send(AudioCommand::SetDuckingConfig { config, resp })?;
-        rx.await.map_err(|_| "COM MTA channel closed".to_string())?
+        let result=match self.send(AudioCommand::SetDuckingConfig { config, force_context_epoch, resp }) {
+            Ok(())=>rx.await.map_err(|_| "COM MTA channel closed".to_string()).and_then(|result|result),
+            Err(error)=>Err(error),
+        };
+        if result.is_err() { self.app_meter_context.lock().invalidate_confirmation(); }
+        result
     }
 
     pub async fn set_active_profile_id(&self, profile_id: Option<String>) {
@@ -1036,9 +1146,9 @@ impl AudioHandle {
         }
     }
 
-    pub async fn apply_profile(&self, profile: AudioProfile) -> Result<AudioSnapshot, String> {
+    pub async fn apply_profile(&self, profile: AudioProfile, automatic:bool) -> Result<AudioSnapshot, String> {
         let (resp, rx) = oneshot::channel();
-        self.send(AudioCommand::ApplyProfile { profile:Box::new(profile), resp })?;
+        self.send(AudioCommand::ApplyProfile { profile:Box::new(profile), automatic, resp })?;
         rx.await.map_err(|_| "COM MTA channel closed".to_string())?
     }
 
@@ -1429,6 +1539,7 @@ struct AttenuatedSession {
     app_key: String,
     user_volume: f32,
     applied_volume: f32,
+    restore_retry: attenuation_recovery::RestoreRetry,
 }
 
 /// Whether Auto-Ducking that just `started` deserves the hint: only after 30 s without ducking
@@ -1463,6 +1574,86 @@ fn write_session_volume(iface: &ISimpleAudioVolume, ui_volume: f32) -> Result<()
         .map_err(|e| format!("ISimpleAudioVolume::SetMasterVolume failed: {e}"))
 }
 
+/// One persistent pin attempt per fully observed app appearance. Failed or
+/// partially completed native setters must never be replayed over a subsequent
+/// manual change just because the other field failed or is still blocked.
+#[cfg(feature="recovery-v2-native")]
+#[derive(Default)]
+struct PersistentPinAttempts {
+    attempted: HashSet<String>,
+    failed: HashSet<String>,
+    existing: HashSet<String>,
+}
+#[cfg(feature="recovery-v2-native")]
+impl PersistentPinAttempts {
+    fn reconcile(&mut self, configured:&HashSet<String>, seen:&HashSet<String>, complete:bool){
+        self.attempted.retain(|app|configured.contains(app)&&(!complete||seen.contains(app)));
+        self.failed.retain(|app|self.attempted.contains(app));
+        self.existing.retain(|app|configured.contains(app)&&(!complete||seen.contains(app)));
+    }
+    fn mark_existing(&mut self,app:&str){
+        // Pinning/settings changes while a session is already known are not a
+        // new appearance and must not become one after an incomplete scan.
+        if !self.attempted.contains(app){self.existing.insert(app.to_owned());}
+    }
+    fn begin(&mut self, app:&str, ready:bool)->bool{
+        ready&&!self.existing.contains(app)&&self.attempted.insert(app.to_owned())
+    }
+    fn mark_failed(&mut self, app:&str){
+        if self.attempted.contains(app){self.failed.insert(app.to_owned());}
+    }
+    fn completed(&self, app:&str)->bool{
+        self.attempted.contains(app)&&!self.failed.contains(app)
+    }
+    fn handled(&self,app:&str)->bool{self.completed(app)||self.existing.contains(app)}
+}
+#[cfg(feature="recovery-v2-native")]
+fn extend_pin_readiness(ready:&mut HashMap<String,bool>,app:&str,volume_ready:bool,mute_ready:bool){
+    let both=volume_ready&&mute_ready;
+    ready.entry(app.to_owned()).and_modify(|r|*r&=both).or_insert(both);
+}
+
+#[cfg(all(test,feature="recovery-v2-native"))]
+mod persistent_pin_tests {
+    use super::*;
+    #[test]
+    fn pin_eligibility_is_all_fields_all_visible_sessions(){
+        let mut ready=HashMap::new();
+        extend_pin_readiness(&mut ready,"music",true,true);
+        extend_pin_readiness(&mut ready,"music",true,false);
+        extend_pin_readiness(&mut ready,"other",true,true);
+        assert!(!ready["music"]);
+        assert!(ready["other"]);
+        let mut tracker=PersistentPinAttempts::default();
+        assert!(!tracker.begin("music",ready["music"]));
+        assert!(tracker.begin("other",ready["other"]));
+        tracker.mark_failed("other");
+        assert!(!tracker.completed("other"));
+        assert!(!tracker.begin("other",true)); // failure cannot replay either field
+    }
+    #[test]
+    fn pin_appearance_rearms_only_after_exact_complete_absence(){
+        let mut tracker=PersistentPinAttempts::default();
+        let configured=HashSet::from(["music".to_owned()]);
+        assert!(tracker.begin("music",true));
+        tracker.reconcile(&configured,&HashSet::new(),false);
+        assert!(tracker.completed("music"));
+        assert!(!tracker.begin("music",true));
+        tracker.reconcile(&configured,&configured,true);
+        assert!(!tracker.begin("music",true));
+        tracker.reconcile(&configured,&HashSet::new(),true);
+        assert!(tracker.begin("music",true));
+        tracker.reconcile(&HashSet::new(),&configured,false);
+        assert!(!tracker.completed("music")); // no memory for removed pins
+        tracker.mark_existing("music");
+        tracker.reconcile(&configured,&HashSet::new(),false);
+        assert!(tracker.handled("music"));
+        assert!(!tracker.begin("music",true));
+        tracker.reconcile(&configured,&HashSet::new(),true);
+        assert!(tracker.begin("music",true));
+    }
+}
+
 struct WasapiRuntime {
     enumerator: IMMDeviceEnumerator,
     endpoint_dirty: Arc<AtomicBool>,
@@ -1482,7 +1673,11 @@ struct WasapiRuntime {
     default_input_muted: bool,
     last_emitted_mic_muted: Option<bool>,
     sessions: Vec<LiveSession>,
+    #[cfg(feature="recovery-v2-native")]
+    recovery: Option<crate::recovery_runtime::RecoveryRuntime>,
     known_active_apps: HashSet<String>,
+    #[cfg(feature="recovery-v2-native")]
+    persistent_pin_attempts: PersistentPinAttempts,
     pinned_apps: HashMap<String, PinnedAppConfig>,
     soloed_apps: HashSet<String>,
     pre_solo_mutes: HashMap<String, bool>,
@@ -1504,18 +1699,17 @@ struct WasapiRuntime {
     seen_safe_ceiling_apps: HashSet<String>,
     active_profile_app_keys: HashSet<String>,
     device_format_cache: HashMap<String, (u32, u16, bool, u16)>,
-    preferred_output_id: Option<String>,
-    prev_output_ids: HashSet<String>,
-    /// Preferred output reconnected: switch back to it once it has been stable for a moment
-    /// (Bluetooth A2DP/HFP profile flips briefly drop and re-add endpoints).
-    output_restore_due: Option<Instant>,
+    output_restore: output_restore::OutputRestore,
+    render_manager_retry: output_restore::ManagerRetry,
     scene_fade: Option<SceneFadeState>,
+    #[cfg(feature="recovery-v2-native")]
+    scene_fade_automatic:bool,
     sleep_fade: Option<SleepFadeState>,
     app_balances: HashMap<String, f32>,
     main_visible: bool,
     flyout_visible: bool,
     hud_visible: bool,
-    last_snapshot_sig: String,
+    last_snapshot_sig: Vec<u8>,
     delayed_refresh_at: Option<Instant>,
     /// session_id → attenuation currently applied by the gain stack.
     attenuated: HashMap<String, AttenuatedSession>,
@@ -1545,6 +1739,10 @@ struct WasapiRuntime {
     duck_hint_shown: Option<Instant>,
 }
 
+fn display_group_hidden(explicitly_hidden: bool, hide_system_apps: bool, service: bool) -> bool {
+    explicitly_hidden || (hide_system_apps && service)
+}
+
 impl WasapiRuntime {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1564,7 +1762,17 @@ impl WasapiRuntime {
         active_profile_app_keys: Vec<String>,
         journal_path: Option<std::path::PathBuf>,
         app_meter_context: Arc<parking_lot::Mutex<AppMeterContext>>,
+        #[cfg(feature="recovery-v2-native")]
+        recovery_review: crate::recovery_runtime::SharedReview,
+        #[cfg(feature="recovery-v2-native")]
+        recovery_endpoint_notifications:bool,
     ) -> Self {
+        #[cfg(feature="recovery-v2-native")]
+        let recovery=journal_path.as_ref().and_then(|path|path.parent()).map(|root|crate::recovery_runtime::RecoveryRuntime::new(root.to_path_buf(),endpoint_dirty.clone(),recovery_review,recovery_endpoint_notifications));
+        // A v2 production session never starts the legacy reader/writer,
+        // including migration/storage failure. Ordinary manual controls stay available.
+        #[cfg(feature="recovery-v2-native")]
+        let journal_path=if recovery.is_some(){None}else{journal_path};
         let pending_restore = journal_path
             .as_deref()
             .map(crate::volume_journal::load)
@@ -1605,7 +1813,11 @@ impl WasapiRuntime {
             default_input_muted: false,
             last_emitted_mic_muted: None,
             sessions: Vec::new(),
+            #[cfg(feature="recovery-v2-native")]
+            recovery,
             known_active_apps: HashSet::new(),
+            #[cfg(feature="recovery-v2-native")]
+            persistent_pin_attempts: PersistentPinAttempts::default(),
             pinned_apps,
             soloed_apps: HashSet::new(),
             pre_solo_mutes: HashMap::new(),
@@ -1627,16 +1839,17 @@ impl WasapiRuntime {
             seen_safe_ceiling_apps: HashSet::new(),
             active_profile_app_keys: active_profile_app_keys.into_iter().collect(),
             device_format_cache: HashMap::new(),
-            preferred_output_id: None,
-            prev_output_ids: HashSet::new(),
-            output_restore_due: None,
+            output_restore: output_restore::OutputRestore::default(),
+            render_manager_retry: output_restore::ManagerRetry::default(),
             scene_fade: None,
+            #[cfg(feature="recovery-v2-native")]
+            scene_fade_automatic:false,
             sleep_fade: None,
             app_balances: HashMap::new(),
             main_visible: true,
             flyout_visible: false,
             hud_visible: false,
-            last_snapshot_sig: String::new(),
+            last_snapshot_sig: Vec::new(),
             delayed_refresh_at: None,
             attenuated: HashMap::new(),
             last_journal: pending_restore.clone(),
@@ -1656,8 +1869,6 @@ impl WasapiRuntime {
         };
         rt.reconnect_endpoints_if_changed(true);
         rt.refresh_devices_and_sessions();
-        rt.preferred_output_id = rt.active_render_id.clone();
-        rt.prev_output_ids = rt.outputs.iter().map(|d| d.id.clone()).collect();
         rt
     }
 
@@ -1697,6 +1908,7 @@ impl WasapiRuntime {
 
         if force || self.render_session_managers.is_empty() || changed {
             self.render_session_managers = enumerate_render_session_managers(&self.enumerator);
+            self.render_manager_retry.attempted(Instant::now());
         }
 
         let cur_capture_id = get_default_device_id(&self.enumerator, eCapture);
@@ -1735,60 +1947,58 @@ impl WasapiRuntime {
             &mut self.device_format_cache,
         );
 
+        let now=Instant::now();
+        if self.render_manager_retry.should_retry(now,
+            self.outputs.iter().map(|d|d.id.as_str()),
+            self.render_session_managers.iter().map(|m|m.device_id.as_str()))
+        {
+            self.render_session_managers=enumerate_render_session_managers(&self.enumerator);
+            self.render_manager_retry.attempted(now);
+        }
         let now_out_ids: HashSet<String> = self.outputs.iter().map(|d| d.id.clone()).collect();
-        if let Some(pref_id) = self.preferred_output_id.clone() {
-            let present = now_out_ids.contains(&pref_id);
-            let was_present = self.prev_output_ids.contains(&pref_id);
-            let active = self.active_render_id.clone();
-            if !present {
-                self.output_restore_due = None;
-            } else if !was_present && !self.prev_output_ids.is_empty() {
-                // Preferred device came back (re-plugged / BT reconnected).
-                self.output_restore_due = Some(Instant::now() + Duration::from_millis(1500));
-            } else if self.output_restore_due.is_none()
-                && active.is_some()
-                && active.as_deref() != Some(pref_id.as_str())
-            {
-                // The preferred device stayed connected but the default moved: the user picked
-                // another output in Windows. Respect it instead of fighting it on next replug.
-                tracing::info!(
-                    "default output changed outside FlowMix; new preferred output {:?}",
-                    active
-                );
-                self.preferred_output_id = active.clone();
+        let complete= !self.output_restore.needs_complete_topology(&now_out_ids)
+            || active_render_ids_for_meter(&self.enumerator).is_some_and(|ids|ids.len()==now_out_ids.len()
+                && ids.iter().all(|id|now_out_ids.contains(id)));
+        // Auto-replug ownership is role-specific. Incomplete topology or an
+        // inconsistent Console read revokes continuity instead of assuming that
+        // every role follows the one default shown in the mixer.
+        let known_roles = if !complete {
+            [None, None, None]
+        } else if self.auto_restore_output {
+            let roles = [eConsole, eMultimedia, eCommunications];
+            let observed: [Option<String>; 3] = std::array::from_fn(|i| {
+                get_default_device_id_for_role(&self.enumerator, eRender, roles[i])
+            });
+            if observed[0] == self.active_render_id { observed } else { [None, None, None] }
+        } else {
+            [self.active_render_id.clone(), None, None]
+        };
+        match self.output_restore.observe_roles(now,&known_roles,now_out_ids,self.auto_restore_output) {
+            output_restore::RestoreAction::None => {},
+            output_restore::RestoreAction::WaitUntil(due) => {
+                // Do not postpone a previously requested, earlier refresh.
+                if self.delayed_refresh_at.is_none_or(|earlier| due<earlier) {self.delayed_refresh_at=Some(due);}
             }
-
-            if let Some(due) = self.output_restore_due {
-                if Instant::now() >= due {
-                    self.output_restore_due = None;
-                    if self.auto_restore_output
-                        && present
-                        && active.as_deref() != Some(pref_id.as_str())
-                    {
-                        match set_default_endpoint_policy(&pref_id) {
-                            Ok(()) => {
-                                tracing::info!("auto-restored default output to preferred device");
-                                self.reconnect_endpoints_if_changed(true);
-                                self.outputs = enumerate_devices(
-                                    &self.enumerator,
-                                    eRender,
-                                    DeviceFlow::Render,
-                                    self.active_render_id.as_deref(),
-                                    &mut self.device_format_cache,
-                                );
-                            }
-                            Err(err) => tracing::warn!("auto-restore output failed: {err}"),
+            output_restore::RestoreAction::SwitchTo(id) => {
+                // Recheck the live default and the complete active list immediately
+                // before changing policy; never restore over a newer Windows choice.
+                let live=get_default_device_id(&self.enumerator,eRender);
+                let active=active_render_ids_for_meter(&self.enumerator);
+                let expected = self.output_restore.restore_expected_roles();
+                if expected[0].is_some() && live==self.active_render_id && live==expected[0]
+                    && active.is_some_and(|ids|ids.contains(&id)) {
+                    match restore_default_output_policy(&self.enumerator,&id,expected) {
+                        Ok(()) => {
+                            tracing::info!("auto-restored default output to preferred device");
+                            self.reconnect_endpoints_if_changed(true);
+                            self.outputs=enumerate_devices(&self.enumerator,eRender,DeviceFlow::Render,
+                                self.active_render_id.as_deref(),&mut self.device_format_cache);
                         }
+                        Err(err)=>tracing::warn!("auto-restore output failed: {err}"),
                     }
-                } else {
-                    // Make sure the topology pass runs again once the debounce has elapsed.
-                    self.delayed_refresh_at = Some(due);
                 }
             }
-        } else {
-            self.preferred_output_id = self.active_render_id.clone();
         }
-        self.prev_output_ids = self.outputs.iter().map(|d| d.id.clone()).collect();
         self.inputs = enumerate_devices(
             &self.enumerator,
             eCapture,
@@ -1831,6 +2041,8 @@ impl WasapiRuntime {
             ));
         let mut scan_blocked = HashSet::new();
         if self.render_session_managers.is_empty() {
+            #[cfg(feature="recovery-v2-native")]
+            if let Some(recovery)=&mut self.recovery {recovery.refresh(Vec::new(),false,Vec::new(),Vec::new());}
             self.sessions.clear();
             self.park_vanished_attenuations();
             return;
@@ -1852,6 +2064,8 @@ impl WasapiRuntime {
             channel_vol_iface: Option<IChannelAudioVolume>,
             meter: SessionMeter,
             isolated_identity: Option<process_peak::Identity>,
+            #[cfg(feature="recovery-v2-native")]
+            recovery_control: IAudioSessionControl2,
         }
 
         let mut raw_list: Vec<RawCollected> = Vec::new();
@@ -2051,6 +2265,8 @@ impl WasapiRuntime {
                     state,
                     volume_iface: vol_iface,
                     channel_vol_iface,
+                    #[cfg(feature="recovery-v2-native")]
+                    recovery_control: ctrl2.clone(),
                     meter: SessionMeter::new(ctrl2, verified_owner, &slot.device_name),
                     isolated_identity,
                 });
@@ -2065,11 +2281,55 @@ impl WasapiRuntime {
             }).collect();
             self.isolated_scan=Some(IsolatedScan {at:scan_started, config_generation:isolated_generation, sessions, blocked_pids:scan_blocked});
         }
+        #[cfg(feature="recovery-v2-native")]
+        if let Some(recovery)=&mut self.recovery {
+            let complete=active_render_ids_for_meter(&self.enumerator).is_some_and(|ids|exact_meter_endpoint_coverage(ids.iter().map(String::as_str),self.render_session_managers.iter().map(|m|m.device_id.as_str())));
+            let inputs:Vec<_>=self.render_session_managers.iter().filter_map(|slot|{
+                let mut wide:Vec<u16>=slot.device_id.encode_utf16().collect();wide.push(0);
+                let device=unsafe{self.enumerator.GetDevice(PCWSTR(wide.as_ptr()))}.ok()?;
+                Some(crate::recovery_registry::EndpointInput{id:slot.device_id.clone(),device,manager:slot.session_manager.clone()})
+            }).collect();
+            let candidates=raw_list.iter().filter(|s|!s.is_system_sounds&&!s.is_system_service).map(|s|crate::recovery_registry::Candidate{endpoint:s.device_id.clone(),app_key:s.app_key.clone(),control:s.recovery_control.clone()}).collect();
+            let complete=complete&&inputs.len()==self.render_session_managers.len();
+            let raw_solo_candidates=raw_list.iter().map(|s|(s.app_key.clone(),s.device_id.clone(),s.session_id.clone(),crate::recovery_native_identity::raw_control_id(&s.volume_iface))).collect();
+            recovery.refresh(inputs,complete,candidates,raw_solo_candidates);
+        }
         let kept = deduplicate_multi_device_sessions(
             &dedupe_items,
             self.active_render_id.as_deref(),
             &persisted_routes,
         );
+
+        #[cfg(feature="recovery-v2-native")]
+        let pin_attempt_now=if let Some(recovery)=&self.recovery{
+            let configured:HashSet<_>=self.pinned_apps.keys().cloned().collect();
+            let seen:HashSet<_>=raw_list.iter().map(|s|s.app_key.clone()).collect();
+            // Without configured pins, reconciliation removes any old history
+            // regardless of scan completeness. Skip the expensive native probe.
+            let appearance_complete=!configured.is_empty()&&recovery.persistent_appearance_scan_complete();
+            // The previous scan knew these pinned apps were live. Preserve this
+            // fact even if this incomplete scan does not contain their controls.
+            for app in self.known_active_apps.intersection(&configured){
+                self.persistent_pin_attempts.mark_existing(app);
+            }
+            self.persistent_pin_attempts.reconcile(&configured,&seen,appearance_complete);
+            let mut readiness=HashMap::new();
+            for &idx in &kept{
+                let item=&raw_list[idx];
+                if !configured.contains(&item.app_key){continue;}
+                if self.known_active_apps.contains(&item.app_key){
+                    self.persistent_pin_attempts.mark_existing(&item.app_key);
+                    continue;
+                }
+                let control_id=crate::recovery_native_identity::raw_control_id(&item.volume_iface);
+                extend_pin_readiness(&mut readiness,&item.app_key,
+                    recovery.allow_persistent_auto(&item.app_key,&item.device_id,&item.session_id,recovery_v2::schema::Field::Volume,control_id)
+                        &&unsafe{item.volume_iface.GetMasterVolume()}.ok().is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v)),
+                    recovery.allow_persistent_auto(&item.app_key,&item.device_id,&item.session_id,recovery_v2::schema::Field::Mute,control_id)
+                        &&unsafe{item.volume_iface.GetMute()}.is_ok());
+            }
+            readiness.into_iter().filter_map(|(app,ready)|self.persistent_pin_attempts.begin(&app,ready&&appearance_complete).then_some(app)).collect::<HashSet<_>>()
+        }else{HashSet::new()};
 
         let mut new_sessions = Vec::with_capacity(kept.len());
         let mut active_keys_now = HashSet::new();
@@ -2097,18 +2357,24 @@ impl WasapiRuntime {
                 )
             };
 
-            let raw_scalar = unsafe { item.volume_iface.GetMasterVolume() }
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
-            let mut volume = linear_to_ui(raw_scalar);
+            let observed_scalar = unsafe { item.volume_iface.GetMasterVolume() }
+                .ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+            let mut volume = linear_to_ui(observed_scalar.unwrap_or(1.0));
             let mut muted = unsafe { item.volume_iface.GetMute() }
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
 
             // Gain stack: Windows reports the attenuated level; the fader must keep the user's.
+            #[cfg(feature="recovery-v2-native")]
+            if let Some(recovery)=&self.recovery {
+                let previous_ui=self.sessions.iter().find(|old|old.device_id==item.device_id&&old.session_id==item.session_id).map(|old|old.volume);
+                if let Some(base)=recovery.baseline(&item.device_id,&item.session_id,crate::recovery_native_identity::raw_control_id(&item.volume_iface),observed_scalar,previous_ui){volume=linear_to_ui(base);}
+            }
             let restore_vol = self.pending_restore.app_volumes.get(&item.app_key).copied();
             if let Some(att) = self.attenuated.get(&item.session_id) {
-                if (volume - att.applied_volume).abs() <= 0.01 {
+                if observed_scalar.is_none() || (volume - att.applied_volume).abs() <= 0.01 {
+                    // A read failure is not evidence that the user changed a
+                    // control. Keep the known user volume and recovery entry.
                     volume = att.user_volume;
                 } else {
                     // Changed outside FlowMix (Windows mixer / the app itself): that is the new
@@ -2149,23 +2415,59 @@ impl WasapiRuntime {
 
             // Auto-apply pinned app volume/mute when an app starts a new audio session,
             // or apply Safe New-App Ceiling once if no pinned/active-scene entry exists.
+            let allow_auto_volume=true;
+            let allow_auto_mute=true;
+            #[cfg(feature="recovery-v2-native")]
+            let (allow_auto_volume,allow_auto_mute)=self.recovery.as_ref().map_or((allow_auto_volume,allow_auto_mute),|r|(
+                r.allow_persistent_auto(&item.app_key,&item.device_id,&item.session_id,recovery_v2::schema::Field::Volume,crate::recovery_native_identity::raw_control_id(&item.volume_iface)),
+                r.allow_persistent_auto(&item.app_key,&item.device_id,&item.session_id,recovery_v2::schema::Field::Mute,crate::recovery_native_identity::raw_control_id(&item.volume_iface))));
             if !self.known_active_apps.contains(&item.app_key) {
                 if let Some(pinned) = self.pinned_apps.get(&item.app_key) {
                     let target_ui = pinned.volume.clamp(0.0, 1.0);
                     let target_lin = ui_to_linear(target_ui);
-                    if (volume - target_ui).abs() > 0.005
-                        && unsafe { item.volume_iface.SetMasterVolume(target_lin, std::ptr::null()) }
-                            .is_ok()
-                        {
-                            volume = target_ui;
+                    #[cfg(not(feature="recovery-v2-native"))]
+                    let legacy_pin=true;
+                    #[cfg(feature="recovery-v2-native")]
+                    let legacy_pin=self.recovery.is_none();
+                    if legacy_pin {
+                        if allow_auto_volume && (volume - target_ui).abs() > 0.005
+                            && unsafe { item.volume_iface.SetMasterVolume(target_lin, std::ptr::null()) }.is_ok()
+                        { volume = target_ui; }
+                        if allow_auto_mute && muted != pinned.muted
+                            && unsafe { item.volume_iface.SetMute(pinned.muted, std::ptr::null()) }.is_ok()
+                        { muted = pinned.muted; }
+                    }
+                    #[cfg(feature="recovery-v2-native")]
+                    if !legacy_pin&&pin_attempt_now.contains(&item.app_key)&&!self.persistent_pin_attempts.failed.contains(&item.app_key){
+                        let scalar=unsafe{item.volume_iface.GetMasterVolume()}.ok().filter(|v|v.is_finite()&&(0.0..=1.0).contains(v));
+                        let actual_mute=unsafe{item.volume_iface.GetMute()}.ok().map(|v|v.as_bool());
+                        let mut confirmed=allow_auto_volume&&allow_auto_mute&&target_lin.is_finite()&&scalar.is_some()&&actual_mute.is_some();
+                        if let Some(actual)=scalar{volume=linear_to_ui(actual);}
+                        if let Some(actual)=actual_mute{muted=actual;}
+                        if confirmed&&(volume-target_ui).abs()>0.005{
+                            confirmed=unsafe{item.volume_iface.SetMasterVolume(target_lin,std::ptr::null())}.is_ok();
+                            match unsafe{item.volume_iface.GetMasterVolume()}.ok().filter(|v|v.is_finite()&&(0.0..=1.0).contains(v)){
+                                Some(actual)=>{volume=linear_to_ui(actual);confirmed&=(volume-target_ui).abs()<=0.005;}
+                                None=>confirmed=false,
+                            }
                         }
-                    if muted != pinned.muted
-                        && unsafe { item.volume_iface.SetMute(pinned.muted, std::ptr::null()) }
-                            .is_ok()
-                        {
-                            muted = pinned.muted;
+                        if confirmed&&muted!=pinned.muted{
+                            let control_id=crate::recovery_native_identity::raw_control_id(&item.volume_iface);
+                            confirmed=self.recovery.as_ref().is_some_and(|r|r.allow_persistent_auto(&item.app_key,&item.device_id,&item.session_id,recovery_v2::schema::Field::Mute,control_id));
+                            if confirmed{
+                                confirmed=unsafe{item.volume_iface.SetMute(pinned.muted,std::ptr::null())}.is_ok();
+                                match unsafe{item.volume_iface.GetMute()}.ok(){
+                                    Some(actual)=>{muted=actual.as_bool();confirmed&=muted==pinned.muted;}
+                                    None=>confirmed=false,
+                                }
+                            }
                         }
-                } else if !item.is_system_sounds
+                        if !confirmed{
+                            self.persistent_pin_attempts.mark_failed(&item.app_key);
+                            tracing::warn!("pinned settings not confirmed for {}; no automatic retry this appearance",item.app_key);
+                        }
+                    }
+                } else if allow_auto_volume && !item.is_system_sounds
                     && !item.is_system_service
                     && !self.active_profile_app_keys.contains(&item.app_key)
                     && !self.seen_safe_ceiling_apps.contains(&item.app_key)
@@ -2190,7 +2492,10 @@ impl WasapiRuntime {
                 }
             }
 
-            if !self.soloed_apps.is_empty() && !self.soloed_apps.contains(&item.app_key) {
+            let legacy_solo=true;
+            #[cfg(feature="recovery-v2-native")]
+            let legacy_solo=legacy_solo&&self.recovery.is_none();
+            if legacy_solo && !self.soloed_apps.is_empty() && !self.soloed_apps.contains(&item.app_key) {
                 self.pre_solo_mutes
                     .entry(item.app_key.clone())
                     .or_insert(muted);
@@ -2207,7 +2512,15 @@ impl WasapiRuntime {
                 }
             }
 
-            active_keys_now.insert(item.app_key.clone());
+            let pending_pin=self.pinned_apps.contains_key(&item.app_key)&&!(allow_auto_volume&&allow_auto_mute);
+            #[cfg(feature="recovery-v2-native")]
+            let pending_pin=if self.recovery.is_some()&&self.pinned_apps.contains_key(&item.app_key){
+                !self.known_active_apps.contains(&item.app_key)&&!self.persistent_pin_attempts.handled(&item.app_key)
+            }else{pending_pin};
+            let pending_ceiling=self.safe_new_app_ceiling.is_some()&&!self.seen_safe_ceiling_apps.contains(&item.app_key)&&!allow_auto_volume;
+            #[cfg(feature="recovery-v2-native")]
+            let pending_ceiling=pending_ceiling&&(self.recovery.is_none()||!self.pinned_apps.contains_key(&item.app_key));
+            if !pending_pin&&!pending_ceiling {active_keys_now.insert(item.app_key.clone());}
             new_sessions.push(LiveSession {
                 session_id: item.session_id.clone(),
                 app_key: item.app_key.clone(),
@@ -2229,6 +2542,8 @@ impl WasapiRuntime {
             });
         }
 
+        #[cfg(feature="recovery-v2-native")]
+        if self.recovery.is_some(){active_keys_now.retain(|app|!self.persistent_pin_attempts.failed.contains(app));}
         self.known_active_apps = active_keys_now;
         self.sessions = new_sessions;
         self.initial_scan_done = true;
@@ -2266,12 +2581,22 @@ impl WasapiRuntime {
     /// Single write path for temporary attenuation: user level × ducking × peak guard.
     /// Restores the user's level as soon as no attenuation applies to a session.
     fn apply_gain_stack(&mut self) {
+        #[cfg(feature="recovery-v2-native")]
+        if let Some(recovery)=&mut self.recovery {
+            let targets:Vec<_>=self.sessions.iter().map(|sess|{
+                let eff=effective_volume(&self.ducking,&self.peak_guard,&sess.app_key,sess.volume);
+                (sess.device_id.clone(),sess.session_id.clone(),crate::recovery_native_identity::raw_control_id(&sess.volume_iface),(sess.volume-eff>0.002).then(||ui_to_linear(eff)))
+            }).collect();
+            recovery.gain_targets(&targets);
+            return;
+        }
         for sess in &mut self.sessions {
             let eff = effective_volume(&self.ducking, &self.peak_guard, &sess.app_key, sess.volume);
             let attenuate = sess.volume - eff > 0.002;
             match self.attenuated.get_mut(&sess.session_id) {
                 Some(att) => {
                     if attenuate {
+                        att.restore_retry = Default::default();
                         if (att.applied_volume - eff).abs() > 0.002
                             && write_session_volume(&sess.volume_iface, eff).is_ok()
                         {
@@ -2279,10 +2604,16 @@ impl WasapiRuntime {
                         }
                         att.user_volume = sess.volume;
                     } else {
-                        if let Err(err) = write_session_volume(&sess.volume_iface, sess.volume) {
-                            tracing::warn!("restore {} failed: {err}", sess.app_key);
+                        // Failure must not discard ownership or the crash
+                        // journal entry. Retry on later ticks; avoid flooding
+                        // logs while the same device remains unresponsive.
+                        att.user_volume = sess.volume;
+                        let result = att.restore_retry.record(write_session_volume(&sess.volume_iface, sess.volume));
+                        if result.confirmed {
+                            self.attenuated.remove(&sess.session_id);
+                        } else if let Some(err) = result.first_error {
+                            tracing::warn!("restore {} unconfirmed; keeping recovery entry: {err}", sess.app_key);
                         }
-                        self.attenuated.remove(&sess.session_id);
                     }
                 }
                 None => {
@@ -2293,6 +2624,7 @@ impl WasapiRuntime {
                                 app_key: sess.app_key.clone(),
                                 user_volume: sess.volume,
                                 applied_volume: eff,
+                                restore_retry: Default::default(),
                             },
                         );
                     }
@@ -2302,11 +2634,28 @@ impl WasapiRuntime {
     }
 
     /// Writes the user's level for every session of `app_key` (through the gain stack).
-    fn write_app_user_volume(&mut self, app_key: &str, user: f32) {
+    fn write_app_user_volume(&mut self, app_key: &str, user: f32) -> bool {
+        let mut confirmed=true;
         let user = user.clamp(0.0, 1.0);
         let eff = effective_volume(&self.ducking, &self.peak_guard, app_key, user);
         for sess in &mut self.sessions {
             if sess.app_key != app_key {
+                continue;
+            }
+            #[cfg(feature="recovery-v2-native")]
+            if let Some(recovery)=&mut self.recovery {
+                let Some(intended)=recovery_v2::schema::NativeValue::volume(ui_to_linear(user))else{confirmed=false;continue;};
+                let (scope,guid)=recovery.manual_context(&sess.device_id,&sess.session_id,crate::recovery_native_identity::raw_control_id(&sess.volume_iface),intended);
+                let context=guid.as_ref().map_or(std::ptr::null(),|g|g as *const _);
+                match unsafe{sess.volume_iface.SetMasterVolume(ui_to_linear(user),context)} {
+                    Ok(())=>{
+                        match unsafe{sess.volume_iface.GetMasterVolume()}.ok().filter(|v|recovery_v2::schema::NativeValue::volume(*v).is_some()){
+                            Some(actual)=>{sess.volume=linear_to_ui(actual); if recovery_v2::schema::NativeValue::volume(actual)==Some(intended){recovery.manual_succeeded(scope.as_ref());}else{confirmed=false;}}
+                            None=>confirmed=false,
+                        }
+                    }
+                    Err(e)=>{confirmed=false;tracing::warn!("manual app volume write unconfirmed: {e}");},
+                }
                 continue;
             }
             sess.volume = user;
@@ -2315,8 +2664,9 @@ impl WasapiRuntime {
                     att.user_volume = user;
                     att.applied_volume = eff;
                 }
-            }
+            } else {confirmed=false;}
         }
+        confirmed
     }
 
     /// Ends all ducking / peak limiting / solo and puts every app back at the user's level.
@@ -2550,6 +2900,11 @@ impl WasapiRuntime {
     }
 
     fn advance_scene_fade(&mut self, dt: Duration) -> bool {
+        #[cfg(feature="recovery-v2-native")]
+        if self.scene_fade_automatic&&self.recovery.as_ref().is_some_and(|r|!r.allow_automatic_profile()){
+            self.scene_fade=None;
+            return false;
+        }
         let Some(ref mut fade) = self.scene_fade else {
             return false;
         };
@@ -2729,6 +3084,8 @@ impl WasapiRuntime {
     }
 
     fn meter_interval(&self) -> Duration {
+        #[cfg(feature="recovery-v2-native")]
+        if self.recovery.as_ref().is_some_and(|r|r.needs_service()) {return Duration::from_millis(5);}
         if self.is_idle() {
             Duration::from_millis(100)
         } else {
@@ -2795,11 +3152,12 @@ impl WasapiRuntime {
 
         for app_key in order {
             let items = &grouped_map[&app_key];
-            if self.hidden_app_keys.contains(&app_key) {
-                continue;
-            }
             let any_sys_svc = items.iter().all(|i| i.is_system_service);
-            if self.hide_system_apps && any_sys_svc {
+            if display_group_hidden(
+                self.hidden_app_keys.contains(&app_key),
+                self.hide_system_apps,
+                any_sys_svc,
+            ) {
                 continue;
             }
 
@@ -2902,8 +3260,11 @@ impl WasapiRuntime {
             .values()
             .filter(|p| {
                 !active_app_keys.contains(&p.app_key)
-                    && !self.hidden_app_keys.contains(&p.app_key)
-                    && !(self.hide_system_apps && is_background_service_exe(&p.app_key))
+                    && !display_group_hidden(
+                        self.hidden_app_keys.contains(&p.app_key),
+                        self.hide_system_apps,
+                        is_background_service_exe(&p.app_key),
+                    )
             })
             .collect();
         inactive_pinned.sort_by(|a, b| a.app_name.cmp(&b.app_name));
@@ -2983,6 +3344,7 @@ impl WasapiRuntime {
         });
 
         AudioSnapshot {
+            runtime_audio_revision: snapshot_state::next_revision(),
             outputs: self.outputs.clone(),
             inputs: self.inputs.clone(),
             default_output_id: self.active_render_id.clone(),
@@ -3000,12 +3362,13 @@ impl WasapiRuntime {
     }
 
     fn set_default_device(&mut self, device_id: &str, flow: DeviceFlow) -> Result<(), String> {
-        // Only an output may become the auto-restore target: a microphone id here would never be
-        // found among the outputs and would silently switch auto-restore off.
+        // Change the preference only after the explicit setter succeeds; an
+        // input choice must never become an automatic render-output target.
+        let windows_flow=match flow { DeviceFlow::Render => eRender, DeviceFlow::Capture => eCapture };
+        set_default_endpoint_policy(&self.enumerator,windows_flow,device_id)?;
         if flow == DeviceFlow::Render {
-            self.preferred_output_id = Some(device_id.to_string());
+            self.output_restore.selected(device_id);
         }
-        set_default_endpoint_policy(device_id)?;
         self.reconnect_endpoints_if_changed(true);
         self.refresh_devices_and_sessions();
         Ok(())
@@ -3221,21 +3584,45 @@ impl WasapiRuntime {
         }
     }
 
-    fn apply_single_app_volume(&mut self, app_key: &str, volume: f32) {
+    fn apply_single_app_volume(&mut self, app_key: &str, volume: f32) -> bool {
         if let Some(ref mut fade) = self.scene_fade {
             fade.app_fades.remove(app_key);
         }
         let clamped = volume.clamp(0.0, 1.0);
-        self.write_app_user_volume(app_key, clamped);
+        let confirmed=self.write_app_user_volume(app_key, clamped);
         if let Some(pinned) = self.pinned_apps.get_mut(app_key) {
             pinned.volume = clamped;
         }
+        confirmed
     }
 
+    /// Resolve and write on the same COM worker. A disappeared pin, system process,
+    /// DCA, solo, locked target or colliding app identity must not change anything.
+    #[cfg(feature="local-control-v1")]
+    fn local_app_write(&mut self, action:flowmix_local_control::Command)->flowmix_local_control::Result<()>{
+        use flowmix_local_control::{Command,Failure};
+        let key=match &action{
+            Command::AppVolume{app_key,percent} if *percent<=100=>app_key,
+            Command::AppMute{app_key,..}=>app_key,
+            _=>return Err(Failure::new("invalid_request","Not an application write"))
+        };
+        if crate::shutdown_started(){return Err(Failure::new("not_ready","FlowMix is closing"))}
+        flowmix_local_control::guard::writable(
+            key,
+            self.locked_app_keys.contains(key) || self.dca_groups.contains_key(key) || !self.soloed_apps.is_empty(),
+            self.sessions.iter().map(|s|(s.app_key.as_str(),s.exe_path.as_str(),s.is_system_service||s.is_system_sounds))
+        )?;
+        let ok=match action{
+            Command::AppVolume{app_key,percent}=>self.apply_single_app_volume(&app_key,percent as f32/100.0),
+            Command::AppMute{app_key,muted}=>self.apply_single_app_mute(&app_key,muted),
+            _=>unreachable!()
+        };
+        if ok{Ok(())}else{Err(Failure::new("outcome_unknown","One or more live session writes unconfirmed; inspect current value"))}
+    }
     fn set_app_volume(&mut self, app_key: &str, volume: f32) -> Result<(), String> {
         let clamped = volume.clamp(0.0, 1.0);
         let prev_leader = self.current_app_volume(app_key).unwrap_or(clamped);
-        self.apply_single_app_volume(app_key, clamped);
+        let mut confirmed=self.apply_single_app_volume(app_key, clamped);
 
         if let Some(group_id) = self.dca_groups.get(app_key).cloned() {
             let peers: Vec<(String, f32)> = self
@@ -3247,10 +3634,10 @@ impl WasapiRuntime {
                 .filter_map(|(k, _)| self.current_app_volume(k).map(|v| (k.clone(), v)))
                 .collect();
             for (peer_key, peer_vol) in compute_dca_peer_volumes(prev_leader, clamped, &peers) {
-                self.apply_single_app_volume(&peer_key, peer_vol);
+                confirmed&=self.apply_single_app_volume(&peer_key, peer_vol);
             }
         }
-        Ok(())
+        if confirmed{Ok(())}else{Err("one or more application volume writes unconfirmed".into())}
     }
 
     fn set_app_balance(&mut self, app_key: &str, balance: f32) -> Result<(), String> {
@@ -3279,6 +3666,18 @@ impl WasapiRuntime {
                 if let Some(ref mut fade) = self.scene_fade {
                     fade.app_fades.remove(&sess.app_key);
                 }
+                #[cfg(feature="recovery-v2-native")]
+                if let Some(recovery)=&mut self.recovery {
+                    let intended=recovery_v2::schema::NativeValue::volume(ui_to_linear(clamped)).ok_or_else(||"invalid volume".to_string())?;
+                    let (scope,guid)=recovery.manual_context(&sess.device_id,&sess.session_id,crate::recovery_native_identity::raw_control_id(&sess.volume_iface),intended);
+                    let context=guid.as_ref().map_or(std::ptr::null(),|g|g as *const _);
+                    unsafe{sess.volume_iface.SetMasterVolume(ui_to_linear(clamped),context)}.map_err(|e|format!("ISimpleAudioVolume::SetMasterVolume failed: {e}"))?;
+                    let actual=unsafe{sess.volume_iface.GetMasterVolume()}.ok().filter(|v|recovery_v2::schema::NativeValue::volume(*v).is_some()).ok_or_else(||"manual volume write readback unconfirmed".to_string())?;
+                    sess.volume=linear_to_ui(actual);
+                    if recovery_v2::schema::NativeValue::volume(actual)!=Some(intended){return Err("manual volume differs from requested value".into());}
+                    recovery.manual_succeeded(scope.as_ref());
+                    break;
+                }
                 let eff =
                     effective_volume(&self.ducking, &self.peak_guard, &sess.app_key, clamped);
                 write_session_volume(&sess.volume_iface, eff)?;
@@ -3293,20 +3692,36 @@ impl WasapiRuntime {
         Ok(())
     }
 
-    fn apply_single_app_mute(&mut self, app_key: &str, muted: bool) {
+    fn apply_single_app_mute(&mut self, app_key: &str, muted: bool) -> bool {
+        let mut confirmed=true;
         for sess in &mut self.sessions {
             if sess.app_key == app_key {
-                let _ = unsafe { sess.volume_iface.SetMute(muted, std::ptr::null()) };
-                sess.muted = muted;
+                #[cfg(feature="recovery-v2-native")]
+                if let Some(recovery)=&mut self.recovery {
+                    let (scope,guid)=recovery.manual_context(&sess.device_id,&sess.session_id,crate::recovery_native_identity::raw_control_id(&sess.volume_iface),recovery_v2::schema::NativeValue::Mute(muted));
+                    let context=guid.as_ref().map_or(std::ptr::null(),|g|g as *const _);
+                    match unsafe{sess.volume_iface.SetMute(muted,context)} {
+                        Ok(())=>{
+                            match unsafe{sess.volume_iface.GetMute()}{
+                                Ok(actual)=>{sess.muted=actual.as_bool();if sess.muted==muted{recovery.manual_succeeded(scope.as_ref());}else{confirmed=false;}}
+                                Err(_)=>confirmed=false,
+                            }
+                        }
+                        Err(e)=>{confirmed=false;tracing::warn!("manual app mute write unconfirmed: {e}");},
+                    }
+                    continue;
+                }
+                if unsafe{sess.volume_iface.SetMute(muted,std::ptr::null())}.is_ok(){sess.muted=muted;}else{confirmed=false;}
             }
         }
         if let Some(pinned) = self.pinned_apps.get_mut(app_key) {
             pinned.muted = muted;
         }
+        confirmed
     }
 
     fn set_app_mute(&mut self, app_key: &str, muted: bool) -> Result<(), String> {
-        self.apply_single_app_mute(app_key, muted);
+        let mut confirmed=self.apply_single_app_mute(app_key, muted);
         if self.soloed_apps.is_empty() {
             if let Some(group_id) = self.dca_groups.get(app_key).cloned() {
                 let peer_keys: Vec<String> = self
@@ -3320,16 +3735,26 @@ impl WasapiRuntime {
                     .map(|(k, _)| k.clone())
                     .collect();
                 for pk in peer_keys {
-                    self.apply_single_app_mute(&pk, muted);
+                    confirmed&=self.apply_single_app_mute(&pk, muted);
                 }
             }
         }
-        Ok(())
+        if confirmed{Ok(())}else{Err("one or more application mute writes unconfirmed".into())}
     }
 
     fn set_session_mute(&mut self, session_id: &str, muted: bool) -> Result<(), String> {
         for sess in &mut self.sessions {
             if sess.session_id == session_id {
+                #[cfg(feature="recovery-v2-native")]
+                if let Some(recovery)=&mut self.recovery {
+                    let (scope,guid)=recovery.manual_context(&sess.device_id,&sess.session_id,crate::recovery_native_identity::raw_control_id(&sess.volume_iface),recovery_v2::schema::NativeValue::Mute(muted));
+                    let context=guid.as_ref().map_or(std::ptr::null(),|g|g as *const _);
+                    unsafe{sess.volume_iface.SetMute(muted,context)}.map_err(|e|format!("ISimpleAudioVolume::SetMute failed: {e}"))?;
+                    sess.muted=unsafe{sess.volume_iface.GetMute()}.map_err(|e|format!("manual mute readback unconfirmed: {e}"))?.as_bool();
+                    if sess.muted!=muted{return Err("manual mute differs from requested value".into());}
+                    recovery.manual_succeeded(scope.as_ref());
+                    break;
+                }
                 unsafe { sess.volume_iface.SetMute(muted, std::ptr::null()) }
                     .map_err(|e| format!("ISimpleAudioVolume::SetMute failed: {e}"))?;
                 sess.muted = muted;
@@ -3340,6 +3765,12 @@ impl WasapiRuntime {
     }
 
     fn set_app_solo(&mut self, app_key: &str, solo: bool) {
+        #[cfg(feature="recovery-v2-native")]
+        if let Some(recovery)=&mut self.recovery {
+            if solo {self.soloed_apps.insert(app_key.to_string());}else{self.soloed_apps.remove(app_key);}
+            recovery.set_solo(self.soloed_apps.iter().cloned().collect());
+            return;
+        }
         if solo {
             if self.soloed_apps.is_empty() {
                 let mut seen: HashMap<String, bool> = HashMap::new();
@@ -3380,6 +3811,12 @@ impl WasapiRuntime {
     }
 
     fn restore_solo_if_active(&mut self) {
+        #[cfg(feature="recovery-v2-native")]
+        if let Some(recovery)=&mut self.recovery {
+            self.soloed_apps.clear();
+            recovery.set_solo(Default::default());
+            return;
+        }
         if !self.soloed_apps.is_empty() || !self.pre_solo_mutes.is_empty() {
             self.soloed_apps.clear();
             let restore = std::mem::take(&mut self.pre_solo_mutes);
@@ -3390,6 +3827,8 @@ impl WasapiRuntime {
     }
 
     fn unmute_all_apps(&mut self) {
+        #[cfg(feature="recovery-v2-native")]
+        if let Some(recovery)=&mut self.recovery {recovery.set_solo(Default::default());}
         self.soloed_apps.clear();
         self.pre_solo_mutes.clear();
         let keys: Vec<String> = self
@@ -3443,7 +3882,16 @@ impl WasapiRuntime {
         out
     }
 
-    fn apply_profile(&mut self, profile: &AudioProfile) -> Result<(), String> {
+    fn apply_profile(&mut self, profile: &AudioProfile,automatic:bool) -> Result<(), String> {
+        #[cfg(feature="recovery-v2-native")]
+        {
+            if automatic&&self.recovery.as_ref().is_some_and(|r|!r.allow_automatic_profile()){
+                return Err("automatic profile paused while audio recovery requires review".into());
+            }
+            self.scene_fade_automatic=automatic;
+        }
+        #[cfg(not(feature="recovery-v2-native"))]
+        let _=automatic;
         if let Some(ref primary) = profile.output_device_id {
             // Use only configured outputs and a fresh complete render device list.
             // If both are missing (or enumeration failed) keep Windows' current output.
@@ -3451,8 +3899,8 @@ impl WasapiRuntime {
                 let chosen=if active.contains(&primary.to_ascii_lowercase()) {Some(primary)}
                     else {profile.fallback_output_device_id.as_ref().filter(|id| active.contains(&id.to_ascii_lowercase()))};
                 if let Some(out_id)=chosen {
-                    match set_default_endpoint_policy(out_id) {
-                        Ok(()) => self.preferred_output_id=Some(out_id.clone()),
+                    match set_default_endpoint_policy(&self.enumerator,eRender,out_id) {
+                        Ok(()) => self.output_restore.selected(out_id),
                         Err(e) => tracing::warn!("Profile output change failed: {e}"),
                     }
                 }
@@ -3460,7 +3908,9 @@ impl WasapiRuntime {
         }
         if let Some(ref in_id) = profile.input_device_id {
             if self.inputs.iter().any(|d| &d.id == in_id) {
-                let _ = set_default_endpoint_policy(in_id);
+                if let Err(e)=set_default_endpoint_policy(&self.enumerator,eCapture,in_id) {
+                    tracing::warn!("Profile input change failed: {e}");
+                }
             }
         }
         self.reconnect_endpoints_if_changed(true);
@@ -3502,8 +3952,8 @@ impl WasapiRuntime {
         }
 
         self.process_peak.cancel();
-        self.app_meter_context.lock().update(&profile.ducking,true);
         self.ducking.update_config(profile.ducking.clone());
+        self.app_meter_context.lock().update(&self.ducking.config,true);
         self.active_profile_id = Some(profile.id.clone());
         self.active_profile_app_keys = profile
             .app_settings
@@ -3640,6 +4090,10 @@ pub fn spawn_audio_engine(
     let meters_thread = Arc::clone(&latest_meters);
     let app_meter_context = Arc::new(parking_lot::Mutex::new(AppMeterContext::new(&initial_ducking)));
     let app_meter_context_thread = Arc::clone(&app_meter_context);
+    #[cfg(feature="recovery-v2-native")]
+    let recovery_review=Arc::new(parking_lot::Mutex::new(crate::recovery_runtime::unavailable_review()));
+    #[cfg(feature="recovery-v2-native")]
+    let recovery_review_thread=recovery_review.clone();
 
     let join_handle = std::thread::Builder::new()
         .name("flowmix-com-mta".to_string())
@@ -3692,6 +4146,10 @@ pub fn spawn_audio_engine(
                     .as_ref()
                     .map(|_| crate::logging::app_data_dir().join("volatile_state.json")),
                 app_meter_context_thread,
+                #[cfg(feature="recovery-v2-native")]
+                recovery_review_thread,
+                #[cfg(feature="recovery-v2-native")]
+                registered_notifier,
             );
 
             let _ = ready_tx.send(Ok(()));
@@ -3726,6 +4184,20 @@ pub fn spawn_audio_engine(
                                     per_app_routing_supported: runtime.policy_router.is_supported(),
                                 };
                                 let _ = resp.send(Ok(report));
+                            }
+                            #[cfg(feature="local-control-v1")]
+                            AudioCommand::LocalAppWrite{action,resp}=>{
+                                runtime.refresh_devices_and_sessions();
+                                let r=runtime.local_app_write(action);
+                                topology_changed_by_cmd = true;
+                                let _=resp.send(r);
+                            }
+                            #[cfg(feature="midi-surface-v2")]
+                            AudioCommand::MidiSurfaceIo{request,resp}=>{
+                                let write=request.write.is_some();
+                                let result=runtime.midi_surface_io(request);
+                                if write {topology_changed_by_cmd=true;}
+                                let _=resp.send(result);
                             }
                             AudioCommand::GetSnapshot { resp } => {
                                 runtime.refresh_devices_and_sessions();
@@ -3916,14 +4388,29 @@ pub fn spawn_audio_engine(
                             AudioCommand::GetPinnedApps { resp } => {
                                 let _ = resp.send(runtime.pinned_list());
                             }
-                            AudioCommand::SetDuckingConfig { config, resp } => {
+                            #[cfg(feature="recovery-v2-native")]
+                            AudioCommand::RefreshRecoveryReview{resp}=>{
+                                if let Some(recovery)=&mut runtime.recovery{recovery.request_review_refresh(resp);}
+                                else{let _=resp.send(Err("recovery runtime unavailable".into()));}
+                            }
+                            #[cfg(feature="recovery-v2-native")]
+                            AudioCommand::PrepareRecoveryReview{row_id,candidate_id,expected_revision,resp}=>{
+                                if let Some(recovery)=&mut runtime.recovery{recovery.request_review_prepare(row_id,candidate_id,expected_revision,resp);}
+                                else{let _=resp.send(Err("recovery runtime unavailable".into()));}
+                            }
+                            #[cfg(feature="recovery-v2-native")]
+                            AudioCommand::ConfirmRecoveryReview{ticket_id,resp}=>{
+                                if let Some(recovery)=&mut runtime.recovery{recovery.request_review_confirm(ticket_id,resp);}
+                                else{let _=resp.send(Err("recovery runtime unavailable".into()));}
+                            }
+                            AudioCommand::SetDuckingConfig { config, force_context_epoch, resp } => {
                                 if !config.enabled && !runtime.ducking.manual_hold {
                                     runtime.ducking.reset();
                                 }
-                                if runtime.app_meter_context.lock().update(&config,false) {
+                                runtime.ducking.update_config(config);
+                                if runtime.app_meter_context.lock().update(&runtime.ducking.config,force_context_epoch) {
                                     runtime.process_peak.cancel();
                                 }
-                                runtime.ducking.update_config(config);
                                 runtime.apply_gain_stack();
                                 topology_changed_by_cmd = true;
                                 let _ = resp.send(Ok(()));
@@ -3933,9 +4420,9 @@ pub fn spawn_audio_engine(
                                 topology_changed_by_cmd = true;
                                 let _ = resp.send(());
                             }
-                            AudioCommand::ApplyProfile { profile, resp } => {
+                            AudioCommand::ApplyProfile { profile, automatic, resp } => {
                                 let res = runtime
-                                    .apply_profile(&profile)
+                                    .apply_profile(&profile,automatic)
                                     .map(|_| runtime.build_snapshot());
                                 topology_changed_by_cmd = true;
                                 let _ = resp.send(res);
@@ -4179,12 +4666,32 @@ pub fn spawn_audio_engine(
                             AudioCommand::SetManualDuckHold { hold } => {
                                 runtime.ducking.set_manual_hold(hold);
                             }
+                            AudioCommand::SetUiDuckHold { source, hold, issued_at } => {
+                                runtime.ducking.set_ui_manual_hold(source, hold, issued_at);
+                            }
                             AudioCommand::Shutdown { resp } => {
                                 runtime.scene_fade = None;
                                 runtime.sleep_fade = None;
                                 runtime.release_all_attenuation();
                                 runtime.restore_profile_routes_for_shutdown(app_handle.as_ref());
-                                tracing::info!("audio engine shut down; app volumes restored");
+                                #[cfg(feature="recovery-v2-native")]
+                                if let Some(recovery)=&mut runtime.recovery {
+                                    if recovery.shutdown(){tracing::info!("recovery v2 shutdown: live tracked restoration confirmed");}
+                                    else{tracing::warn!("recovery v2 shutdown: unresolved or unconfirmed; durable evidence retained for manual review");}
+                                }
+                                let legacy_recovery=true;
+                                #[cfg(feature="recovery-v2-native")]
+                                let legacy_recovery=legacy_recovery&&runtime.recovery.is_none();
+                                let recovery = runtime.build_journal();
+                                if legacy_recovery&&recovery.is_empty() {
+                                    tracing::info!("audio engine shutdown: no tracked volume/mute recovery entries remain");
+                                } else if legacy_recovery {
+                                    tracing::warn!(
+                                        pending_volumes = recovery.app_volumes.len(),
+                                        pending_mutes = recovery.app_mutes.len(),
+                                        "audio engine shutdown: restoration unconfirmed; journal flush attempted"
+                                    );
+                                }
                                 exit_ack = Some(resp);
                                 break;
                             }
@@ -4303,6 +4810,10 @@ pub fn spawn_audio_engine(
                         }
                     }
 
+                    #[cfg(feature="recovery-v2-native")]
+                    if let Some(recovery)=&mut runtime.recovery {
+                        if recovery.tick(){if let Some(app)=&app_handle{let _=app.emit("recovery://changed",());}}
+                    }
                     runtime.sync_journal(false);
                     None
                     },
@@ -4365,6 +4876,8 @@ pub fn spawn_audio_engine(
         worker_thread: join_handle.thread().clone(),
         latest_meters,
         app_meter_context,
+        #[cfg(feature="recovery-v2-native")]
+        recovery_review,
     })
 }
 
@@ -4467,52 +4980,8 @@ fn enumerate_capture_device_meters(
     slots
 }
 
-fn snapshot_signature(snap: &AudioSnapshot) -> String {
-    let mut sig = format!(
-        "{:?}|{:?}|{:.2}|{}|{}|{}|{}|{:?}|{:?}|",
-        snap.default_output_id,
-        snap.default_input_id,
-        snap.master_volume,
-        snap.master_muted,
-        snap.default_input_muted,
-        snap.ducking_active,
-        snap.per_app_routing_supported,
-        snap.active_profile_id,
-        snap.sleep_fade_remaining_sec
-    );
-    for d in &snap.outputs {
-        sig.push_str(&format!(
-            "O:{}:{}:{}:{}:{}:{}:{},",
-            d.id,
-            d.is_default,
-            (d.volume * 100.0).round(),
-            d.sample_rate_hz,
-            d.bits_per_sample,
-            d.is_float,
-            d.channels
-        ));
-    }
-    for g in &snap.groups {
-        sig.push_str(&format!(
-            "G:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{:.2}:{}:{};",
-            g.group_id,
-            g.device_id,
-            g.is_active,
-            g.is_pinned,
-            g.is_locked,
-            g.is_muted,
-            g.is_soloed,
-            g.is_ducked,
-            g.short_device_name,
-            g.dca_group,
-            g.is_peak_guarded,
-            g.peak_guard_active,
-            g.volume,
-            (g.balance * 100.0).round(),
-            g.sessions.len()
-        ));
-    }
-    sig
+fn snapshot_signature(snap: &AudioSnapshot) -> Vec<u8> {
+    snapshot_state::signature(snap)
 }
 
 fn pick_toggle_device_id(
@@ -4542,14 +5011,43 @@ fn pick_toggle_device_id(
     outputs.first().map(|d| d.id.clone())
 }
 
-fn set_default_endpoint_policy(device_id: &str) -> Result<(), String> {
-    let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
-    let pcwstr = PCWSTR(wide.as_ptr());
-
-    for role in [eConsole, eMultimedia, eCommunications] {
-        policy_com::set_default_endpoint(pcwstr, role)?;
+fn validate_active_default_target(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, device_id: &str) -> Result<(), String> {
+    // Verify that the requested endpoint is currently active in this direction.
+    // A microphone may never be used as a render target (or vice versa).
+    let devices=unsafe { enumerator.EnumAudioEndpoints(flow,DEVICE_STATE_ACTIVE) }.map_err(|e|e.to_string())?;
+    let count=unsafe { devices.GetCount() }.map_err(|e|e.to_string())?;
+    let mut found=false;
+    for i in 0..count {
+        let device=unsafe { devices.Item(i) }.map_err(|e|e.to_string())?;
+        let id=pwstr_to_string_free(unsafe { device.GetId() }.map_err(|e|e.to_string())?);
+        if id==device_id {found=true;}
     }
+    if !found {return Err("Default endpoint is no longer active for requested direction".into());}
     Ok(())
+}
+
+fn set_default_endpoint_policy(enumerator: &IMMDeviceEnumerator, flow: EDataFlow, device_id: &str) -> Result<(), String> {
+    validate_active_default_target(enumerator,flow,device_id)?;
+    let roles=[eConsole,eMultimedia,eCommunications];
+    default_role_tx::set_roles_confirmed(device_id,
+        |index|get_default_device_id_for_role(enumerator,flow,roles[index]),
+        |index,id|{
+            let wide:Vec<u16>=id.encode_utf16().chain(std::iter::once(0)).collect();
+            policy_com::set_default_endpoint(PCWSTR(wide.as_ptr()),roles[index])
+        })
+}
+
+fn restore_default_output_policy(
+    enumerator: &IMMDeviceEnumerator, device_id: &str, expected: [Option<String>; 3],
+) -> Result<(), String> {
+    validate_active_default_target(enumerator,eRender,device_id)?;
+    let roles=[eConsole,eMultimedia,eCommunications];
+    default_role_tx::restore_roles_confirmed(device_id,expected,
+        |index|get_default_device_id_for_role(enumerator,eRender,roles[index]),
+        |index,id|{
+            let wide:Vec<u16>=id.encode_utf16().chain(std::iter::once(0)).collect();
+            policy_com::set_default_endpoint(PCWSTR(wide.as_ptr()),roles[index])
+        })
 }
 
 fn get_default_device_id(enumerator: &IMMDeviceEnumerator, flow: EDataFlow) -> Option<String> {
@@ -4769,6 +5267,46 @@ mod tests {
     }
 
     #[test]
+    fn target_selection_aba_rotates_meter_epoch_but_numeric_edits_do_not() {
+        let a=DuckingConfig {enabled:true,trigger_app_key:"a.exe".into(),target_app_keys:vec!["music.exe".into()],..Default::default()};
+        let mut ctx=AppMeterContext::new(&a);
+        let first=ctx.generation;
+        let numeric=DuckingConfig{threshold:0.2,duck_level:0.6,release_hold_ms:300,fade_ms:100,..a.clone()};
+        assert!(!ctx.matches_confirmed(&numeric),"persisted numeric change has no engine acknowledgment yet");
+        assert!(!ctx.update(&numeric,false));
+        assert_eq!(ctx.generation,first);
+        assert!(ctx.matches_confirmed(&numeric));
+        assert!(!ctx.matches_confirmed(&a));
+        let b=DuckingConfig{target_app_keys:vec!["other.exe".into()],..a.clone()};
+        assert!(ctx.update(&b,false));
+        assert!(!ctx.matches(&a));
+        assert!(ctx.update(&a,false));
+        assert!(ctx.generation>first && ctx.matches(&a));
+        let before=ctx.generation;
+        assert!(ctx.update(&DuckingConfig{duck_mode:"all_except".into(),whitelist_app_keys:vec!["voice.exe".into()],..a},false));
+        assert!(ctx.generation>before);
+    }
+
+    #[test]
+    fn full_replacement_and_failed_confirmation_invalidate_old_edits() {
+        let a=DuckingConfig{threshold:0.31,..Default::default()};
+        let mut ctx=AppMeterContext::new(&a);
+        let old=ctx.generation;
+        let imported=DuckingConfig{threshold:0.42,..a.clone()};
+        assert!(ctx.matches(&imported),"same nonnumeric context");
+        assert!(!ctx.matches_confirmed(&imported),"cannot tag a pending full replacement as acknowledged");
+        assert!(ctx.update(&imported,true),"full import must rotate epoch even for same source");
+        assert!(ctx.generation>old && ctx.matches_confirmed(&imported));
+        let imported_epoch=ctx.generation;
+        ctx.invalidate_confirmation();
+        assert!(!ctx.matches_confirmed(&imported),"failed engine ACK must not look confirmed");
+        assert_eq!(ctx.generation,imported_epoch,"old exact selection token remains available only to revoke");
+        assert!(ctx.update(&imported,false),"new successful acknowledgement gets a fresh epoch");
+        assert!(ctx.generation>imported_epoch);
+        assert!(ctx.matches_confirmed(&imported));
+    }
+
+    #[test]
     fn opaque_meter_endpoint_coverage_compares_exact_complete_unique_ids() {
         let active = ["Vendor:Headset#Audio", "virtual-render/Media"];
         assert!(exact_meter_endpoint_coverage(active, ["virtual-render/Media", "Vendor:Headset#Audio"]));
@@ -4887,6 +5425,33 @@ mod tests {
         );
         assert_eq!(d1, "discord.exe");
         assert_eq!(dn, "Discord");
+    }
+
+    #[test]
+    fn display_service_filter_preserves_regular_mixed_and_system_sounds_groups() {
+        let service = [true, true].iter().all(|v| *v);
+        let mixed = [true, false].iter().all(|v| *v);
+        for hide in [true, false] {
+            assert_eq!(display_group_hidden(false, hide, service), hide);
+            assert!(!display_group_hidden(false, hide, mixed));
+            assert!(!display_group_hidden(false, hide, false));
+            assert!(display_group_hidden(true, hide, false));
+            assert_eq!(
+                display_group_hidden(false, hide, is_background_service_exe("svchost.exe")),
+                hide
+            );
+            assert!(!display_group_hidden(
+                false,
+                hide,
+                is_background_service_exe("discord.exe")
+            ));
+            // The dedicated Windows system-sounds channel is not a service.
+            assert!(!display_group_hidden(
+                false,
+                hide,
+                is_background_service_exe("__system_sounds__")
+            ));
+        }
     }
 
     #[test]

@@ -1,0 +1,390 @@
+{
+  "columns": 5,
+  "rows": 4,
+  "cellWidth": 184,
+  "cellHeight": 160,
+  "baseline": 150,
+  "frames": {
+    "idle": 0,
+    "walkA": 1,
+    "runA": 2,
+    "jump": 3,
+    "sleep": 4,
+    "walkB": 5,
+    "runB": 6,
+    "blink": 7,
+    "play": 8,
+    "pounce": 9,
+    "walk1": 10,
+    "walk2": 11,
+    "walk3": 12,
+    "walk4": 13,
+    "lookDown": 14,
+    "lookUp": 15,
+    "relaxed": 16,
+    "blink2": 17
+  },
+  "sourceReceipts": [
+    {
+      "source": "FlowMix-cat-poses-v1.png",
+      "sha256": "5d5db19311dcd53183bbf7c601ab9f374912ecaece37346da50e992501523ecc",
+      "frame": "idle",
+      "alpha_bbox": [
+        70,
+        9,
+        378,
+        447
+      ],
+      "crop": [
+        56,
+        0,
+        462,
+        470
+      ],
+      "scale": 0.28,
+      "cell_index": 0
+    },
+    {
+      "source": "FlowMix-cat-poses-v1.png",
+      "sha256": "5d5db19311dcd53183bbf7c601ab9f374912ecaece37346da50e992501523ecc",
+      "frame": "walkA",
+      "alpha_bbox": [
+        540,
+        31,
+        449,
+        429
+      ],
+      "crop": [
+        526,
+        17,
+        1003,
+        474
+      ],
+      "scale": 0.28,
+      "cell_index": 1
+    },
+    {
+      "source": "FlowMix-cat-poses-v1.png",
+      "sha256": "5d5db19311dcd53183bbf7c601ab9f374912ecaece37346da50e992501523ecc",
+      "frame": "runA",
+      "alpha_bbox": [
+        1033,
+        63,
+        501,
+        327
+      ],
+      "crop": [
+        1019,
+        49,
+        1536,
+        404
+      ],
+      "scale": 0.28,
+      "cell_index": 2
+    },
+    {
+      "source": "FlowMix-cat-poses-v1.png",
+      "sha256": "5d5db19311dcd53183bbf7c601ab9f374912ecaece37346da50e992501523ecc",
+      "frame": "jump",
+      "alpha_bbox": [
+        54,
+        489,
+        418,
+        495
+      ],
+      "crop": [
+        40,
+        475,
+        486,
+        998
+      ],
+      "scale": 0.28,
+      "cell_index": 3
+    },
+    {
+      "source": "FlowMix-cat-poses-v1.png",
+      "sha256": "5d5db19311dcd53183bbf7c601ab9f374912ecaece37346da50e992501523ecc",
+      "frame": "sleep",
+      "alpha_bbox": [
+        1068,
+        634,
+        455,
+        317
+      ],
+      "crop": [
+        1054,
+        620,
+        1536,
+        965
+      ],
+      "scale": 0.28,
+      "cell_index": 4
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "walkB",
+      "alpha_bbox": [
+        62,
+        30,
+        444,
+        436
+      ],
+      "crop": [
+        48,
+        16,
+        520,
+        480
+      ],
+      "scale": 0.28,
+      "cell_index": 5
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "runB",
+      "alpha_bbox": [
+        599,
+        40,
+        431,
+        387
+      ],
+      "crop": [
+        585,
+        26,
+        1044,
+        441
+      ],
+      "scale": 0.28,
+      "cell_index": 6
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "blink",
+      "alpha_bbox": [
+        1100,
+        23,
+        373,
+        446
+      ],
+      "crop": [
+        1086,
+        9,
+        1487,
+        483
+      ],
+      "scale": 0.28,
+      "cell_index": 7
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "play",
+      "alpha_bbox": [
+        48,
+        586,
+        449,
+        372
+      ],
+      "crop": [
+        34,
+        572,
+        511,
+        972
+      ],
+      "scale": 0.28,
+      "cell_index": 8
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "pounce",
+      "alpha_bbox": [
+        577,
+        519,
+        460,
+        420
+      ],
+      "crop": [
+        563,
+        505,
+        1051,
+        953
+      ],
+      "scale": 0.28,
+      "cell_index": 9
+    },
+    {
+      "source": "FlowMix-cat-poses-v2.png",
+      "sha256": "83e5ef19c61a5873aaf649c089e7beadd1a5ace79746f8d0b772cce27ba30e18",
+      "frame": "yarn",
+      "alpha_bbox": [
+        1177,
+        679,
+        219,
+        150
+      ],
+      "crop": [
+        1163,
+        665,
+        1410,
+        843
+      ],
+      "scale": 0.28,
+      "cell_index": null
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "walk1",
+      "alpha_bbox": [
+        15,
+        12,
+        179,
+        161
+      ],
+      "crop": [
+        10,
+        7,
+        199,
+        178
+      ],
+      "scale": 0.74,
+      "cell_index": 10
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "walk2",
+      "alpha_bbox": [
+        207,
+        12,
+        179,
+        161
+      ],
+      "crop": [
+        202,
+        7,
+        391,
+        178
+      ],
+      "scale": 0.74,
+      "cell_index": 11
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "walk3",
+      "alpha_bbox": [
+        396,
+        12,
+        183,
+        158
+      ],
+      "crop": [
+        391,
+        7,
+        584,
+        175
+      ],
+      "scale": 0.74,
+      "cell_index": 12
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "walk4",
+      "alpha_bbox": [
+        595,
+        12,
+        173,
+        161
+      ],
+      "crop": [
+        590,
+        7,
+        768,
+        178
+      ],
+      "scale": 0.74,
+      "cell_index": 13
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "lookDown",
+      "alpha_bbox": [
+        24,
+        209,
+        144,
+        161
+      ],
+      "crop": [
+        19,
+        204,
+        173,
+        375
+      ],
+      "scale": 0.74,
+      "cell_index": 14
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "lookUp",
+      "alpha_bbox": [
+        205,
+        196,
+        161,
+        173
+      ],
+      "crop": [
+        200,
+        191,
+        371,
+        374
+      ],
+      "scale": 0.74,
+      "cell_index": 15
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "relaxed",
+      "alpha_bbox": [
+        410,
+        197,
+        144,
+        172
+      ],
+      "crop": [
+        405,
+        192,
+        559,
+        374
+      ],
+      "scale": 0.74,
+      "cell_index": 16
+    },
+    {
+      "source": "FlowMix-cat-poses-v3-192px.webp",
+      "sha256": "da3d1dd1f95c7eb06014c54b130837de95c7d4b36e424e85ff1cadb177d30be2",
+      "frame": "blink2",
+      "alpha_bbox": [
+        594,
+        198,
+        153,
+        171
+      ],
+      "crop": [
+        589,
+        193,
+        752,
+        374
+      ],
+      "scale": 0.74,
+      "cell_index": 17
+    }
+  ]
+}

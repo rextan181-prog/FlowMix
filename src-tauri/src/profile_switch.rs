@@ -12,8 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Default)]
 pub(crate) struct Coordinator {
     pub(crate) serial: tokio::sync::Mutex<()>,
-    /// Only a marker loaded from a previous process blocks automation; a
-    /// marker created by this process is backed by its live ownership tracker.
+    /// A marker loaded from a previous process, or an explicitly failed restore
+    /// in this process, blocks automation until a confirmed manual profile choice.
     recovery_pending: AtomicBool,
 }
 
@@ -23,6 +23,15 @@ impl Coordinator {
     }
     pub(crate) fn recovery_pending(&self) -> bool {
         self.recovery_pending.load(Ordering::Acquire)
+    }
+}
+
+/// Caller holds the profile coordinator lock. The durable marker already exists
+/// (temporary entry saved it); preserve it and prevent further automatic scenes.
+pub(crate) fn pause_unconfirmed_restore_locked(st: &InnerAppState) {
+    if st.store.lock().config.temporary_profile_recovery.is_some() {
+        st.profile_switch.recovery_pending.store(true, Ordering::Release);
+        tracing::warn!("Temporary restoration failed; automatic profile changes paused until explicit selection");
     }
 }
 
@@ -123,6 +132,8 @@ async fn apply_with_progress_locked(
     if crate::shutdown_started() {
         return Err("FlowMix is closing".into());
     }
+    let automatic=expected_current.is_some()||rule_id.is_some()||matches!(route_mode,ProfileRouteMode::Temporary|ProfileRouteMode::Restore);
+    if automatic&&!st.audio.recovery_allows_automatic_profile(){return Err("automatic profile paused while audio recovery requires review".into());}
     if let Some(expected) = expected_current {
         let live = st.audio.get_snapshot().await?;
         if live.active_profile_id.as_deref() != Some(expected) {
@@ -173,7 +184,7 @@ async fn apply_with_progress_locked(
     }).collect();
     let target_ducking = profile.ducking.clone();
     let prior_selected_target = prior.active_profile_id.as_deref() == Some(profile_id);
-    let result = st.audio.apply_profile(profile).await;
+    let result = st.audio.apply_profile(profile,automatic).await;
     let snap = match result {
         Ok(snap) if progress.confirm_profile(profile_id, snap.active_profile_id.as_deref()) => snap,
         other => {
@@ -192,7 +203,7 @@ async fn apply_with_progress_locked(
             let rollback = if let Some(mut previous) = rollback_profile {
                 let id = previous.id.clone();
                 previous.ducking = st.store.lock().config.ducking.clone();
-                st.audio.apply_profile(previous).await.and_then(|snap| {
+                st.audio.apply_profile(previous,true).await.and_then(|snap| {
                     if snap.active_profile_id.as_deref() == Some(id.as_str()) { Ok(snap) }
                     else { Err("Previous audio profile was not confirmed".into()) }
                 })
@@ -353,7 +364,7 @@ pub(crate) async fn graceful_restore(app: &AppHandle, st: &InnerAppState) -> Res
         .map_err(|_| "Profile transition still in progress at shutdown")?;
     let route_status = st.audio.restore_temporary_routes_for_shutdown().await?;
     if st.profile_switch.recovery_pending() {
-        return Err("Previous process's temporary routes were never confirmed restored".into());
+        return Err("Temporary route recovery remains unconfirmed; choose a profile explicitly".into());
     }
     let (marker, current, active_rule_id, previous, owned) = {
         let store = st.store.lock();
@@ -407,7 +418,7 @@ pub(crate) async fn graceful_restore(app: &AppHandle, st: &InnerAppState) -> Res
         previous.ducking.isolated_app_meter = false;
         let previous_ducking = previous.ducking.clone();
         let id = previous.id.clone();
-        let restored = st.audio.apply_profile(previous).await?;
+        let restored = st.audio.apply_profile(previous,true).await?;
         if restored.active_profile_id.as_deref() != Some(id.as_str()) {
             return Err("Closing profile restore was not confirmed".into());
         }

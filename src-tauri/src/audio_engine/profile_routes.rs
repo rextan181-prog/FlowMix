@@ -165,6 +165,13 @@ struct Entry {
     owned: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedRestore {
+    app_key: String,
+    previous: Route,
+    actual: Route,
+}
+
 /// Owned state lasts for a temporary automation lease. Windows persists per-app
 /// render policies; if an app exits, retain its confirmed previous/last-applied
 /// pair but never address the old PID. A returning canonical app may be restored
@@ -181,6 +188,9 @@ pub(crate) struct Journal {
     indeterminate: BTreeMap<String, Route>,
     /// Propagate out-of-band changes from temporary to paused permanent plan.
     relinquished: HashSet<String>,
+    /// Verified temporary restorations (including a controlled default fallback)
+    /// are our own changes, not out-of-band edits against the paused permanent plan.
+    confirmed_restores: Vec<ConfirmedRestore>,
     generation: u64,
     sequence: u64,
     pending: Option<Intent>,
@@ -240,6 +250,34 @@ impl Journal {
         std::mem::take(&mut self.relinquished)
     }
 
+    pub(crate) fn take_confirmed_restores(&mut self) -> Vec<ConfirmedRestore> {
+        std::mem::take(&mut self.confirmed_restores)
+    }
+
+    /// Transfer only a confirmed restore whose original baseline matches this
+    /// journal's expectation. Never unsuppress a manual change or uncertain write.
+    pub(crate) fn accept_temporary_restore(&mut self, restore: &ConfirmedRestore) {
+        let key = &restore.app_key;
+        if self.suppressed.contains(key) || self.indeterminate.contains_key(key) {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(key) {
+            if entry.expected == restore.previous {
+                entry.expected = restore.actual.clone();
+            }
+        }
+    }
+
+    fn record_confirmed_restore(&mut self, key: &str, actual: &Route) {
+        if let Some(entry) = self.entries.remove(key) {
+            if entry.owned {
+                self.confirmed_restores.push(ConfirmedRestore {
+                    app_key: key.to_owned(), previous: entry.previous, actual: actual.clone(),
+                });
+            }
+        }
+    }
+
     /// End game automation: restore owned entries when a verified live app is
     /// available. Gone apps stay pending, not addressed through stale PID values.
     pub(crate) fn end(&mut self) {
@@ -274,6 +312,7 @@ impl Journal {
         self.restore_failed.clear();
         self.indeterminate.clear();
         self.relinquished.clear();
+        self.confirmed_restores.clear();
     }
 
     pub(crate) fn status(&self, app_key: &str) -> Option<AppStatus> {
@@ -331,7 +370,7 @@ impl Journal {
             if target == *current {
                 // Already at desired route (possibly an intentional choice by the
                 // user): don't claim an untouched route or fabricate a write.
-                if kind == IntentKind::Restore { self.entries.remove(&app_key); }
+                if kind == IntentKind::Restore { self.record_confirmed_restore(&app_key, current); }
                 continue;
             }
             self.sequence = self.sequence.wrapping_add(1);
@@ -392,7 +431,7 @@ impl Journal {
                     Outcome::Applied
                 }
                 IntentKind::Restore => {
-                    self.entries.remove(key);
+                    self.record_confirmed_restore(key, &intent.target);
                     self.restore_failed.remove(key);
                     Outcome::Restored
                 }
@@ -641,6 +680,69 @@ mod tests {
         assert!(temp.next_intent(&[obs(CHAT,9,10,ep("A"))],&devices).is_none());
         assert!(temp.take_relinquished().contains(CHAT));
         assert!(!temp.blocks_app(CHAT));
+    }
+
+    #[test]
+    fn confirmed_fallback_restore_rebases_only_matching_paused_permanent_plan() {
+        let both=outputs(&["A","B"]); let only_b=outputs(&["B"]);
+        let mut perm=Journal::default(); let mut temp=Journal::default();
+        perm.set_permanent_plan(plan(&[(CHAT,ep("A"))]));
+        assert!(perm.next_intent(&[obs(CHAT,9,10,ep("A"))],&both).is_none());
+        temp.set_plan(plan(&[(CHAT,ep("B"))]));
+        committed(&mut temp,&[obs(CHAT,9,10,ep("A"))],ep("B"),&both);
+        temp.end();
+        committed(&mut temp,&[obs(CHAT,9,10,ep("B"))],Route::SystemDefault,&only_b);
+        let restores=temp.take_confirmed_restores(); assert_eq!(restores.len(),1);
+        assert!(!temp.blocks_app(CHAT));
+        for r in &restores {perm.accept_temporary_restore(r);}
+        let current=[obs(CHAT,9,10,Route::SystemDefault)];
+        assert!(perm.next_intent(&current,&only_b).is_none());
+        assert_eq!(perm.status(CHAT),Some(AppStatus::Observed));
+        committed(&mut perm,&current,ep("A"),&both);
+        let mut different=Journal::default();
+        different.set_permanent_plan(plan(&[(CHAT,ep("X"))]));
+        assert!(different.next_intent(&[obs(CHAT,9,10,ep("X"))],&outputs(&["X"])).is_none());
+        for r in &restores {different.accept_temporary_restore(r);}
+        assert!(different.next_intent(&current,&both).is_none());
+        assert_eq!(different.status(CHAT),Some(AppStatus::Suppressed));
+    }
+
+    #[test]
+    fn confirmed_no_write_restore_can_handoff_own_fallback_but_not_failed_write() {
+        let a=outputs(&["A"]); let b=outputs(&["B"]); let mut perm=Journal::default();
+        let mut temp=Journal::default();
+        perm.set_permanent_plan(plan(&[(CHAT,ep("A"))]));
+        assert!(perm.next_intent(&[obs(CHAT,9,10,ep("A"))],&a).is_none());
+        temp.set_plan(plan(&[(CHAT,ep("B"))]));
+        committed(&mut temp,&[obs(CHAT,9,10,ep("A"))],Route::SystemDefault,&a);
+        temp.end();
+        let current=[obs(CHAT,9,10,Route::SystemDefault)];
+        assert!(temp.next_intent(&current,&b).is_none()); // own fallback already in place
+        let restores=temp.take_confirmed_restores(); assert_eq!(restores.len(),1);
+        for r in &restores {perm.accept_temporary_restore(r);}
+        committed(&mut perm,&current,ep("A"),&a);
+        let both=outputs(&["A","B"]);
+        temp.set_plan(plan(&[(CHAT,ep("B"))]));
+        committed(&mut temp,&[obs(CHAT,9,10,ep("A"))],ep("B"),&both);
+        temp.end();
+        let unchanged=[obs(CHAT,9,10,ep("B"))];
+        let intent=temp.next_intent(&unchanged,&both).unwrap();
+        assert_eq!(temp.acknowledge(&intent,&unchanged),Outcome::NotChanged);
+        assert!(temp.take_confirmed_restores().is_empty());
+    }
+
+    #[test]
+    fn confirmed_restore_handoff_never_unsuppresses_manual_permanent_choice() {
+        let both=outputs(&["A","B"]); let mut perm=Journal::default(); let mut temp=Journal::default();
+        perm.set_permanent_plan(plan(&[(CHAT,ep("A"))]));
+        assert!(perm.next_intent(&[obs(CHAT,9,10,ep("A"))],&both).is_none());
+        perm.manual_override(CHAT);
+        temp.set_plan(plan(&[(CHAT,ep("B"))]));
+        committed(&mut temp,&[obs(CHAT,9,10,ep("A"))],ep("B"),&both);
+        temp.end();
+        committed(&mut temp,&[obs(CHAT,9,10,ep("B"))],ep("A"),&both);
+        for r in &temp.take_confirmed_restores() {perm.accept_temporary_restore(r);}
+        assert_eq!(perm.status(CHAT),Some(AppStatus::Suppressed));
     }
 
     #[test]

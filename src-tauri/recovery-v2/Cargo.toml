@@ -1,0 +1,14 @@
+[package]
+name = "flowmix-recovery-v2-foundation"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.157", features = ["raw_value"] }
+sha2 = { version = "=0.11.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

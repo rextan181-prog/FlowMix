@@ -33,6 +33,37 @@ export function getDeviceDisplayName(
   return alias || cleanDeviceDisplayName(dev.name);
 }
 
+/** Keep the usual labels when they are unique. A duplicate display name gets
+ * a stable short label derived from its endpoint identity, never the raw ID.
+ * This changes display text only — routing always uses the original endpoint ID. */
+export function getDistinctDeviceDisplayLabels(
+  devices: readonly Pick<AudioDevice, "id" | "name">[],
+  aliases?: Record<string, string>,
+): Map<string, string> {
+  const bases = new Map(devices.map((dev) => [dev.id, getDeviceDisplayName(dev, aliases)]));
+  const counts = new Map<string, number>();
+  for (const label of bases.values()) counts.set(label, (counts.get(label) ?? 0) + 1);
+  const used = new Set(bases.values());
+  const labels = new Map<string, string>();
+  // Deterministic ordering also handles the rare case of short-code collisions.
+  for (const [id, base] of [...bases.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    if ((counts.get(base) ?? 0) === 1) {
+      labels.set(id, base);
+      continue;
+    }
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < id.length; i++) hash = Math.imul(hash ^ id.charCodeAt(i), 0x01000193);
+    const code = (hash >>> 0).toString(36).toUpperCase().padStart(7, "0");
+    const start = base + " · " + code;
+    let label = start;
+    let collision = 2;
+    while (used.has(label)) label = start + "-" + collision++;
+    used.add(label);
+    labels.set(id, label);
+  }
+  return labels;
+}
+
 export function isBluetoothHfpDevice(dev?: Pick<AudioDevice, "sample_rate_hz" | "channels"> | null): boolean {
   if (!dev || !dev.sample_rate_hz || dev.sample_rate_hz <= 0) return false;
   return dev.channels === 1 && dev.sample_rate_hz <= 24000;
@@ -147,8 +178,8 @@ const DICT = {
     appearanceTitle: "Make FlowMix yours",
     appearanceLayout: "Choose your layout",
     appearanceTheme: "Choose your theme",
-    appearanceSimpleDesc: "A clean, compact view for quick volume control of your apps.",
-    appearanceStudioDesc: "A full-featured view with channel faders, routing, and AutoEq.",
+    appearanceSimpleDesc: "Daily sound control: master volume, output, profile and app rows. Auto-Ducking and EQ open on demand.",
+    appearanceStudioDesc: "Full mixer console with vertical faders, device buses, routing, automation, MIDI and EQ.",
     appearanceFooter: "Change anytime in Settings. Illustrations are previews only.",
     appearanceDraftHint: "These previews are a draft. Save applies the appearance; cancel or close discards unsaved choices.",
     appearanceSave: "Save appearance",
@@ -255,7 +286,7 @@ const DICT = {
     viewModeLabel: "View",
     viewSimple: "Simple",
     viewStudio: "Studio",
-    viewSimpleTip: "Volume and mute only. Everything else stays in the ⋯ menu of each channel.",
+    viewSimpleTip: "Quick volume, mute and routing with a simplified header. More channel controls remain in the ⋯ menu.",
     viewStudioTip: "Every control: pan, solo, DCA, output buses, hotkeys, rules, MIDI, routing.",
     winDuckFixed: "Windows call ducking is off. Restart Discord or another chat app if a call is already running.",
     doctorBtn: "Fix My Sound",
@@ -579,6 +610,7 @@ const DICT = {
     aeOnlineSourceExpired: "This selection expired. Search again to choose a current source.",
     aeOnlineBusy: "Another online request is still finishing. Try again shortly.",
     aeOnlinePresetUnavailable: "The selected file could not be downloaded. Try again or import a file.",
+    aeOnlineRequestFailed: "The AutoEq request failed in FlowMix. Try again or import a file.",
     aeOnlinePresetTooLarge: "The selected file exceeds 64 KiB. No file was imported.",
     aeOnlinePresetInvalid: "The selected file is invalid or unsupported. No file was imported.",
     aeNoOutput: "Select a default output in Windows",
@@ -735,8 +767,8 @@ const DICT = {
     appearanceTitle: "Настройте FlowMix под себя",
     appearanceLayout: "Выберите вид",
     appearanceTheme: "Выберите тему",
-    appearanceSimpleDesc: "Компактный вид для быстрого управления громкостью приложений.",
-    appearanceStudioDesc: "Полная консоль с фейдерами, маршрутизацией и AutoEq.",
+    appearanceSimpleDesc: "Повседневное управление звуком: общая громкость, выход, профиль и список приложений. Auto-Ducking и EQ открываются по нажатию.",
+    appearanceStudioDesc: "Полная консоль: вертикальные фейдеры, шины устройств, маршрутизация, автоматизация, MIDI и EQ.",
     appearanceFooter: "Изменить можно в настройках. Иллюстрации — только предпросмотр.",
     appearanceDraftHint: "Это черновик. Сохраните внешний вид, чтобы применить его; отмена или закрытие окна сбрасывает несохранённый выбор.",
     appearanceSave: "Сохранить внешний вид",
@@ -843,7 +875,7 @@ const DICT = {
     viewModeLabel: "Вид",
     viewSimple: "Простой",
     viewStudio: "Студия",
-    viewSimpleTip: "Только громкость и mute. Остальное — в меню ⋯ на каждом канале.",
+    viewSimpleTip: "Громкость, mute и выбор выхода в упрощённом микшере. Остальные настройки каналов — в меню ⋯.",
     viewStudioTip: "Все органы управления: панорама, соло, DCA, шины выходов, хоткеи, правила, MIDI, маршрутизация.",
     winDuckFixed: "Приглушение Windows во время звонков выключено. Если звонок уже идёт, перезапустите Discord или другой чат.",
     doctorBtn: "Починить звук",
@@ -1167,6 +1199,7 @@ const DICT = {
     aeOnlineSourceExpired: "Выбор устарел. Выполните поиск заново и выберите источник.",
     aeOnlineBusy: "Другой онлайн-запрос ещё завершается. Повторите попытку чуть позже.",
     aeOnlinePresetUnavailable: "Не удалось скачать выбранный файл. Повторите попытку или импортируйте файл.",
+    aeOnlineRequestFailed: "Не удалось выполнить запрос AutoEq в FlowMix. Повторите попытку или импортируйте файл.",
     aeOnlinePresetTooLarge: "Выбранный файл больше 64 КиБ. Файл не импортирован.",
     aeOnlinePresetInvalid: "Выбранный файл недействителен или не поддерживается. Файл не импортирован.",
     aeNoOutput: "Выберите основной выход в Windows",

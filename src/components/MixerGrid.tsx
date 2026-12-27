@@ -23,6 +23,7 @@ import type {
 import { ChannelStrip } from "./ChannelStrip";
 import { BusStrip } from "./BusStrip";
 import { t, tr } from "../lib/i18n";
+import { serviceFilterState } from "../lib/serviceFilter";
 
 interface MixerGridProps {
   language: AppLanguage;
@@ -37,6 +38,7 @@ interface MixerGridProps {
   simpleMode: boolean;
   showBuses: boolean;
   hideSystemApps: boolean;
+  hideSystemPending?: boolean;
   hiddenApps: HiddenAppConfig[];
   duckingTargetKeys: string[];
   duckingTriggerKey: string;
@@ -96,6 +98,7 @@ export function MixerGrid({
   simpleMode,
   showBuses,
   hideSystemApps,
+  hideSystemPending = false,
   hiddenApps,
   duckingTargetKeys,
   duckingTriggerKey,
@@ -199,6 +202,7 @@ export function MixerGrid({
           g.short_device_name.toLowerCase().includes(q)
       )
     : byOutput;
+  const serviceFilter = serviceFilterState(hideSystemApps, hideSystemPending);
 
   const hasSolo = groups.some((g) => g.is_soloed);
   const hasMuted = groups.some((g) => g.is_muted);
@@ -224,8 +228,7 @@ export function MixerGrid({
   const busDevices: AudioDevice[] = defaultInputDev ? [...outputs, defaultInputDev] : outputs;
 
   return (
-    <main className={"w-full min-w-0 flex-1 bg-studio-bg p-3 overflow-hidden flex flex-col " +
-      (simpleMode ? "min-h-[180px]" : "min-h-min")}>
+    <main className="w-full min-w-0 min-h-min flex-1 bg-studio-bg p-3 overflow-hidden flex flex-col">
       {/* Header Bar */}
       <div className="w-full min-w-0 flex items-center justify-between gap-2 mb-2 shrink-0 flex-wrap">
         <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -265,16 +268,25 @@ export function MixerGrid({
           {/* Background Service Filter */}
           <button
             type="button"
-            onClick={() => onToggleHideSystem(!hideSystemApps)}
-            title={tr(language, "Hide background system and driver services", "Скрыть фоновые службы системы и драйверов")}
-            className={`inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors ${
+            onClick={() => onToggleHideSystem(serviceFilter.nextHide)}
+            disabled={serviceFilter.disabled}
+            aria-busy={hideSystemPending}
+            aria-pressed={serviceFilter.pressed}
+            aria-label={tr(language, "Hide background services", "Скрывать фоновые службы")}
+            title={tr(language,
+              "Only background system/driver services. Windows System Sounds stays visible.",
+              "Только фоновые службы системы и драйверов. Системные звуки Windows останутся видимыми.") + (!hideSystemApps && !visibleGroups.some((g) => g.is_system_service)
+              ? tr(language, " No matching service channels in the current view.", " В текущем списке нет таких каналов.") : "")}
+            className={`inline-flex items-center gap-1 px-2 py-1 text-[10px] font-medium rounded border transition-colors disabled:opacity-60 disabled:cursor-wait ${
               hideSystemApps
                 ? "bg-studio-active border-studio-accent/60 text-studio-accent"
                 : "bg-studio-strip border-studio-border text-studio-muted hover:text-studio-text"
             }`}
           >
             <Filter className="w-3 h-3" />
-            <span>{t(language, "hideSystem")}</span>
+            <span>{serviceFilter.action === "pending" ? tr(language, "Applying…", "Применение…") :
+              serviceFilter.action === "show" ? tr(language, "Show services", "Показать службы") :
+                tr(language, "Hide services", "Скрыть службы")}</span>
           </button>
 
           {/* Search Channels */}
@@ -379,7 +391,7 @@ export function MixerGrid({
           )}
         </div>
 
-        <div className="flex items-center gap-2 ml-auto shrink-0">
+        <div className="flex items-center gap-2 ml-auto shrink-0 min-w-0 max-w-full flex-wrap justify-end">
           {!compactMode && !simpleMode && (
             <span className="hidden 2xl:inline text-[11px] text-studio-dim mono-num">
               {t(language, "dragHint")}
@@ -457,8 +469,14 @@ export function MixerGrid({
       </div>
 
       {/* Main Studio Area: Software App Channels (Left) + Hardware I/O Buses (Right) */}
-      <div className={"flex-1 w-full min-w-0 flex items-stretch gap-3 overflow-hidden " +
-        (simpleMode ? "min-h-0" : "min-h-[366px]")}>
+      {/* Give Simple a usable floor below its wrapping header. Size containment
+          prevents the intrinsic height of all rows from expanding the main;
+          the actual list remains an independently scrolling flex child. */}
+      <div
+        style={simpleMode ? { contain: "size" } : undefined}
+        className={"flex-1 w-full min-w-0 flex items-stretch gap-3 overflow-hidden " +
+          (simpleMode ? "min-h-[180px]" : "min-h-[366px]")}
+      >
         {visibleGroups.length === 0 ? (
           <div className="flex-1 min-w-0 border border-dashed border-studio-border rounded flex items-center justify-center text-xs text-studio-muted px-4 text-center">
             {outputFilter === "default" ? t(language, "emptyDefault") : t(language, "emptyAll")}
@@ -559,17 +577,19 @@ export function MixerGrid({
 
         {/* Right Side: Hardware / Virtual I/O Buses (TotalMix Matrix Feel) */}
         {!compactMode && !simpleMode && showBuses && busDevices.length > 0 && (
-          <aside className="shrink-0 max-w-[384px] min-h-0 border-l-2 border-studio-border pl-3 flex flex-col">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-studio-muted mb-1.5 pr-2 flex items-center justify-between shrink-0">
-              <span>{t(language, "busesTitle")}</span>
-              <span className="mono-num px-1 bg-studio-bg border border-studio-border rounded-sm text-studio-dim">
+          // Preserve the usual 384px desktop cap, but never let a densely
+          // populated bus ribbon consume the entire app-channel area.
+          <aside className="shrink-0 min-w-0 max-w-[min(384px,45%)] min-h-0 overflow-hidden border-l-2 border-studio-border pl-3 flex flex-col">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-studio-muted mb-1.5 pr-2 flex items-center justify-between gap-1 shrink-0 min-w-0">
+              <span className="min-w-0 truncate" title={t(language, "busesTitle")}>{t(language, "busesTitle")}</span>
+              <span className="mono-num px-1 bg-studio-bg border border-studio-border rounded-sm text-studio-dim shrink-0">
                 {busDevices.length}
               </span>
             </div>
             <div
               ref={busRibbonRef}
               tabIndex={0} role="region" aria-label={t(language, "busesTitle")}
-              className="flex-1 min-h-0 flex items-stretch gap-2 overflow-auto pb-1.5"
+              className="flex-1 min-w-0 min-h-0 flex items-stretch gap-2 overflow-auto pb-1.5"
             >
               {busDevices.map((dev) => (
                 <BusStrip

@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import type { AppConfig, AudioSnapshot } from "../types/audio";
 import { BrandLogo } from "./BrandLogo";
-import { getDeviceDisplayName, normalizeLang, tr } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, normalizeLang, tr } from "../lib/i18n";
 
 interface TrayMenuOpen {
   seq: number;
@@ -36,6 +36,7 @@ export function TrayMenu() {
   const latestSeq = useRef(0);
   const renderedSeq = useRef(0);
   const lang = normalizeLang(config?.language);
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
 
   useEffect(() => {
     document.documentElement.style.background = "transparent";
@@ -101,6 +102,7 @@ export function TrayMenu() {
   const outputs = snapshot?.outputs ?? [];
   const defaultOutput = outputs.find((d) => d.is_default);
   const aliases = config?.device_aliases ?? {};
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, aliases);
   const hudEnabled = config?.hud?.enabled ?? false;
 
   return (
@@ -112,9 +114,9 @@ export function TrayMenu() {
         <BrandLogo size={16} />
         <div className="min-w-0 leading-tight">
           <div className="text-[10px] font-semibold uppercase tracking-wider">FlowMix</div>
-          <div className="text-[10px] text-studio-muted truncate" title={defaultOutput ? getDeviceDisplayName(defaultOutput, aliases) : undefined}>
+          <div className="text-[10px] text-studio-muted truncate" title={defaultOutput ? outputLabels.get(defaultOutput.id) : undefined}>
             {activeProfile ? activeProfile.name : tr(lang, "No profile", "Без профиля")}
-            {defaultOutput ? ` · ${getDeviceDisplayName(defaultOutput, aliases)}` : ""}
+            {defaultOutput ? ` · ${outputLabels.get(defaultOutput.id)}` : ""}
           </div>
         </div>
       </header>
@@ -172,7 +174,7 @@ export function TrayMenu() {
         <SectionHeader
           icon={<Speaker />}
           label={tr(lang, "Output Device", "Устройство вывода")}
-          value={defaultOutput ? getDeviceDisplayName(defaultOutput, aliases) : undefined}
+          value={defaultOutput ? outputLabels.get(defaultOutput.id) : undefined}
           expanded={section === "outputs"}
           onClick={() => setSection(section === "outputs" ? null : "outputs")}
         />
@@ -180,9 +182,10 @@ export function TrayMenu() {
           <Choices
             items={outputs.map((d) => ({
               id: `output:${d.id}`,
-              label: getDeviceDisplayName(d, aliases),
+              label: outputLabels.get(d.id) ?? d.name,
               checked: d.is_default,
             }))}
+            wrapLabels
             empty={tr(lang, "No output devices", "Нет устройств вывода")}
             onPick={run}
           />
@@ -288,10 +291,12 @@ function Choices({
   items,
   empty,
   onPick,
+  wrapLabels = false,
 }: {
   items: { id: string; label: string; checked: boolean }[];
   empty: string;
   onPick: (id: string) => void;
+  wrapLabels?: boolean;
 }) {
   return (
     <div className="mx-1.5 mb-0.5 rounded-md bg-studio-strip border border-studio-border py-0.5 max-h-52 overflow-y-auto">
@@ -300,12 +305,12 @@ function Choices({
         <button
           key={it.id}
           type="button"
-          className={`${ROW} h-6 px-2 text-[11.5px] ${it.checked ? "text-studio-accent" : ""}`}
+          className={`${ROW} ${wrapLabels ? "min-h-6 py-1" : "h-6"} px-2 text-[11.5px] ${it.checked ? "text-studio-accent" : ""}`}
           title={it.label}
           onClick={() => onPick(it.id)}
         >
           <span className="w-3.5 shrink-0 flex justify-center">{it.checked && <Check className="w-3 h-3" />}</span>
-          <span className="flex-1 truncate">{it.label}</span>
+          <span className={`flex-1 min-w-0 ${wrapLabels ? "whitespace-normal break-words" : "truncate"}`}>{it.label}</span>
         </button>
       ))}
     </div>

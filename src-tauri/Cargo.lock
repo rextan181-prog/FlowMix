@@ -810,10 +810,13 @@ dependencies = [
 
 [[package]]
 name = "flowmix"
-version = "2.3.0"
+version = "2.5.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "flowmix-local-control",
+ "flowmix-midi-surface-lab",
+ "flowmix-recovery-v2-foundation",
  "parking_lot",
  "png 0.17.16",
  "reqwest",
@@ -828,8 +831,33 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "webview2-com",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "flowmix-local-control"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "flowmix-midi-surface-lab"
+version = "0.1.0"
+
+[[package]]
+name = "flowmix-recovery-v2-foundation"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows",
 ]
 
 [[package]]

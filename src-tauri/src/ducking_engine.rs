@@ -1,6 +1,11 @@
 use crate::models::DuckingConfig;
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// UI gestures renew a short lease; global keyboard holds have their own watchdog.
+const UI_HOLD_LEASE: Duration = Duration::from_millis(1800);
+#[derive(Clone, Copy, Debug)]
+pub enum UiDuckHoldSource { Main, Hud }
 
 /// Auto-ducking state machine with smooth attack/release ramps and release-hold hysteresis.
 ///
@@ -11,6 +16,9 @@ pub struct DuckingEngine {
     pub config: DuckingConfig,
     pub is_ducking: bool,
     pub manual_hold: bool,
+    hotkey_hold: bool,
+    main_hold_until: Option<Instant>,
+    hud_hold_until: Option<Instant>,
     duck_progress: f32,
     silence_elapsed: Duration,
     ducked_apps: HashSet<String>,
@@ -22,6 +30,9 @@ impl DuckingEngine {
             config,
             is_ducking: false,
             manual_hold: false,
+            hotkey_hold: false,
+            main_hold_until: None,
+            hud_hold_until: None,
             duck_progress: 0.0,
             silence_elapsed: Duration::ZERO,
             ducked_apps: HashSet::new(),
@@ -29,7 +40,23 @@ impl DuckingEngine {
     }
 
     pub fn set_manual_hold(&mut self, hold: bool) {
-        self.manual_hold = hold;
+        self.hotkey_hold = hold;
+        self.refresh_manual_hold(Instant::now());
+    }
+
+    pub fn set_ui_manual_hold(&mut self, source: UiDuckHoldSource, hold: bool, issued_at: Instant) {
+        let slot = match source { UiDuckHoldSource::Main=>&mut self.main_hold_until, UiDuckHoldSource::Hud=>&mut self.hud_hold_until };
+        // If a stalled engine receives an old renewal, its deadline is already
+        // in the past; the late packet cannot create a fresh hold.
+        *slot = hold.then(|| issued_at + UI_HOLD_LEASE);
+        self.refresh_manual_hold(Instant::now());
+    }
+
+    fn refresh_manual_hold(&mut self, now: Instant) {
+        for slot in [&mut self.main_hold_until, &mut self.hud_hold_until] {
+            if slot.is_some_and(|until| now >= until) { *slot=None; }
+        }
+        self.manual_hold = self.hotkey_hold || self.main_hold_until.is_some() || self.hud_hold_until.is_some();
     }
 
     pub fn update_config(&mut self, config: DuckingConfig) {
@@ -114,6 +141,7 @@ impl DuckingEngine {
         trigger_peak: f32,
         present_app_keys: impl IntoIterator<Item = &'a str>,
     ) -> bool {
+        self.refresh_manual_hold(Instant::now());
         let has_targets = self.is_all_except() || self.config.target_app_keys.iter().any(|k| self.is_targeted(k));
         if (!self.config.enabled && !self.manual_hold) || !has_targets {
             return self.reset();
@@ -162,6 +190,32 @@ mod tests {
         for _ in 0..ticks {
             engine.step(Duration::from_millis(20), peak, apps.iter().copied());
         }
+    }
+
+    #[test]
+    fn momentary_ui_holds_are_independent_and_expire_without_release() {
+        let mut engine=DuckingEngine::new(DuckingConfig::default());
+        let start=Instant::now();
+        engine.set_manual_hold(true);
+        engine.set_ui_manual_hold(UiDuckHoldSource::Main,true,start);
+        engine.set_ui_manual_hold(UiDuckHoldSource::Hud,true,start);
+        engine.set_ui_manual_hold(UiDuckHoldSource::Main,false,start);
+        assert!(engine.manual_hold);
+        engine.set_manual_hold(false);
+        assert!(engine.manual_hold,"releasing hotkey must not release HUD lease");
+        engine.refresh_manual_hold(start+UI_HOLD_LEASE);
+        assert!(!engine.manual_hold,"lost HUD release auto-expires");
+        engine.set_ui_manual_hold(UiDuckHoldSource::Main,true,start);
+        engine.refresh_manual_hold(start+UI_HOLD_LEASE-Duration::from_millis(1));
+        assert!(engine.manual_hold);
+        // Renewing once extends the deadline, then release still works.
+        engine.set_ui_manual_hold(UiDuckHoldSource::Main,true,start+Duration::from_millis(500));
+        engine.refresh_manual_hold(start+UI_HOLD_LEASE);
+        assert!(engine.manual_hold);
+        engine.set_ui_manual_hold(UiDuckHoldSource::Main,false,start);
+        assert!(!engine.manual_hold);
+        engine.set_ui_manual_hold(UiDuckHoldSource::Hud,true,Instant::now()-UI_HOLD_LEASE);
+        assert!(!engine.manual_hold,"a delayed renewal cannot restart ducking");
     }
 
     #[test]

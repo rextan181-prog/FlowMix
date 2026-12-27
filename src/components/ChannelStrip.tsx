@@ -18,7 +18,7 @@ import type { AppChannelGroup, AppLanguage, AudioDevice } from "../types/audio";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 import { HorizontalStudioFader, VerticalStudioFader } from "./StudioFader";
 import { appMeterStatusText, appVolumeDbString, formatPercent, useAppMeterView } from "../lib/meterStore";
-import { getDeviceDisplayName, getShortDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getDeviceDisplayName, getDistinctDeviceDisplayLabels, getShortDeviceDisplayName, t, tr } from "../lib/i18n";
 import { useAppIcon } from "../lib/iconStore";
 import type { ReactNode } from "react";
 
@@ -97,12 +97,34 @@ export function ChannelStrip({
   const [contextPos, setContextPos] = useState<{ x: number; y: number } | null>(null);
   const [editingVol, setEditingVol] = useState(false);
   const [draftVol, setDraftVol] = useState("");
+  const editingVolRef = useRef(false);
+  const volumeReadoutRef = useRef<HTMLDivElement | null>(null);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const routeMenuRef = useRef<HTMLDivElement | null>(null);
   const sessionsRef = useRef<HTMLDivElement | null>(null);
   const contextRef = useRef<HTMLDivElement | null>(null);
   const peakReadoutRef = useRef<HTMLSpanElement | null>(null);
+
+  const volumeLabel = tr(language, `Volume: ${group.app_name}`, `\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c: ${group.app_name}`);
+  const beginVolumeEdit = () => {
+    if (group.is_locked || editingVolRef.current) return;
+    editingVolRef.current = true;
+    setDraftVol(String(Math.round(group.volume * 100)));
+    setEditingVol(true);
+  };
+  const finishVolumeEdit = (commit: boolean, returnFocus = false) => {
+    if (!editingVolRef.current) return;
+    editingVolRef.current = false;
+    setEditingVol(false);
+    if (commit && !group.is_locked) {
+      const parsed = Number.parseFloat(draftVol.replace("%", "").trim());
+      if (!Number.isNaN(parsed)) {
+        onAppVolume(group.app_key, Math.max(0, Math.min(100, parsed)) / 100);
+      }
+    }
+    if (returnFocus) requestAnimationFrame(() => volumeReadoutRef.current?.focus({ preventScroll: true }));
+  };
 
   const hasMultiple = group.sessions.length > 1;
   const canRoute =
@@ -133,7 +155,7 @@ export function ChannelStrip({
     };
 
     const onScroll = (e: Event) => {
-      if (!simple) return;
+      if (!simple && !contextPos) return;
       const target = e.target;
       if (target instanceof Node && (routeMenuRef.current?.contains(target) ||
         sessionsRef.current?.contains(target) || contextRef.current?.contains(target))) return;
@@ -183,7 +205,7 @@ export function ChannelStrip({
     e.preventDefault();
     e.stopPropagation();
     const menuW = 196;
-    const menuH = 148;
+    const menuH = 260;
     const x = Math.min(e.clientX, Math.max(8, window.innerWidth - menuW - 8));
     const y = Math.min(e.clientY, Math.max(8, window.innerHeight - menuH - 8));
     setRouteMenuOpen(false);
@@ -216,13 +238,17 @@ export function ChannelStrip({
     setSessionsOpen((o) => !o);
   };
 
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
+  const outputLabel = outputLabels.get(group.device_id);
+  const outputBase = outputs.find(dev => dev.id === group.device_id);
+  const duplicateOutput = outputBase && outputLabel !== getDeviceDisplayName(outputBase, deviceAliases);
   const shortBadge = getShortDeviceDisplayName(
     group.device_id,
     group.short_device_name,
     deviceAliases
   );
   const deviceBadgeText =
-    group.device_count > 1 ? `${shortBadge} +${group.device_count - 1}` : shortBadge;
+    group.device_count > 1 ? `${shortBadge} +${group.device_count - 1}` : (duplicateOutput ? outputLabel ?? shortBadge : shortBadge);
 
   const meterSelection = {
     appKey: isDuckTrigger ? group.app_key : "__mic__",
@@ -375,7 +401,7 @@ export function ChannelStrip({
                 e.stopPropagation();
                 const rect = e.currentTarget.getBoundingClientRect();
                 const x = Math.min(rect.left, Math.max(8, window.innerWidth - 204));
-                const y = Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - 180));
+                const y = Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - 268));
                 setRouteMenuOpen(false);
                 setSessionsOpen(false);
                 setContextPos((prev) => (prev ? null : { x, y }));
@@ -524,7 +550,7 @@ export function ChannelStrip({
                 setSessionsOpen(false);
                 setRouteMenuOpen((o) => !o);
               }}
-              title={tr(language, `Output: ${group.device_name}. Click to route ${group.app_name}`, `Вывод: ${group.device_name}. Нажмите, чтобы направить ${group.app_name} в другое устройство`)}
+              title={tr(language, `Output: ${outputLabel ?? group.device_name}. Click to route ${group.app_name}`, `Вывод: ${outputLabel ?? group.device_name}. Нажмите, чтобы направить ${group.app_name} в другое устройство`)}
               className={`max-w-full inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-sm border text-[9px] mono-num truncate transition-colors ${
                 group.is_default_device && group.device_count <= 1
                   ? "bg-studio-bg border-studio-border text-studio-muted hover:border-studio-accent hover:text-studio-text"
@@ -536,7 +562,7 @@ export function ChannelStrip({
             </button>
           ) : (
             <span
-              title={group.device_name}
+              title={outputLabel ?? group.device_name}
               className="max-w-full inline-flex items-center px-1.5 py-0.5 rounded-sm border border-studio-border bg-studio-bg text-[9px] mono-num text-studio-dim truncate"
             >
               {deviceBadgeText}
@@ -559,14 +585,15 @@ export function ChannelStrip({
                         setRouteMenuOpen(false);
                         onRouteAppOutput(group.app_key, dev.id);
                       }}
-                      title={dev.name}
+                      title={outputLabels.get(dev.id) ?? dev.name}
+                      aria-pressed={selected}
                       className={`w-full flex items-center justify-between gap-1.5 px-2 py-1 text-left text-[11px] rounded-sm ${
                         selected
                           ? "bg-studio-strip text-studio-accent border border-studio-accent/50"
                           : "text-studio-text hover:bg-studio-strip"
                       }`}
                     >
-                      <span className="truncate">{getDeviceDisplayName(dev, deviceAliases)}</span>
+                      <span className="min-w-0 break-words whitespace-normal">{outputLabels.get(dev.id) ?? dev.name}</span>
                       {selected && <Check className="w-3 h-3 shrink-0" />}
                     </button>
                   );
@@ -631,7 +658,7 @@ export function ChannelStrip({
               disabled={group.is_locked}
               accentColor={group.is_ducked ? "rgb(var(--studio-warn))" : "rgb(var(--studio-accent))"}
               resetValue={1}
-              ariaLabel={tr(language, `Volume: ${group.app_name}`, `\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c: ${group.app_name}`)}
+              ariaLabel={volumeLabel}
               onChange={(v) => onAppVolume(group.app_key, v)}
               className="w-full"
             />
@@ -644,6 +671,7 @@ export function ChannelStrip({
             accentColor={group.is_ducked ? "rgb(var(--studio-warn))" : "rgb(var(--studio-accent))"}
             compactHeight
             scale="app"
+            ariaLabel={volumeLabel}
             onChange={(v) => onAppVolume(group.app_key, v)}
           />
           )}
@@ -668,13 +696,21 @@ export function ChannelStrip({
         {/* Footer: Readouts (clickable numeric input) + Pan + Mute / Solo */}
         <div className={simple ? "flex flex-wrap items-center justify-end gap-1 shrink-0 max-w-[56%]" : "shrink-0 flex flex-col gap-1"}>
           <div
-            onClick={() => {
-              if (group.is_locked) return;
-              setDraftVol(String(Math.round(group.volume * 100)));
-              setEditingVol(true);
+            ref={volumeReadoutRef}
+            role={editingVol ? undefined : "button"}
+            tabIndex={editingVol ? undefined : 0}
+            aria-label={editingVol ? undefined : `${volumeLabel}, ${formatPercent(group.volume)}. ${t(language, "clickToTypeVol")}`}
+            aria-disabled={editingVol ? undefined : group.is_locked}
+            onClick={beginVolumeEdit}
+            onKeyDown={(e) => {
+              if (editingVol || group.is_locked || e.ctrlKey || e.altKey || e.metaKey ||
+                  (e.key !== "Enter" && e.key !== " ")) return;
+              e.preventDefault();
+              e.stopPropagation();
+              beginVolumeEdit();
             }}
             title={group.is_locked ? t(language, "lockedTag") : t(language, "clickToTypeVol")}
-            className={`text-center leading-tight bg-studio-bg border border-studio-border rounded-sm py-0.5 ${simple ? "min-w-[58px]" : ""} ${
+            className={`text-center leading-tight bg-studio-bg border border-studio-border rounded-sm py-0.5 focus-visible:outline focus-visible:outline-1 focus-visible:outline-studio-focus ${simple ? "min-w-[58px]" : ""} ${
               group.is_locked ? "cursor-not-allowed" : "hover:border-studio-dim cursor-text"
             }`}
           >
@@ -682,23 +718,15 @@ export function ChannelStrip({
               <input
                 type="text"
                 value={draftVol}
+                aria-label={volumeLabel}
+                disabled={group.is_locked}
                 onChange={(e) => setDraftVol(e.target.value)}
-                onBlur={() => {
-                  setEditingVol(false);
-                  const parsed = Number.parseFloat(draftVol.replace("%", "").trim());
-                  if (!Number.isNaN(parsed)) {
-                    onAppVolume(group.app_key, Math.max(0, Math.min(100, parsed)) / 100);
-                  }
-                }}
+                onBlur={() => finishVolumeEdit(true)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    setEditingVol(false);
-                    const parsed = Number.parseFloat(draftVol.replace("%", "").trim());
-                    if (!Number.isNaN(parsed)) {
-                      onAppVolume(group.app_key, Math.max(0, Math.min(100, parsed)) / 100);
-                    }
-                  } else if (e.key === "Escape") {
-                    setEditingVol(false);
+                  if ((e.key === "Enter" || e.key === "Escape") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    finishVolumeEdit(e.key === "Enter", true);
                   }
                 }}
                 autoFocus
@@ -731,6 +759,7 @@ export function ChannelStrip({
             <div className={simple ? "w-16 shrink-0" : ""}>
             <StereoPanControl
               language={language}
+              appName={group.app_name}
               balance={group.balance ?? 0}
               disabled={group.is_locked || !group.is_active}
               onChange={(b) => onAppBalance(group.app_key, b)}
@@ -773,8 +802,9 @@ export function ChannelStrip({
       {contextPos && (
         <div
           ref={contextRef}
-          style={{ left: contextPos.x, top: contextPos.y }}
-          className="fixed z-50 w-48 bg-studio-active border border-studio-border rounded p-1 shadow-2xl text-xs"
+          onWheel={e => e.stopPropagation()}
+          style={{ left: contextPos.x, top: contextPos.y, maxHeight: Math.max(48, window.innerHeight - contextPos.y - 8) }}
+          className="fixed z-50 overflow-y-auto overscroll-contain w-48 bg-studio-active border border-studio-border rounded p-1 shadow-2xl text-xs"
         >
           <div className="px-2 py-1 text-[10px] mono-num text-studio-dim border-b border-studio-border mb-1 truncate">
             {group.app_name}
@@ -903,17 +933,19 @@ export function ChannelStrip({
 
 function StereoPanControl({
   language,
+  appName,
   balance,
   disabled,
   onChange,
 }: {
   language: AppLanguage;
+  appName: string;
   balance: number;
   disabled: boolean;
   onChange: (balance: number) => void;
 }) {
   const barRef = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
+  const activePointer = useRef<number | null>(null);
 
   const clamped = Math.max(-1, Math.min(1, balance));
   const panned = Math.abs(clamped) >= 0.035;
@@ -946,30 +978,62 @@ function StereoPanControl({
   return (
     <div
       ref={barRef}
+      role="slider"
+      tabIndex={disabled ? -1 : 0}
+      aria-label={tr(language, `Stereo balance: ${appName}`, `Стереобаланс: ${appName}`)}
+      aria-valuemin={-100}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(clamped * 100)}
+      aria-valuetext={!panned ? tr(language, "Center", "Центр") : `${clamped < 0 ? tr(language, "Left", "Влево") : tr(language, "Right", "Вправо")} ${Math.round(Math.abs(clamped) * 100)}%`}
+      aria-disabled={disabled}
+      onKeyDown={(e) => {
+        if (disabled || e.ctrlKey || e.metaKey || e.altKey || e.nativeEvent.isComposing) return;
+        let next: number;
+        switch (e.key) {
+          case "ArrowLeft": case "ArrowDown": next = clamped - (e.shiftKey ? 0.2 : 0.06); break;
+          case "ArrowRight": case "ArrowUp": next = clamped + (e.shiftKey ? 0.2 : 0.06); break;
+          case "Home": next = -1; break;
+          case "End": next = 1; break;
+          case "Enter": case " ": next = 0; break;
+          default: return;
+        }
+        e.preventDefault(); e.stopPropagation();
+        const bounded = Math.max(-1, Math.min(1, next));
+        onChange(Math.abs(bounded) < 0.035 ? 0 : Math.round(bounded * 100) / 100);
+      }}
       onWheel={handleWheel}
       onPointerDown={(e) => {
-        if (disabled) return;
+        if (disabled || activePointer.current !== null || e.button !== 0) return;
         e.preventDefault();
+        activePointer.current = e.pointerId;
+        e.currentTarget.focus({ preventScroll: true });
         e.currentTarget.setPointerCapture(e.pointerId);
-        setDragging(true);
         updateFromClientX(e.clientX);
       }}
       onPointerMove={(e) => {
-        if (!dragging || disabled) return;
+        if (activePointer.current !== e.pointerId || disabled) return;
         updateFromClientX(e.clientX);
       }}
       onPointerUp={(e) => {
-        if (dragging) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-          setDragging(false);
-        }
+        if (activePointer.current !== e.pointerId) return;
+        activePointer.current = null;
+        if (!disabled) updateFromClientX(e.clientX);
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      }}
+      onPointerCancel={(e) => {
+        if (activePointer.current !== e.pointerId) return;
+        activePointer.current = null;
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+      }}
+      onLostPointerCapture={(e) => {
+        if (activePointer.current === e.pointerId) activePointer.current = null;
       }}
       onDoubleClick={(e) => {
         if (disabled) return;
         e.stopPropagation();
         onChange(0);
       }}
-      title={t(language, "panCenter")}
+      title={tr(language, "Stereo balance; double-click or Enter to center", "Стереобаланс; двойной щелчок или Enter — в центр")}
       className={`relative h-4 px-1 bg-studio-bg border rounded-sm flex items-center justify-between text-[8px] mono-num select-none touch-none ${
         disabled
           ? "opacity-60 cursor-not-allowed border-studio-border"

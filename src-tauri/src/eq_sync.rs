@@ -10,10 +10,23 @@ use crate::{
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+#[path = "eq_independent.rs"]
+mod independent;
+pub(crate) use independent::{Mutation as IndependentMutation, OutputEqStatus};
+
 #[derive(Default)]
 pub(crate) struct Runtime {
     pub(crate) before_for: Option<String>,
     write_error: Option<String>,
+    legacy_reset_pending: bool,
+    independent: independent::Runtime,
+}
+
+impl Runtime {
+    pub(crate) fn has_comparison(&self) -> bool {
+        self.before_for.is_some() || self.legacy_reset_pending || !self.independent.before.is_empty()
+            || self.independent.restore_pending
+    }
 }
 
 #[derive(Deserialize)]
@@ -166,7 +179,12 @@ fn prepare(
 fn write_and_probe(revision: u64, output: Option<String>, plan: Plan, write: bool) -> EqApoStatus {
     let dir = eq_apo::default_eq_apo_dir();
     let probe = || eq_apo::probe_eq_apo_dir_for_device(&dir, output.as_deref());
-    let mut status = if write && dir.join("config.txt").exists() {
+    let present = if write { dir.join("config.txt").try_exists() } else { Ok(false) };
+    let mut status = if let Err(error) = &present {
+        let mut status = probe();
+        status.error = Some(format!("Cannot verify Equalizer APO config: {error}"));
+        status
+    } else if matches!(present, Ok(true)) {
         match eq_apo::apply_profile_if_latest(
             revision,
             &dir,
@@ -177,7 +195,11 @@ fn write_and_probe(revision: u64, output: Option<String>, plan: Plan, write: boo
             plan.correction.as_ref(),
         ) {
             Ok(Some(s)) => s,
-            Ok(None) => probe(),
+            Ok(None) => {
+                let mut status = probe();
+                status.error = Some("Equalizer APO update superseded; retry".into());
+                status
+            },
             Err(e) => {
                 tracing::warn!("Equalizer APO write failed: {e}");
                 let mut s = probe();
@@ -194,6 +216,42 @@ fn write_and_probe(revision: u64, output: Option<String>, plan: Plan, write: boo
     status
 }
 
+/// A completed reset means an exact readback or a positively absent config,
+/// not simply a successful probe. Keep the existing owner on any failure.
+fn reset_legacy_file(revision: u64, output: Option<&str>, plan: &Plan, dir: &std::path::Path) -> Result<EqApoStatus, String> {
+    let present = dir.join("config.txt").try_exists().map_err(|e| format!("Cannot verify Equalizer APO config: {e}"))?;
+    if !present {
+        eq_apo::ensure_current_generation(revision)?;
+        let status = eq_apo::probe_eq_apo_dir_for_device(dir, output);
+        if status.installed || !matches!(dir.join("config.txt").try_exists(), Ok(false)) {
+            return Err("Equalizer APO configuration appeared during reset; retry".into());
+        }
+        eq_apo::ensure_current_generation(revision)?;
+        return Ok(status);
+    }
+    eq_apo::apply_legacy_reset(eq_apo::CorrectionTransaction {
+        generation: revision, config_dir: dir, preset_rel: plan.preset.as_deref(),
+        bands: &plan.bands, auto_preamp: plan.auto_preamp, active_output_id: output,
+        correction: plan.correction.as_ref(), require_attached: false,
+    })
+}
+
+fn finish_legacy_reset(runtime: &mut Runtime, status: &mut EqApoStatus, error: Option<String>) -> Result<(), String> {
+    if let Some(error) = error {
+        runtime.legacy_reset_pending = true;
+        status.before = status.output_id.is_some() && status.output_id == runtime.before_for;
+        status.error = Some(error.clone());
+        runtime.write_error = Some(error.clone());
+        Err(error)
+    } else {
+        runtime.legacy_reset_pending = false;
+        runtime.before_for = None;
+        runtime.write_error = None;
+        status.before = false;
+        Ok(())
+    }
+}
+
 /// Read the current store *after* any asynchronous device lookup. A delayed hotkey,
 /// scene or tray task must never write a profile captured before a later edit.
 pub(crate) async fn run(
@@ -205,8 +263,62 @@ pub(crate) async fn run(
     if crate::shutdown_started() && !matches!(change, Change::ResetComparison) {
         return Err("FlowMix is closing".into());
     }
+    // The old entry points must never produce a Device: all overlay while
+    // independent mode is selected, including background resyncs and shutdown.
+    let scope = { st.store.lock().config.eq_scope };
+    // A strict mode transition can be indeterminate while saved scope is
+    // still legacy. Never let a subsequent legacy sync overwrite that file.
+    let disputed = runtime.independent.blocked_error().map(str::to_owned);
+    if scope == crate::output_eq::EqScope::PerOutput || disputed.is_some() {
+        let operation = match change {
+            Change::Probe => independent::Operation::Probe,
+            Change::Sync => independent::Operation::Sync,
+            Change::ResetComparison => independent::Operation::ResetComparison,
+            _ => return Err(disputed.unwrap_or_else(|| "independent_eq_requires_device".into())),
+        };
+        let status = independent::execute(app, st, &mut runtime.independent, operation).await?;
+        let legacy = {
+            let _store = st.store.lock();
+            status.legacy_status()
+        };
+        let _ = app.emit("eq://status", &legacy);
+        return Ok(legacy);
+    }
+    let strict_reset = matches!(&change, Change::ResetComparison)
+        || (runtime.legacy_reset_pending && matches!(&change, Change::Sync));
+    if runtime.legacy_reset_pending && !strict_reset && !matches!(&change, Change::Probe) {
+        return Err("Equalizer APO comparison restoration pending; recheck EQ before editing".into());
+    }
+    if strict_reset {
+        runtime.legacy_reset_pending = true;
+        if let Some(error) = runtime.write_error.as_ref().filter(|e| e.contains(eq_apo::EQ_STATE_UNCONFIRMED)) {
+            return Err(error.clone());
+        }
+        // The current default may disappear while an A/B comparison is owned.
+        // Restore its exact saved device GUID instead of dropping the correction
+        // merely because the device is disconnected; receipt remains file-only.
+        let output = st.audio.default_output().await?.or_else(|| runtime.before_for.clone());
+        let (revision, plan) = {
+            let store = st.store.lock();
+            (eq_apo::next_write_generation(), Plan::from_config(&store.config, output.as_deref(), false))
+        };
+        let (mut status, error) = tokio::task::spawn_blocking(move || {
+            let dir = eq_apo::default_eq_apo_dir();
+            let (mut status, error) = match reset_legacy_file(revision, output.as_deref(), &plan, &dir) {
+                Ok(status) => (status, None),
+                Err(error) => (eq_apo::probe_eq_apo_dir_for_device(&dir, output.as_deref()), Some(error)),
+            };
+            status.output_id = output;
+            status.revision = revision;
+            (status, error)
+        }).await.map_err(|e| e.to_string())?;
+        let completed = finish_legacy_reset(&mut runtime, &mut status, error);
+        let _ = app.emit("eq://status", &status);
+        completed?;
+        return Ok(status);
+    }
     let output = st.audio.default_output().await?;
-    let was_before = output.is_some() && runtime.before_for == output;
+    let was_before = !runtime.legacy_reset_pending && output.is_some() && runtime.before_for == output;
     // Explicit, infrequent correction edits use one transaction, including the settings
     // save. Holding the store only during this blocking job prevents another config edit
     // from committing an unverified correction. Audio and shared-config workers are separate.
@@ -276,7 +388,17 @@ pub(crate) async fn run(
     } else if status.installed && status.error.is_none() {
         status.error.clone_from(&runtime.write_error);
     }
-    runtime.before_for = status.output_id.clone().filter(|_| status.before);
+    // A read-only probe never changes the owner. A failed write that would
+    // end the prior comparison schedules a strict After retry instead.
+    if write && status.error.is_none() {
+        runtime.before_for = status.output_id.clone().filter(|_| status.before);
+    } else if write && runtime.before_for.is_some() && !status.before {
+        runtime.legacy_reset_pending = true;
+        status.before = status.output_id.is_some() && status.output_id == runtime.before_for;
+    }
+    if runtime.legacy_reset_pending && status.error.is_none() {
+        status.error = Some("Equalizer APO comparison restoration pending; recheck EQ".into());
+    }
     let _ = app.emit("eq://status", &status);
     Ok(status)
 }
@@ -290,6 +412,62 @@ pub(crate) async fn edit(
     let cfg = st.sync_shared_config();
     let _ = app.emit("config://updated", &cfg);
     Ok((cfg, status))
+}
+
+pub(crate) async fn output_status(
+    app: &AppHandle,
+    st: &InnerAppState,
+    resync: bool,
+) -> Result<OutputEqStatus, String> {
+    let mut runtime = st.eq.lock().await;
+    if crate::shutdown_started() {
+        return Err("FlowMix is closing".into());
+    }
+    let operation = if resync { independent::Operation::Sync } else { independent::Operation::Probe };
+    independent::execute(app, st, &mut runtime.independent, operation).await
+}
+
+pub(crate) async fn edit_independent(
+    app: &AppHandle,
+    st: &InnerAppState,
+    mutation: IndependentMutation,
+) -> Result<(AppConfig, OutputEqStatus), String> {
+    let mut runtime = st.eq.lock().await;
+    if crate::shutdown_started() {
+        return Err("FlowMix is closing".into());
+    }
+    if runtime.legacy_reset_pending {
+        return Err("Equalizer APO comparison restoration pending; recheck EQ before changing scope".into());
+    }
+    let status = independent::execute(
+        app, st, &mut runtime.independent, independent::Operation::Mutate(mutation),
+    ).await?;
+    // A successful explicit mode transition replaced the complete APO
+    // block; legacy A/B can no longer be in force.
+    runtime.before_for = None;
+    // Keep other EQ edits serialized through the config/status response.
+    let cfg = st.sync_shared_config();
+    let _ = app.emit("config://updated", &cfg);
+    Ok((cfg, status))
+}
+
+pub(crate) async fn import_config(
+    app: &AppHandle,
+    st: &InnerAppState,
+    raw_json: String,
+) -> Result<AppConfig, String> {
+    let mut runtime = st.eq.lock().await;
+    if crate::shutdown_started() {
+        return Err("FlowMix is closing".into());
+    }
+    if runtime.legacy_reset_pending {
+        return Err("Equalizer APO comparison restoration pending; recheck EQ before importing settings".into());
+    }
+    let cfg = independent::import_config(app, st, &mut runtime.independent, raw_json).await?;
+    if cfg.eq_scope == crate::output_eq::EqScope::PerOutput {
+        runtime.before_for = None;
+    }
+    Ok(cfg)
 }
 
 pub(crate) async fn sync(app: &AppHandle) {
@@ -318,6 +496,23 @@ mod tests {
             "Test.txt".into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn legacy_reset_error_retains_exact_owner_and_after_retry() {
+        let mut runtime = Runtime { before_for: Some(A.into()), ..Default::default() };
+        let mut status = EqApoStatus { output_id: Some(A.into()), ..Default::default() };
+        assert!(finish_legacy_reset(&mut runtime, &mut status, Some("read-only mock".into())).is_err());
+        assert!(runtime.has_comparison() && runtime.legacy_reset_pending && status.before);
+        assert_eq!(runtime.before_for.as_deref(), Some(A));
+        assert_eq!(status.error.as_deref(), Some("read-only mock"));
+        status.output_id = Some(B.into());
+        assert!(finish_legacy_reset(&mut runtime, &mut status, Some("superseded".into())).is_err());
+        assert!(!status.before); // Never attribute another device's comparison to B.
+        assert_eq!(runtime.before_for.as_deref(), Some(A));
+        status.error = None;
+        finish_legacy_reset(&mut runtime, &mut status, None).unwrap();
+        assert!(!runtime.has_comparison() && !status.before);
     }
 
     #[test]

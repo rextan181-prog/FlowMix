@@ -1,0 +1,7 @@
+flowmix-surface 1
+master    cc:1:7    cc:2:7
+app-1     cc:1:16   cc:2:16
+app-2     cc:1:17   cc:2:17
+app-3     cc:1:18   cc:2:18
+app-4     cc:1:19   cc:2:19
+mic-mute  note:1:36 note:2:36

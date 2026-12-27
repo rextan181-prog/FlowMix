@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { parameterContext } from "../lib/duckingParameters";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
+import { AudioSnapshotRevisionGate } from "../lib/audioSnapshotRevision";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ConfigRevisionGate } from "../lib/configRevision";
 import {
   ArrowLeftRight,
   Lock,
@@ -17,7 +20,7 @@ import { BrandLogo } from "./BrandLogo";
 import { formatPercent, meterStore } from "../lib/meterStore";
 import { playMicCue } from "../lib/audioCue";
 import {
-  getDeviceDisplayName,
+  getDistinctDeviceDisplayLabels,
   getShortDeviceDisplayName,
   normalizeLang,
   t,
@@ -29,9 +32,19 @@ import { useAppIcon } from "../lib/iconStore";
 import type { ReactNode } from "react";
 
 export function TrayFlyout() {
-  const [snapshot, setSnapshot] = useState<AudioSnapshot | null>(null);
+  const [snapshot, setRawSnapshot] = useState<AudioSnapshot | null>(null);
+  const audioSnapshotRevision = useRef(new AudioSnapshotRevisionGate());
+  const setSnapshot = useCallback((next: SetStateAction<AudioSnapshot | null>) => {
+    if (typeof next !== "function" && next && !audioSnapshotRevision.current.accept(next.runtime_audio_revision)) return;
+    setRawSnapshot(next);
+  }, []);
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const configRevision=useRef(new ConfigRevisionGate());
+  const acceptConfig=useCallback((cfg:AppConfig)=>{
+    if(configRevision.current.accept(cfg.runtime_config_revision)) setConfig(cfg);
+  },[]);
   const language = normalizeLang(config?.language);
+  useEffect(() => { document.documentElement.lang = language; }, [language]);
   const deviceAliases = config?.device_aliases ?? {};
 
   const loadState = useCallback(async () => {
@@ -41,11 +54,11 @@ export function TrayFlyout() {
         invoke<AppConfig>("get_app_config"),
       ]);
       setSnapshot(snap);
-      setConfig(cfg);
+      acceptConfig(cfg);
     } catch {
       // Transient IPC retry on focus
     }
-  }, []);
+  }, [acceptConfig]);
 
   useEffect(() => {
     void loadState();
@@ -57,13 +70,12 @@ export function TrayFlyout() {
       setSnapshot(e.payload);
     });
     const unlistenConfig = listen<AppConfig>("config://updated", (e) => {
-      setConfig(e.payload);
+      acceptConfig(e.payload);
     });
-    const unlistenMic = listen<boolean>("audio://mic-mute", (e) => {
-      setSnapshot((prev) =>
-        prev ? { ...prev, default_input_muted: e.payload } : prev
-      );
+    const unlistenDuckingParameters = listen<AppConfig>("ducking://parameters_updated", (e) => {
+      acceptConfig(e.payload);
     });
+    // Mic state is reconciled by revisioned audio://sessions snapshots.
 
     const onFocus = () => void loadState();
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,13 +90,14 @@ export function TrayFlyout() {
       void unlistenMeters.then((u) => u());
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
-      void unlistenMic.then((u) => u());
+      void unlistenDuckingParameters.then((u) => u());
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [loadState]);
+  }, [loadState,acceptConfig]);
 
   const outputs = snapshot?.outputs ?? [];
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
   const masterVol = snapshot?.master_volume ?? 1;
   const masterMuted = snapshot?.master_muted ?? false;
   const micMuted = snapshot?.default_input_muted ?? false;
@@ -104,8 +117,10 @@ export function TrayFlyout() {
     if (!config) return;
     const nextDuck = { ...config.ducking, enabled: !config.ducking.enabled };
     setConfig({ ...config, ducking: nextDuck });
-    const cfg = await invoke<AppConfig>("set_ducking_config", { config: nextDuck });
-    setConfig(cfg);
+    try {
+      const cfg = await invoke<AppConfig>("set_ducking_config", { config: nextDuck, expected: parameterContext(config) });
+      acceptConfig(cfg);
+    } catch { await loadState(); }
   };
 
   const handleToggleLock = async (appKey: string, locked: boolean) => {
@@ -114,7 +129,7 @@ export function TrayFlyout() {
       locked,
     });
     setSnapshot(snap);
-    setConfig(cfg);
+    acceptConfig(cfg);
   };
 
   const handleRouteApp = async (appKey: string, deviceId: string) => {
@@ -184,7 +199,7 @@ export function TrayFlyout() {
       profileId,
     });
     setSnapshot(snap);
-    setConfig(cfg);
+    acceptConfig(cfg);
   };
 
   return (
@@ -265,7 +280,7 @@ export function TrayFlyout() {
               {outputs.length === 0 && <option value="">No outputs</option>}
               {outputs.map((dev) => (
                 <option key={dev.id} value={dev.id} className="bg-studio-strip text-studio-text">
-                  {getDeviceDisplayName(dev, deviceAliases)}
+                  {outputLabels.get(dev.id)}
                 </option>
               ))}
             </select>
@@ -407,17 +422,17 @@ export function TrayFlyout() {
                     <select
                       value={grp.device_id}
                       onChange={(e) => void handleRouteApp(grp.app_key, e.target.value)}
-                      title={grp.device_name}
+                      title={outputLabels.get(grp.device_id) ?? grp.device_name}
                       className="bg-studio-bg border border-studio-border rounded-sm px-1 py-0.5 text-[9px] mono-num text-studio-accent max-w-[106px] truncate cursor-pointer focus:outline-none"
                     >
                       {outputs.map((dev) => (
                         <option key={dev.id} value={dev.id} className="bg-studio-strip text-studio-text">
-                          {getDeviceDisplayName(dev, deviceAliases)}
+                          {outputLabels.get(dev.id)}
                         </option>
                       ))}
                     </select>
                   ) : (
-                    <span className="text-[9px] mono-num text-studio-dim truncate max-w-[100px] shrink-0">
+                    <span title={outputLabels.get(grp.device_id) ?? grp.device_name} className="text-[9px] mono-num text-studio-dim truncate max-w-[100px] shrink-0">
                       {getShortDeviceDisplayName(
                         grp.device_id,
                         grp.short_device_name,

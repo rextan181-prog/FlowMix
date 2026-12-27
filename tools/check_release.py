@@ -1,4 +1,4 @@
-"""Check FlowMix stable release inputs; optionally stage and verify updater assets (Windows, Python 3.11+)."""
+"""Check stable release inputs/assets or internal candidate source inputs (Windows, Python 3.11+)."""
 import argparse
 import base64
 import hashlib
@@ -40,7 +40,26 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def inputs(root, version):
+# Internal prerelease names are deliberately narrower than arbitrary SemVer.
+# The path cannot stage updater assets or publish Latest.
+VERSION_CORE = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+STABLE_VERSION = re.compile(VERSION_CORE)
+CANDIDATE_VERSION = re.compile(rf"({VERSION_CORE})-(?:alpha|beta|rc)\.[1-9][0-9]*")
+
+
+def version_core(version, *, candidate=False):
+    if candidate:
+        match = CANDIDATE_VERSION.fullmatch(version)
+        require(match, "not an internal alpha/beta/rc candidate version")
+        core = match.group(1)
+    else:
+        require(STABLE_VERSION.fullmatch(version), "not a stable release version")
+        core = version
+    return tuple(map(int, core.split(".")))
+
+
+def inputs(root, version, *, candidate=False):
+    core = version_core(version, candidate=candidate)
     tauri = root / "src-tauri"
     cfg = read_json(tauri / "tauri.conf.json")
     updater = cfg["plugins"]["updater"]
@@ -60,6 +79,10 @@ def inputs(root, version):
     }.items():
         require(versions == [version], f"{label}: expected exactly {version}, got {versions}")
     require(updater["endpoints"] == [f"{RELEASES}/latest/download/latest.json"], "wrong updater endpoint")
+    # The released 2.2/2.3 source trees predate this mandatory config flag.
+    # New releases must require version metadata authenticated by the updater signature.
+    if core >= (2, 4, 0):
+        require(updater.get("requireSignedVersion") is True, "updater requireSignedVersion must be true from v2.4.0")
     key = base64.b64decode(updater["pubkey"], validate=True)
     require(hashlib.sha256(key).hexdigest() == KEY_SHA, "updater public key differs from v2.2.0")
     return key
@@ -69,17 +92,26 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("tag")
     p.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="release source tree")
+    p.add_argument("--candidate", action="store_true", help="internal alpha/beta/rc source-only validation; never handles release assets")
     p.add_argument("--assets", type=Path, help="directory with the four final release files")
     p.add_argument("--stage-from", type=Path, help="NSIS bundle to collect into a NEW --assets directory")
     p.add_argument("--minisign-zip", type=Path, help="official minisign-2.0.1-win64.zip, hash-pinned")
     a = p.parse_args()
-    require(re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", a.tag), "not a stable release tag")
     version = a.tag[1:]
+    if a.candidate:
+        require(a.tag.startswith("v") and CANDIDATE_VERSION.fullmatch(version),
+                "not an internal alpha/beta/rc candidate tag")
+        require(not (a.assets or a.stage_from or a.minisign_zip),
+                "internal candidate: source-only; release asset arguments are forbidden")
+        inputs(a.root, version, candidate=True)
+        print(f"{a.tag}: INTERNAL candidate source versions, updater endpoint, signed-version policy and v2.2.0 public key OK; not release assets")
+        return
+    require(a.tag.startswith("v") and STABLE_VERSION.fullmatch(version), "not a stable release tag")
     key = inputs(a.root, version)
     require(bool(a.assets) == bool(a.minisign_zip) and (not a.stage_from or a.assets),
             "--assets and --minisign-zip must be used together")
     if not a.assets:
-        print(f"{a.tag}: source versions, updater endpoint and v2.2.0 public key OK")
+        print(f"{a.tag}: source versions, updater endpoint, signed-version policy and v2.2.0 public key OK")
         return
     name = f"FlowMix_{version}_x64-setup.exe"
     sig_name = name + ".sig"

@@ -11,7 +11,7 @@ import type {
   ProfileRouteStatus,
   SidetoneConfig,
 } from "../types/audio";
-import { getDeviceDisplayName, getShortDeviceDisplayName, t, type TranslationKey } from "../lib/i18n";
+import { getDeviceDisplayName, getDistinctDeviceDisplayLabels, getShortDeviceDisplayName, t, type TranslationKey } from "../lib/i18n";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 import { useAppIcon } from "../lib/iconStore";
 import type { ReactNode } from "react";
@@ -90,6 +90,7 @@ export function RoutingMatrixPanel({
   onSetProfileFallback,
   onRouteAppOutput,
 }: RoutingMatrixPanelProps) {
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
   const activeApps = groups.filter((g) => g.is_active && !g.is_system_service);
   const [profileId, setProfileId] = useState(activeProfileId ?? profiles[0]?.id ?? "");
   const [appKey, setAppKey] = useState("");
@@ -143,7 +144,7 @@ export function RoutingMatrixPanel({
   const outputName = (id: string | null): string => {
     if (id === null) return t(language, "routeSystemDefault");
     const device = outputs.find((dev) => sameRouteOutput(dev.id, id));
-    return device ? getDeviceDisplayName(device, deviceAliases) : t(language, "routeSavedUnavailable");
+    return device ? (outputLabels.get(device.id) ?? device.name) : t(language, "routeSavedUnavailable");
   };
   const appName = (key: string) => routeApps.find((item) => item.key === key)?.label ?? key;
   const currentPrimary = profile?.output_device_id?.toLowerCase() ?? null;
@@ -151,9 +152,9 @@ export function RoutingMatrixPanel({
   const validTarget = target !== undefined && (target === null || outputs.some((dev) => sameRouteOutput(dev.id, target)));
 
   return (
-    <div className="bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2">
+    <div className="fp-routes bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2">
+        <div className="fp-routes-title flex items-center gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-studio-text">
             {t(language, "matrixTitle")}
           </span>
@@ -166,7 +167,7 @@ export function RoutingMatrixPanel({
         )}
       </div>
 
-      <div className="overflow-auto max-h-[190px] border border-studio-border rounded-sm bg-studio-bg">
+      <div className="fp-route-scroll overflow-auto max-h-[190px] border border-studio-border rounded-sm bg-studio-bg">
         <table className="w-full border-collapse text-left text-[11px]">
           <thead className="sticky top-0 z-10 bg-studio-strip border-b border-studio-border">
             <tr>
@@ -174,8 +175,10 @@ export function RoutingMatrixPanel({
                 {t(language, "matrixAppCol")}
               </th>
               {outputs.map((dev) => {
-                const fullName = getDeviceDisplayName(dev, deviceAliases);
-                const shortName = getShortDeviceDisplayName(dev.id, dev.name, deviceAliases);
+                const baseName = getDeviceDisplayName(dev, deviceAliases);
+                const fullName = outputLabels.get(dev.id) ?? baseName;
+                const collision = fullName !== baseName;
+                const shortName = collision ? fullName : getShortDeviceDisplayName(dev.id, dev.name, deviceAliases);
                 return (
                   <th
                     key={dev.id}
@@ -190,7 +193,7 @@ export function RoutingMatrixPanel({
                           dev.is_default ? "text-studio-accent" : "text-studio-muted"
                         }`}
                       />
-                      <span className="mono-num text-[10px] font-semibold text-studio-text truncate max-w-[110px]">
+                      <span className={`mono-num text-[10px] font-semibold text-studio-text max-w-[110px] ${collision ? "whitespace-normal break-words" : "truncate"}`}>
                         {shortName}
                       </span>
                     </div>
@@ -212,7 +215,7 @@ export function RoutingMatrixPanel({
                 className="hover:bg-studio-strip/60 transition-colors"
               >
                 <td className="py-1.5 px-2.5 border-r border-studio-border">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="fp-route-source flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <AppIconImg
                         appKey={group.app_key}
@@ -281,8 +284,8 @@ export function RoutingMatrixPanel({
                                 : dev.id;
                           onRouteAppOutput(group.app_key, target);
                         }}
-                        title={group.app_name + " → " + getDeviceDisplayName(dev, deviceAliases) + (routedHere ? " (" + t(language, "routeObservedAudio") + ")" : "")}
-                        aria-label={group.app_name + " → " + getDeviceDisplayName(dev, deviceAliases)}
+                        title={group.app_name + " → " + (outputLabels.get(dev.id) ?? dev.name) + (routedHere ? " (" + t(language, "routeObservedAudio") + ")" : "")}
+                        aria-label={group.app_name + " → " + (outputLabels.get(dev.id) ?? dev.name)}
                         aria-pressed={routedHere}
                         className={`w-6 h-5 mx-auto inline-flex items-center justify-center rounded-sm border transition-colors ${
                           routedHere
@@ -372,13 +375,13 @@ export function RoutingMatrixPanel({
         </table>
       </div>
 
-      <section className="rounded border border-studio-border bg-studio-strip/40 p-2.5 flex flex-col gap-2">
+      <section className="fp-route-memory rounded border border-studio-border bg-studio-strip/40 p-2.5 flex flex-col gap-2">
         <h3 className="flex items-center gap-1.5 font-semibold text-xs text-studio-text">
           <Save className="w-3.5 h-3.5 text-studio-accent" aria-hidden="true" />
           {t(language, "routeMemoryTitle")}
         </h3>
         <p className="text-[11px] text-studio-muted">{t(language, "routeRememberHint")}</p>
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px] text-studio-muted">
+        <div className="fp-route-fields grid gap-2 sm:grid-cols-2 lg:grid-cols-3 text-[11px] text-studio-muted">
           <label className="flex flex-col gap-1 min-w-0">
             {t(language, "gameProfile")}
             <select value={profileId} disabled={busy}
@@ -416,7 +419,7 @@ export function RoutingMatrixPanel({
               <option value={DEFAULT_ROUTE}>{t(language, "routeSystemDefault")}</option>
               {savedEntry?.output_device_id && !outputs.some((dev) => sameRouteOutput(dev.id, savedEntry.output_device_id)) &&
                 <option value={savedEntry.output_device_id.toLowerCase()} disabled>{t(language, "routeSavedUnavailable")}</option>}
-              {outputs.map((dev) => <option key={dev.id} value={dev.id.toLowerCase()}>{getDeviceDisplayName(dev, deviceAliases)}</option>)}
+              {outputs.map((dev) => <option key={dev.id} value={dev.id.toLowerCase()}>{(outputLabels.get(dev.id) ?? dev.name)}</option>)}
             </select>
           </label>
           <div className="flex items-end gap-1.5 flex-wrap">
@@ -445,7 +448,7 @@ export function RoutingMatrixPanel({
               {currentFallback && !outputs.some((dev) => sameRouteOutput(dev.id, currentFallback)) &&
                 <option value={currentFallback} disabled>{t(language, "routeSavedUnavailable")}</option>}
               {outputs.filter((dev) => !sameRouteOutput(dev.id, currentPrimary)).map((dev) =>
-                <option key={dev.id} value={dev.id.toLowerCase()}>{getDeviceDisplayName(dev, deviceAliases)}</option>)}
+                <option key={dev.id} value={dev.id.toLowerCase()}>{(outputLabels.get(dev.id) ?? dev.name)}</option>)}
             </select>
             <span className="text-[10px] text-studio-dim break-words">
               {currentPrimary ? t(language, "gameStoredPrimary") + ": " + outputName(currentPrimary) : t(language, "gameFallbackNeedsPrimary")}
@@ -456,7 +459,7 @@ export function RoutingMatrixPanel({
         <div className="rounded border border-studio-border bg-studio-bg max-h-32 overflow-auto divide-y divide-studio-border/60">
           {savedRoutes.length === 0 ? <p className="p-2 text-[11px] text-studio-muted">{t(language, "routeNoSaved")}</p> :
             savedRoutes.map((entry) => (
-              <div key={entry.app_key} className="flex items-center justify-between gap-2 px-2 py-1.5 flex-wrap">
+              <div key={entry.app_key} className="fp-saved-route flex items-center justify-between gap-2 px-2 py-1.5 flex-wrap">
                 <div className="min-w-0 flex-1 text-[11px] text-studio-text break-words">
                   {appName(entry.app_key)} → {outputName(entry.output_device_id)}
                   <span className="ml-1.5 text-[10px] text-studio-muted">

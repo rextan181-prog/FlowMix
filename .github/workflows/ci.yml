@@ -14,6 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
@@ -31,6 +35,10 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
+      - name: Check source channel, release metadata and frontend regressions
+        shell: pwsh
+        run: ./tools/run_source_gates.ps1
+
       - name: Type-check and build the UI
         run: npm run build
 
@@ -41,3 +49,20 @@ jobs:
       - name: Tests
         working-directory: src-tauri
         run: cargo test --locked
+
+      # Test opt-in recovery independently. Default production builds remain unchanged.
+      - name: Clippy with experimental recovery
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked --features recovery-v2-native -- -D warnings
+
+      - name: Tests with experimental recovery
+        working-directory: src-tauri
+        run: cargo test --locked --features recovery-v2-native
+
+      - name: Recovery foundation Clippy
+        working-directory: src-tauri
+        run: cargo clippy --manifest-path recovery-v2/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Recovery foundation tests
+        working-directory: src-tauri
+        run: cargo test --manifest-path recovery-v2/Cargo.toml --locked

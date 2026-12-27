@@ -1,0 +1,9 @@
+[package]
+name = "flowmix-midi-surface-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+# Standalone by design: no driver, OS access or dependencies; never linked by default.
+[workspace]

@@ -1,8 +1,14 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { AppLanguage } from "../types/audio";
 import { tr } from "../lib/i18n";
 
-interface VerticalStudioFaderProps {
+interface GestureProps {
+  /** Stable identity of the endpoint or editing context. */
+  gestureKey?: string;
+  onGesture?: () => () => void;
+}
+
+interface VerticalStudioFaderProps extends GestureProps {
   value: number;
   muted?: boolean;
   disabled?: boolean;
@@ -10,136 +16,12 @@ interface VerticalStudioFaderProps {
   compactHeight?: boolean;
   onChange: (vol: number) => void;
   resetValue?: number;
-  /** "app": perceptual app slider (gain = value², see `appVolumeDbString`); "device": endpoint. */
+  ariaLabel: string;
   scale?: "app" | "device";
   language?: AppLanguage;
 }
 
-/** dB marks at the slider position where the app's real gain (value²) has that level. */
-const APP_TICKS = [
-  { label: "0", norm: 1.0 },
-  { label: "-6", norm: 10 ** (-6 / 40) },
-  { label: "-12", norm: 10 ** (-12 / 40) },
-  { label: "-24", norm: 10 ** (-24 / 40) },
-  { label: "-∞", norm: 0.0 },
-];
-
-const DEVICE_TICKS = [
-  { label: "0", norm: 1.0 },
-  { label: "-6", norm: 0.875 },
-  { label: "-12", norm: 0.75 },
-  { label: "-24", norm: 0.5 },
-  { label: "-∞", norm: 0.0 },
-];
-
-export function VerticalStudioFader({
-  value,
-  muted = false,
-  disabled = false,
-  accentColor = "rgb(var(--studio-accent))",
-  compactHeight = false,
-  onChange,
-  resetValue = 1.0,
-  scale = "device",
-  language = "en",
-}: VerticalStudioFaderProps) {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
-
-  const updateFromClientY = (clientY: number) => {
-    if (disabled) return;
-    const el = trackRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const usable = Math.max(1, rect.height - 16);
-    const rel = 1 - (clientY - (rect.top + 8)) / usable;
-    onChange(Math.max(0, Math.min(1, rel)));
-  };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (disabled) return;
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
-    updateFromClientY(e.clientY);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging || disabled) return;
-    updateFromClientY(e.clientY);
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragging) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-      setDragging(false);
-    }
-  };
-
-  const pct = Math.max(0, Math.min(1, value)) * 100;
-
-  return (
-    <div
-      ref={trackRef}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onDoubleClick={(e) => {
-        if (disabled) return;
-        e.stopPropagation();
-        onChange(resetValue);
-      }}
-      title={
-        disabled
-          ? tr(language, "Channel locked: unlock it to change the volume", "Канал заблокирован: разблокируйте, чтобы менять громкость")
-          : tr(language, "Drag or turn the wheel · Double-click: reset", "Тяните или крутите колесо · Двойной клик: сброс")
-      }
-      className={`relative w-9 ${compactHeight ? "h-full min-h-[96px] max-h-[116px]" : "h-44"} flex items-center justify-center touch-none ${
-        disabled ? "cursor-not-allowed opacity-85" : "cursor-ns-resize"
-      }`}
-    >
-      <div className="absolute inset-y-2 left-0 w-4 pointer-events-none">
-        {(scale === "app" ? APP_TICKS : DEVICE_TICKS).map((tick) => (
-          <div
-            key={tick.label}
-            style={{ bottom: `${tick.norm * 100}%` }}
-            className="absolute left-0 translate-y-1/2 flex items-center gap-0.5 leading-none"
-          >
-            <span className="text-[7px] mono-num text-studio-dim w-3 text-right">
-              {tick.label}
-            </span>
-            <div className="w-1 h-px bg-studio-control" />
-          </div>
-        ))}
-      </div>
-
-      <div className="relative ml-2.5 w-1.5 h-full py-2 flex flex-col justify-end bg-studio-canvas border border-studio-track rounded-sm overflow-hidden shadow-inner">
-        <div
-          className="w-full transition-[background-color]"
-          style={{
-            height: `${pct}%`,
-            backgroundColor: muted ? "rgb(var(--studio-control))" : accentColor,
-          }}
-        />
-      </div>
-
-      <div
-        className="absolute left-1/2 ml-1.5 -translate-x-1/2 w-6 h-3.5 rounded-sm border pointer-events-none flex flex-col items-center justify-center bg-studio-thumb border-studio-thumb-edge"
-        style={{
-          bottom: `calc(${pct}% * ${compactHeight ? 0.85 : 0.88} + 1px)`,
-          borderColor: dragging ? "rgb(var(--studio-focus))" : "rgb(var(--studio-thumb-edge))",
-          boxShadow: "0 2px 4px rgb(var(--studio-shadow) / 0.35)",
-        }}
-      >
-        <div className="w-4 h-[1px] bg-studio-thumb-mark/40 mb-[1px]" />
-        <div className="w-4 h-[1.5px] bg-studio-thumb-mark" />
-        <div className="w-4 h-[1px] bg-studio-thumb-mark/40 mt-[1px]" />
-      </div>
-    </div>
-  );
-}
-
-interface HorizontalStudioFaderProps {
+interface HorizontalStudioFaderProps extends GestureProps {
   value: number;
   min?: number;
   max?: number;
@@ -149,134 +31,212 @@ interface HorizontalStudioFaderProps {
   accentColor?: string;
   resetValue?: number;
   ariaLabel?: string;
-  /** Simple rows leave plain wheel gestures to the scrolling list. */
+  /** Opt out of explicit Alt + wheel on the focused slider. Plain wheel always scrolls. */
   wheelAdjust?: boolean;
   onChange: (val: number) => void;
   className?: string;
 }
 
-export function HorizontalStudioFader({
-  value,
-  min = 0,
-  max = 1,
-  step = 0.01,
-  muted = false,
-  disabled = false,
-  accentColor = "rgb(var(--studio-accent))",
-  resetValue,
-  ariaLabel,
-  wheelAdjust = true,
-  onChange,
-  className = "",
-}: HorizontalStudioFaderProps) {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const [dragging, setDragging] = useState(false);
+interface Gesture {
+  id: number;
+  key?: string;
+  node: HTMLDivElement;
+  start: number;
+  length: number;
+  last?: number;
+  release: () => void;
+}
 
-  const clampAndSnap = (raw: number) => {
-    const clamped = Math.max(min, Math.min(max, raw));
-    if (step <= 0) return clamped;
-    const snapped = Math.round((clamped - min) / step) * step + min;
-    return Math.max(min, Math.min(max, Number(snapped.toFixed(6))));
+/** Measure once per gesture. The visible cap and the pointer share the same
+ * insets, including at 0 and 100%. No animation or IPC round-trip in this path. */
+function useSlider({
+  vertical, value, min, max, step, disabled, gestureKey, onGesture, onChange, wheelAdjust,
+}: HorizontalStudioFaderProps & {
+  vertical: boolean; min: number; max: number; step: number;
+}) {
+  const track = useRef<HTMLDivElement | null>(null);
+  const active = useRef<Gesture | null>(null);
+  const [draft, setDraft] = useState<number | null>(null);
+  const adjust = useRef<(direction: number) => void>(() => undefined);
+  const clamp = (x: number) => Math.max(min, Math.min(max, x));
+  const snap = (x: number) => step <= 0 || x <= min || x >= max ? clamp(x)
+    : clamp(+((Math.round((x - min) / step) * step) + min).toFixed(6));
+
+  const finish = () => {
+    const g = active.current;
+    if (!g) return;
+    active.current = null;
+    setDraft(null);
+    if (g.node.hasPointerCapture(g.id)) g.node.releasePointerCapture(g.id);
+    g.release();
   };
 
-  const updateFromClientX = (clientX: number) => {
-    if (disabled) return;
-    const el = trackRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const usable = Math.max(1, rect.width - 12);
-    const ratio = Math.max(0, Math.min(1, (clientX - (rect.left + 6)) / usable));
-    onChange(clampAndSnap(min + ratio * (max - min)));
+  useEffect(() => finish, [gestureKey, disabled, min, max, step]);
+  adjust.current = direction => {
+    if (!disabled && !active.current) onChange(snap(value + direction * (vertical ? 0.02 : step)));
   };
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (disabled) return;
-    e.preventDefault();
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
-    updateFromClientX(e.clientX);
-  };
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragging || disabled) return;
-    updateFromClientX(e.clientX);
-  };
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragging) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-      setDragging(false);
+  useEffect(() => {
+    const node = track.current;
+    if (!node || disabled || !wheelAdjust) return;
+    function wheel(e: WheelEvent) {
+      if (!e.altKey || !e.deltaY || e.ctrlKey || e.metaKey || node !== document.activeElement) return;
+      e.preventDefault();
+      e.stopPropagation();
+      adjust.current((e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 5 : 1));
     }
+    node.addEventListener("wheel", wheel, { passive: false });
+    return () => node.removeEventListener("wheel", wheel);
+  }, [wheelAdjust, disabled]);
+
+  const update = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = active.current;
+    if (!g || e.pointerId !== g.id || disabled || g.key !== gestureKey) return;
+    const position = ((vertical ? e.clientY : e.clientX) - g.start) / g.length;
+    const next = snap(min + (vertical ? 1 - position : position) * (max - min));
+    if (next === g.last) return;
+    g.last = next;
+    setDraft(next);
+    onChange(next);
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (disabled || !wheelAdjust) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const mult = e.shiftKey ? 5 : 1;
-    const delta = (e.deltaY < 0 ? 1 : -1) * step * mult;
-    onChange(clampAndSnap(value + delta));
+  const props = {
+    ref: track,
+    role: "slider",
+    tabIndex: disabled ? -1 : 0,
+    "aria-disabled": disabled,
+    "data-dragging": draft !== null || undefined,
+    onPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+      if (active.current || disabled || e.button !== 0) return;
+      e.preventDefault();
+      const node = e.currentTarget;
+      node.focus({ preventScroll: true });
+      node.setPointerCapture(e.pointerId);
+      const bounds = node.getBoundingClientRect();
+      const view = node.ownerDocument?.defaultView;
+      const unlock = onGesture?.();
+      const inset = vertical ? 9 : 7;
+      active.current = {
+        id: e.pointerId, key: gestureKey, node,
+        start: (vertical ? bounds.top : bounds.left) + inset,
+        length: Math.max(1, (vertical ? bounds.height : bounds.width) - 2 * inset),
+        release() {
+          view?.removeEventListener("blur", finish);
+          unlock?.();
+        },
+      };
+      view?.addEventListener("blur", finish);
+      update(e);
+    },
+    onPointerMove: update,
+    onPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+      if (active.current?.id !== e.pointerId) return;
+      update(e);
+      finish();
+    },
+    onPointerCancel(e: React.PointerEvent<HTMLDivElement>) {
+      if (active.current?.id === e.pointerId) finish();
+    },
+    onLostPointerCapture(e: React.PointerEvent<HTMLDivElement>) {
+      if (active.current?.id === e.pointerId) finish();
+    },
+    onBlur: finish,
+    onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+      if (disabled || active.current || e.nativeEvent?.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const delta = vertical ? (e.shiftKey ? 0.05 : 0.02) : step;
+      const page = Math.max((max - min) / 10, delta);
+      let next: number;
+      switch (e.key) {
+        case "ArrowRight": case "ArrowUp": next = value + delta; break;
+        case "ArrowLeft": case "ArrowDown": next = value - delta; break;
+        case "PageUp": next = value + page; break;
+        case "PageDown": next = value - page; break;
+        case "Home": next = min; break;
+        case "End": next = max; break;
+        default: return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      onChange(snap(next));
+    },
   };
+  const current = draft ?? value;
+  const pct = Math.max(0, Math.min(1, (current - min) / Math.max(0.000001, max - min))) * 100;
+  return { props, current, pct };
+}
 
-  const span = Math.max(0.0001, max - min);
-  const ratio = Math.max(0, Math.min(1, (value - min) / span));
-  const pct = ratio * 100;
+// Match appVolumeDbString (perceptual app gain) and linearToDbString (endpoint).
+const ticks = (scale: 20 | 40) => [0, -6, -12, -24, -Infinity].map(db => ({
+  label: Number.isFinite(db) ? String(db) : "−∞", norm: 10 ** (db / scale),
+}));
+const APP_TICKS = ticks(40);
+const DEVICE_TICKS = ticks(20);
 
+export function VerticalStudioFader({
+  value, muted = false, disabled = false, accentColor = "rgb(var(--studio-accent))",
+  compactHeight, onChange, resetValue = 1, ariaLabel, scale = "device", language = "en",
+  gestureKey, onGesture,
+}: VerticalStudioFaderProps) {
+  const { props, pct } = useSlider({
+    value, min: 0, max: 1, step: 0, disabled, gestureKey, onGesture, onChange, vertical: true, wheelAdjust: true,
+  });
   return (
     <div
-      ref={trackRef}
-      role="slider"
-      tabIndex={0}
+      {...props}
+      aria-label={ariaLabel}
+      aria-orientation="vertical"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(pct)}
+      aria-valuetext={`${Math.round(pct)}%`}
+      onDoubleClick={e => {
+        if (disabled) return;
+        e.stopPropagation();
+        onChange(resetValue);
+      }}
+      title={disabled
+        ? tr(language, "Unlock to change volume", "Разблокируйте канал для регулировки")
+        : tr(language, "Drag · Alt + wheel when focused · Double-click to reset", "Тяните · Alt + колесо в фокусе · Двойной щелчок для сброса")}
+      className={`mx-slider mx-v ${compactHeight ? "h-full" : "h-44"}`}
+      style={{ color: muted ? "rgb(var(--studio-control))" : accentColor }}
+    >
+      <div className="mx-scale" aria-hidden="true">
+        {(scale === "app" ? APP_TICKS : DEVICE_TICKS).map(tick => (
+          <span key={tick.label} style={{ bottom: `${tick.norm * 100}%` }}>{tick.label}</span>
+        ))}
+        <div className="mx-track"><div style={{ height: `${pct}%` }} /></div>
+        <div className="mx-cap" style={{ bottom: `${pct}%` }} />
+      </div>
+    </div>
+  );
+}
+
+export function HorizontalStudioFader({
+  value, min = 0, max = 1, step = 0.01, muted = false, disabled = false,
+  accentColor = "rgb(var(--studio-accent))", resetValue, ariaLabel, wheelAdjust = true,
+  onChange, className = "", gestureKey, onGesture,
+}: HorizontalStudioFaderProps) {
+  const { props, current, pct } = useSlider({
+    value, min, max, step, disabled, gestureKey, onGesture, onChange, vertical: false, wheelAdjust,
+  });
+  return (
+    <div
+      {...props}
       aria-label={ariaLabel}
       aria-valuemin={min}
       aria-valuemax={max}
-      aria-valuenow={value}
-      aria-disabled={disabled}
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onWheel={wheelAdjust ? handleWheel : undefined}
-      onDoubleClick={(e) => {
-        if (disabled) return;
-        if (typeof resetValue === "number") {
-          e.stopPropagation();
-          onChange(resetValue);
-        }
+      aria-valuenow={current}
+      aria-valuetext={min === 0 && max === 1 ? `${Math.round(pct)}%` : undefined}
+      onDoubleClick={e => {
+        if (disabled || typeof resetValue !== "number") return;
+        e.stopPropagation();
+        onChange(resetValue);
       }}
-      onKeyDown={(e) => {
-        if (disabled) return;
-        if (e.key === "ArrowRight" || e.key === "ArrowUp") {
-          e.preventDefault();
-          onChange(clampAndSnap(value + step));
-        } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
-          e.preventDefault();
-          onChange(clampAndSnap(value - step));
-        }
-      }}
-      className={`relative h-5 flex items-center touch-none select-none focus:outline-none ${
-        disabled ? "cursor-not-allowed opacity-80" : "cursor-ew-resize"
-      } ${className}`}
+      className={`mx-slider mx-h ${className}`}
+      style={{ color: muted ? "rgb(var(--studio-control))" : accentColor }}
     >
-      {/* Recessed horizontal track */}
-      <div className="relative w-full h-1.5 bg-studio-canvas border border-studio-track rounded-sm overflow-hidden">
-        <div
-          className="h-full transition-[background-color]"
-          style={{
-            width: `${pct}%`,
-            backgroundColor: muted ? "rgb(var(--studio-control))" : accentColor,
-          }}
-        />
-      </div>
-
-      {/* High-contrast horizontal fader cap */}
-      <div
-        className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full border pointer-events-none flex items-center justify-center bg-studio-thumb border-studio-thumb-edge"
-        style={{
-          left: `calc(${pct}% * 0.92 + 4%)`,
-          borderColor: dragging ? "rgb(var(--studio-focus))" : "rgb(var(--studio-thumb-edge))",
-        }}
-      >
-        <div className="w-px h-1.5 bg-studio-thumb-mark" />
+      <div className="mx-scale" aria-hidden="true">
+        <div className="mx-track"><div style={{ width: `${pct}%` }} /></div>
+        <div className="mx-cap" style={{ left: `${pct}%` }} />
       </div>
     </div>
   );

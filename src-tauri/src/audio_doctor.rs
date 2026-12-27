@@ -267,6 +267,7 @@ mod tests {
     /// Speakers default, everything healthy.
     fn healthy() -> AudioSnapshot {
         AudioSnapshot {
+            runtime_audio_revision: None,
             outputs: vec![
                 dev("spk", "Speakers (Realtek(R) Audio)", DeviceFlow::Render, 48_000, 2),
                 dev("bt-a2dp", "Headphones (WH-1000XM4 Stereo)", DeviceFlow::Render, 44_100, 2),

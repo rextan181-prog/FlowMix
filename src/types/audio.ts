@@ -54,6 +54,8 @@ export interface AppChannelGroup {
 }
 
 export interface AudioSnapshot {
+  /** Monotonic process-local capture revision; assigned by the audio thread, not the UI. */
+  runtime_audio_revision?: string;
   outputs: AudioDevice[];
   inputs: AudioDevice[];
   default_output_id: string | null;
@@ -172,6 +174,9 @@ export interface AudioMirrorConfig {
 }
 
 export interface AudioMirrorStatus {
+  config_generation?: string | null;
+  applied_generation?: string | null;
+  pending?: boolean;
   active: boolean;
   error?: string | null;
 }
@@ -204,6 +209,9 @@ export interface SidetoneConfig {
 }
 
 export interface SidetoneStatus {
+  config_generation?: string | null;
+  applied_generation?: string | null;
+  pending?: boolean;
   active: boolean;
   gate_open: boolean;
   error?: string | null;
@@ -273,6 +281,47 @@ export interface EqApoStatus {
   error?: string | null;
 }
 
+export type EqScope = "legacy_global" | "per_output";
+
+export interface OutputEq {
+  enabled: boolean;
+  bands: EqBandConfig[];
+  auto_preamp: boolean;
+}
+
+export interface OutputEqMigration {
+  copy_manual: { profile_id: string; output_ids: string[]; without_legacy_preset: boolean }[];
+  activate_corrections: string[];
+}
+
+export interface DeviceEqStatus {
+  device_id: string;
+  name?: string | null;
+  available: boolean;
+  apo_attached: boolean | null;
+  manual_enabled: boolean;
+  correction_saved: boolean;
+  correction_enabled: boolean;
+  before: boolean;
+  manual_written: boolean;
+  correction_written: boolean;
+  preamp_db: number | null;
+  pending: boolean;
+  error?: string | null;
+}
+
+export interface OutputEqStatus {
+  revision: number;
+  scope: EqScope;
+  profile_id: string | null;
+  enabled: boolean;
+  installed: boolean;
+  writable: boolean;
+  error?: string | null;
+  file_verified: boolean;
+  outputs: Record<string, DeviceEqStatus>;
+}
+
 export interface EqApoActionResult {
   action: string;
   target: string;
@@ -303,6 +352,8 @@ export interface ProfileRouteStatus {
 }
 
 export interface AudioProfile {
+  /** Per-machine, per-profile manual EQ overrides, keyed by canonical render endpoint ID. */
+  output_eq?: Record<string, OutputEq>;
   id: string;
   name: string;
   is_builtin: boolean;
@@ -418,8 +469,12 @@ export interface MidiActivityEvent {
 }
 
 export interface AppConfig {
+  eq_scope?: EqScope;
+  output_eq_corrections?: string[];
   /** Runtime-only meter context; never persisted or shared in scene codes. */
   app_meter_config_generation?: string;
+  /** Monotonic runtime config publication revision (not persisted). */
+  runtime_config_revision?: string;
   active_profile_id: string | null;
   profiles: AudioProfile[];
   pinned_apps: PinnedAppConfig[];
@@ -440,10 +495,14 @@ export interface AppConfig {
   remote?: RemoteServerConfig;
   auto_restore_output?: boolean;
   mirror?: AudioMirrorConfig;
+  /** Runtime CAS generation, never a persisted preference. */
+  mirror_config_generation?: string | null;
   hold_duck?: HoldDuckShortcut;
   schedule?: ScheduleConfig;
   onboarding_completed?: boolean;
   sidetone?: SidetoneConfig;
+  /** Runtime CAS generation, never a persisted preference. */
+  sidetone_config_generation?: string | null;
   hud?: HudConfig;
   eq_apo_enabled?: boolean;
   headphone_eq?: Record<string, HeadphoneCorrection>;

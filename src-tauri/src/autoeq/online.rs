@@ -370,14 +370,68 @@ fn preset_url(row: &Row) -> Result<Url, String> {
     Ok(url)
 }
 
+// Only static categories and numeric HTTP statuses may be logged. Never log
+// reqwest's error Display/Debug, which can include a URL or remote content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchStage {
+    Send,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportKind {
+    Timeout,
+    Connect,
+    Body,
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FetchError {
-    Unavailable,
+    Client,
+    Request {
+        stage: FetchStage,
+        kind: TransportKind,
+    },
+    HttpStatus(u16),
+    UnexpectedUrl,
+    Deadline,
     TooLarge,
     Invalid,
 }
 
+impl FetchError {
+    fn request(stage: FetchStage, error: &reqwest::Error) -> Self {
+        let kind = if error.is_timeout() {
+            TransportKind::Timeout
+        } else if error.is_connect() {
+            TransportKind::Connect
+        } else if stage == FetchStage::Body && error.is_body() {
+            TransportKind::Body
+        } else {
+            TransportKind::Other
+        };
+        Self::Request { stage, kind }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::Request {
+                kind: TransportKind::Timeout | TransportKind::Connect | TransportKind::Body,
+                ..
+            } | Self::HttpStatus(500 | 502 | 503 | 504)
+        )
+    }
+}
+
 fn client() -> Result<Client, FetchError> {
+    // Metadata and the selected download use the same fixed-policy client and
+    // connection pool. A failed initialization is not permanently cached.
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
     // The updater uses the same already-locked ring provider but initializes it
     // only during its own update check. This must work before any update check.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -387,7 +441,7 @@ fn client() -> Result<Client, FetchError> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    Client::builder()
+    let built = Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -396,7 +450,8 @@ fn client() -> Result<Client, FetchError> {
         .timeout(Duration::from_secs(15))
         .user_agent("FlowMix AutoEq personal import")
         .build()
-        .map_err(|_| FetchError::Unavailable)
+        .map_err(|_| FetchError::Client)?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 fn accepted_response(requested: &Url, final_url: &Url, status: StatusCode) -> bool {
@@ -421,9 +476,13 @@ async fn get_bounded(client: &Client, url: Url, limit: usize) -> Result<Vec<u8>,
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(|_| FetchError::Unavailable)?;
+        .map_err(|error| FetchError::request(FetchStage::Send, &error))?;
     if !accepted_response(&url, response.url(), response.status()) {
-        return Err(FetchError::Unavailable);
+        return Err(if response.url() != &url {
+            FetchError::UnexpectedUrl
+        } else {
+            FetchError::HttpStatus(response.status().as_u16())
+        });
     }
     if response
         .content_length()
@@ -444,25 +503,73 @@ async fn get_bounded(client: &Client, url: Url, limit: usize) -> Result<Vec<u8>,
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| FetchError::Unavailable)?
+        .map_err(|error| FetchError::request(FetchStage::Body, &error))?
     {
         append_bounded(&mut bytes, &chunk, limit)?;
     }
     Ok(bytes)
 }
 
+// A single explicit selection may retry only the same immutable URL and only
+// after a transient failure. The original 15s bound covers all attempts and
+// backoff. No retries for redirects, 4xx/rate limits, invalid content or parser.
+async fn retry_selected<T, F, Fut>(
+    budget: Duration,
+    delay: Duration,
+    mut attempt: F,
+) -> Result<T, FetchError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchError>>,
+{
+    use tokio::time::{sleep, timeout_at, Instant};
+    let deadline = Instant::now() + budget;
+    if Instant::now() >= deadline {
+        return Err(FetchError::Deadline);
+    }
+    let first = timeout_at(deadline, attempt())
+        .await
+        .map_err(|_| FetchError::Deadline)?;
+    let Err(error) = first else {
+        return first;
+    };
+    if !error.retryable() || deadline.saturating_duration_since(Instant::now()) <= delay {
+        return Err(error);
+    }
+    tracing::warn!(
+        ?error,
+        "AutoEq selected preset transient failure; retrying same file once"
+    );
+    sleep(delay).await;
+    if Instant::now() >= deadline {
+        return Err(FetchError::Deadline);
+    }
+    timeout_at(deadline, attempt())
+        .await
+        .map_err(|_| FetchError::Deadline)?
+}
+
+async fn get_selected_preset(client: &Client, url: Url) -> Result<Vec<u8>, FetchError> {
+    retry_selected(Duration::from_secs(15), Duration::from_millis(250), || {
+        get_bounded(client, url.clone(), MAX_PRESET_BYTES)
+    })
+    .await
+}
+
 fn metadata_error(error: FetchError) -> String {
+    tracing::warn!(?error, "AutoEq metadata fetch failed");
     match error {
-        FetchError::Unavailable => "online_index_unavailable".into(),
         FetchError::TooLarge | FetchError::Invalid => "online_index_invalid".into(),
+        _ => "online_index_unavailable".into(),
     }
 }
 
 fn preset_error(error: FetchError) -> String {
+    tracing::warn!(?error, "AutoEq selected preset fetch failed");
     match error {
-        FetchError::Unavailable => "online_preset_unavailable".into(),
         FetchError::TooLarge => "online_preset_too_large".into(),
         FetchError::Invalid => "online_preset_invalid".into(),
+        _ => "online_preset_unavailable".into(),
     }
 }
 
@@ -525,11 +632,21 @@ pub(crate) async fn autoeq_fetch_preset(source_id: String) -> Result<HeadphoneCo
         .chosen(&source_id)
         .cloned()
         .ok_or("online_source_expired")?;
-    let url = preset_url(&row)?;
-    let bytes = get_bounded(&client().map_err(preset_error)?, url, MAX_PRESET_BYTES)
+    tracing::info!("AutoEq selected preset fetch started");
+    let url = preset_url(&row).inspect_err(|_| {
+        tracing::warn!("AutoEq selected preset URL validation failed");
+    })?;
+    let bytes = get_selected_preset(&client().map_err(preset_error)?, url)
         .await
         .map_err(preset_error)?;
-    let correction = correction_from_bytes(&row, &bytes)?;
+    let correction = correction_from_bytes(&row, &bytes).inspect_err(|_| {
+        tracing::warn!("AutoEq selected preset content validation failed");
+    })?;
+    tracing::info!(
+        bytes = bytes.len(),
+        bands = correction.bands.len(),
+        "AutoEq selected preset prepared for preview"
+    );
     // A successful explicit download consumes this choice; a failed network
     // request leaves it available for explicit retry. Other choices still work.
     state.choices.remove(&source_id);
@@ -694,6 +811,110 @@ mod tests {
         assert!(truncated);
     }
 
+    #[test]
+    fn only_transient_transport_and_selected_server_errors_are_retryable() {
+        use FetchError::*;
+        for (stage, kind) in [
+            (FetchStage::Send, TransportKind::Timeout),
+            (FetchStage::Send, TransportKind::Connect),
+            (FetchStage::Body, TransportKind::Body),
+        ] {
+            assert!(Request { stage, kind }.retryable());
+        }
+        for status in [500, 502, 503, 504] {
+            assert!(HttpStatus(status).retryable());
+        }
+        for error in [
+            Client,
+            UnexpectedUrl,
+            Deadline,
+            TooLarge,
+            Invalid,
+            Request {
+                stage: FetchStage::Send,
+                kind: TransportKind::Other,
+            },
+            HttpStatus(301),
+            HttpStatus(403),
+            HttpStatus(404),
+            HttpStatus(429),
+            HttpStatus(501),
+        ] {
+            assert!(!error.retryable(), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_retry_success_and_failure_are_bounded_to_two_attempts() {
+        use std::future::ready;
+        let mut count = 0;
+        let result = retry_selected(Duration::from_secs(1), Duration::ZERO, || {
+            count += 1;
+            ready(if count == 1 {
+                Err(FetchError::HttpStatus(503))
+            } else {
+                Ok(42)
+            })
+        })
+        .await;
+        assert_eq!(result, Ok(42));
+        assert_eq!(count, 2);
+        let mut count = 0;
+        let result: Result<(), _> = retry_selected(Duration::from_secs(1), Duration::ZERO, || {
+            count += 1;
+            ready(Err(FetchError::HttpStatus(502)))
+        })
+        .await;
+        assert_eq!(result, Err(FetchError::HttpStatus(502)));
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn selected_retry_stops_on_permanent_error_or_exhausted_budget() {
+        use std::future::{pending, ready};
+        for (budget, delay, error, expected, calls) in [
+            (
+                Duration::from_secs(1),
+                Duration::ZERO,
+                FetchError::HttpStatus(404),
+                FetchError::HttpStatus(404),
+                1,
+            ),
+            (
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                FetchError::HttpStatus(503),
+                FetchError::HttpStatus(503),
+                1,
+            ),
+            (
+                Duration::ZERO,
+                Duration::ZERO,
+                FetchError::HttpStatus(503),
+                FetchError::Deadline,
+                0,
+            ),
+        ] {
+            let mut count = 0;
+            let result: Result<(), _> = retry_selected(budget, delay, || {
+                count += 1;
+                ready(Err(error))
+            })
+            .await;
+            assert_eq!(result, Err(expected));
+            assert_eq!(count, calls);
+        }
+        let mut count = 0;
+        let stalled: Result<(), _> =
+            retry_selected(Duration::from_millis(10), Duration::ZERO, || {
+                count += 1;
+                pending()
+            })
+            .await;
+        assert_eq!(stalled, Err(FetchError::Deadline));
+        assert_eq!(count, 1);
+    }
+
     #[tokio::test]
     #[ignore = "one explicit public AutoEq G435 validation only; no automatic network tests"]
     async fn manual_official_g435_download() {
@@ -712,7 +933,9 @@ mod tests {
         let row = state.chosen(&result.sources[0].source_id).unwrap();
         let url = preset_url(row).unwrap();
         assert_eq!(url.as_str(), G435_URL);
-        let bytes = get_bounded(&client, url, MAX_PRESET_BYTES).await.unwrap();
+        // A separate command obtains the shared client again, as the UI does.
+        let selected_client = super::client().unwrap();
+        let bytes = get_selected_preset(&selected_client, url).await.unwrap();
         use sha2::{Digest, Sha256};
         let sha: String = Sha256::digest(&bytes)
             .iter()

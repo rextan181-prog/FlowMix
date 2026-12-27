@@ -411,6 +411,9 @@ async fn apply_game_intent(
         Err(_) => st.audio.get_snapshot().await.ok().and_then(|s| s.active_profile_id),
     };
     st.auto_scenes.game.lock().finish_transition(intent.token, result.is_ok(), actual.as_deref());
+    if intent.kind==game_mode::TransitionKind::Restore && result.is_err() {
+        crate::profile_switch::pause_unconfirmed_restore_locked(st);
+    }
     st.auto_scenes.emit_game_status(app);
     match result {
         Ok((snap, cfg)) => {

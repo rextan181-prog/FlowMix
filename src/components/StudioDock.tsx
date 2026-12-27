@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type {
   AppChannelGroup,
+  AppConfig,
   AppLanguage,
   AudioDevice,
   AudioMirrorConfig,
@@ -34,15 +35,21 @@ import type {
   SidetoneConfig,
   ToggleDevicesConfig,
 } from "../types/audio";
-import { t } from "../lib/i18n";
+import { t, tr } from "../lib/i18n";
 import { appMeterStatusText, useAppMeterUiState } from "../lib/meterStore";
 import type { DockTab } from "../lib/helpGuide";
 import { AutoDuckingPanel } from "./AutoDuckingPanel";
+import type { DuckingParameterWriter, DuckingParameterPatch } from "../lib/duckingParameters";
+import { MascotFloor } from "./MascotFloor";
+import { useReducedMotion } from "../lib/onboardingMotion";
+import { useMascotPreference } from "../lib/mascotPreference";
 import { HotkeysPanel } from "./HotkeysPanel";
 import { AutoScenesPanel, gameStatusIsCurrent, gameStatusConfirmedActive } from "./AutoScenesPanel";
 import { MidiPanel } from "./MidiPanel";
 import { RoutingMatrixPanel } from "./RoutingMatrixPanel";
 import { ParametricEqPanel } from "./ParametricEqPanel";
+import { OutputEqWorkspace } from "./OutputEqWorkspace";
+import { independentEqBadge, type OutputEqController } from "../lib/outputEq";
 
 interface StudioDockProps {
   language: AppLanguage;
@@ -69,6 +76,9 @@ interface StudioDockProps {
   groups: AppChannelGroup[];
   profiles: AudioProfile[];
   activeProfileId: string | null;
+  eqConfig: AppConfig;
+  outputEq: OutputEqController;
+  eqAnyPending: boolean;
   eqApoEnabled: boolean;
   eqApoStatus: EqApoStatus | null;
   eqMutationPending: boolean;
@@ -83,13 +93,16 @@ interface StudioDockProps {
   /** Simple view: only Auto-Ducking and EQ; hotkeys, rules, MIDI and routing stay in Studio view. */
   simpleMode: boolean;
   onDuckingChange: (next: DuckingConfig) => void;
+  onDuckingParameters?: (patch: DuckingParameterPatch, contextKey?:string) => void;
+  duckingParameterWriter?: DuckingParameterWriter;
+  duckingParameterContextKey?: string;
   onSetIsolatedAppMeter: (enabled: boolean) => void;
   onHoldDuckSave: (next: HoldDuckShortcut) => void;
   onManualHoldDuck: (hold: boolean) => void;
-  onHotkeysSave: (next: HotkeyBinding[]) => void;
-  onToggleDevicesSave: (next: ToggleDevicesConfig) => void;
+  onHotkeysSave: (next: HotkeyBinding[]) => Promise<void>;
+  onToggleDevicesSave: (next: ToggleDevicesConfig) => Promise<void>;
   onAutoScenesSave: (next: AutoSceneConfig) => Promise<void>;
-  onScheduleSave: (next: ScheduleConfig) => void;
+  onScheduleSave: (next: ScheduleConfig) => Promise<void>;
   onMidiSave: (next: MidiConfig) => void;
   onRouteAppOutput: (appKey: string, deviceId: string | null) => void;
   onSetEqApoEnabled: (enabled: boolean) => Promise<EqApoStatus>;
@@ -133,6 +146,9 @@ export function StudioDock({
   groups,
   profiles,
   activeProfileId,
+  eqConfig,
+  outputEq,
+  eqAnyPending,
   eqApoEnabled,
   eqApoStatus,
   eqMutationPending,
@@ -146,6 +162,9 @@ export function StudioDock({
   compactMode,
   simpleMode,
   onDuckingChange,
+  onDuckingParameters,
+  duckingParameterWriter,
+  duckingParameterContextKey,
   onSetIsolatedAppMeter,
   onHoldDuckSave,
   onManualHoldDuck,
@@ -164,9 +183,32 @@ export function StudioDock({
   focusTab,
   onHelp,
 }: StudioDockProps) {
-  const [chosenTab, setTab] = useState<DockTab>("ducking");
-  const tab = simpleMode && chosenTab !== "ducking" && chosenTab !== "eq" ? "ducking" : chosenTab;
-  const [collapsed, setCollapsed] = useState(false);
+  const mascotPreference = useMascotPreference();
+  const mascotEnabled = !useReducedMotion() && mascotPreference;
+  const [selectedOutputId, setSelectedOutputId] = useState<string | null>(null);
+  const [studioTab, setStudioTab] = useState<DockTab>("ducking");
+  const [simpleTab, setSimpleTab] = useState<"ducking" | "eq">("ducking");
+  const [studioCollapsed, setStudioCollapsed] = useState(false);
+  const [simpleCollapsed, setSimpleCollapsed] = useState(true);
+  const tab = simpleMode ? simpleTab : studioTab;
+  const collapsed = simpleMode ? simpleCollapsed : studioCollapsed;
+  const setTab = (next: DockTab) => {
+    if (simpleMode) {
+      if (next === "ducking" || next === "eq") setSimpleTab(next);
+    } else {
+      setStudioTab(next);
+    }
+  };
+  const setCollapsed = simpleMode ? setSimpleCollapsed : setStudioCollapsed;
+  const openTab = (next: DockTab) => {
+    setTab(next);
+    setCollapsed(simpleMode && tab === next && !collapsed);
+  };
+  // Entering Simple always starts with the daily mixer in view. Do not lose the
+  // open Studio tab or change any underlying feature settings.
+  useLayoutEffect(() => {
+    if (simpleMode) setSimpleCollapsed(true);
+  }, [simpleMode]);
   const sectionRef = useRef<HTMLElement | null>(null);
   const dockBodyRef = useRef<HTMLDivElement | null>(null);
 
@@ -200,20 +242,36 @@ export function StudioDock({
   const gamePending = gameCurrent && (gameStatus?.phase === "pending" || gameStatus?.phase === "entering" ||
     gameStatus?.phase === "restoring" || (gameStatus?.phase === "active" && !gameActive));
   const activeMidiCount = midiConfig.bindings.filter((b) => b.enabled).length;
+  const simpleDuckStatus = !duckingConfig.enabled ? tr(language, "Off", "Выкл.") :
+    duckingActive ? tr(language, "Ducking", "Приглушает") :
+      appMeterState === "not_app" || appMeterState === "ready" ? tr(language, "On", "Вкл.") :
+        appMeterState === "unavailable" || appMeterState === "ambiguous" || appMeterState === "consent_required" ?
+          tr(language, "Check", "Проверить") : tr(language, "Waiting", "Ожидание");
+  const independentEq = eqConfig.eq_scope === "per_output";
+  const independentBadge = independentEq ? independentEqBadge(outputEq.status) : null;
+  const eqConfigured = independentEq ? independentBadge === "verified" : Boolean(eqApoStatus?.installed && eqApoStatus.writable &&
+    eqApoStatus.active_device_apo_enabled === true && !eqApoStatus.error &&
+    defaultOutputId && eqApoStatus.output_id === defaultOutputId);
+  const showingEqPending = independentEq ? eqAnyPending || outputEq.pending || !outputEq.status : eqMutationPending;
+  const simpleEqStatus = !eqApoEnabled ? tr(language, "Off", "Выкл.") :
+    showingEqPending ? tr(language, "Checking", "Проверка") :
+      independentBadge === "verified" ? tr(language, "Filters verified", "Фильтры проверены") :
+      independentBadge === "partial" ? tr(language, "Partially verified", "Частично проверено") :
+      independentBadge === "unattached" ? tr(language, "Check outputs", "Проверить выходы") :
+      independentBadge === "empty" ? tr(language, "No filters", "Нет фильтров") :
+      eqConfigured ? tr(language, "On", "Вкл.") : tr(language, "Set up", "Настроить");
 
   return (
     <section ref={sectionRef} className={"bg-studio-strip border-t border-studio-border flex flex-col " +
       (collapsed ? "shrink-0" : "shrink min-h-[min(10rem,35vh)] max-h-[48vh]")}>
       {/* Tab Header */}
-      <div className="px-3 py-1.5 flex items-center justify-between border-b border-studio-border/80 shrink-0">
-        <div className="flex items-center gap-1.5 flex-wrap">
+      <div className="px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap border-b border-studio-border/80 shrink-0">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
           <button
             type="button"
-            onClick={() => {
-              setTab("ducking");
-              setCollapsed(false);
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+            onClick={() => openTab("ducking")}
+            aria-expanded={tab === "ducking" && !collapsed}
+            className={`flex items-center gap-1.5 px-2.5 ${simpleMode ? "py-2" : "py-1"} text-xs font-medium rounded border transition-colors ${
               tab === "ducking" && !collapsed
                 ? "bg-studio-active border-studio-accent text-studio-text"
                 : "bg-studio-bg border-studio-border text-studio-muted hover:text-studio-text"
@@ -221,6 +279,7 @@ export function StudioDock({
           >
             <MicOff className="w-3.5 h-3.5 text-studio-warn" />
             <span>{t(language, "dockDucking")}</span>
+            {simpleMode && <span className="text-[11px] text-studio-muted">· {simpleDuckStatus}</span>}
             <span
               title={appMeterState === "not_app" ? undefined : appMeterStatusText(language, appMeterState)}
               aria-label={appMeterState === "not_app" ? undefined : appMeterStatusText(language, appMeterState)}
@@ -326,11 +385,9 @@ export function StudioDock({
 
           <button
             type="button"
-            onClick={() => {
-              setTab("eq");
-              setCollapsed(false);
-            }}
-            className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+            onClick={() => openTab("eq")}
+            aria-expanded={tab === "eq" && !collapsed}
+            className={`flex items-center gap-1.5 px-2.5 ${simpleMode ? "py-2" : "py-1"} text-xs font-medium rounded border transition-colors ${
               tab === "eq" && !collapsed
                 ? "bg-studio-active border-studio-accent text-studio-text"
                 : "bg-studio-bg border-studio-border text-studio-muted hover:text-studio-text"
@@ -338,8 +395,9 @@ export function StudioDock({
           >
             <SlidersHorizontal className="w-3.5 h-3.5 text-studio-accent" />
             <span>{t(language, "dockEq")}</span>
+            {simpleMode && <span className="text-[11px] text-studio-muted">· {simpleEqStatus}</span>}
             {eqApoEnabled && (
-              <span className="w-1.5 h-1.5 rounded-full bg-studio-green inline-block" />
+              <span title={simpleEqStatus} aria-label={simpleEqStatus} className={`w-1.5 h-1.5 rounded-full inline-block ${eqConfigured && !showingEqPending ? "bg-studio-green" : "bg-studio-warn"}`} />
             )}
           </button>
         </div>
@@ -356,7 +414,7 @@ export function StudioDock({
               <CircleHelp className="w-3.5 h-3.5" />
             </button>
           )}
-          <button
+          {(!simpleMode || !collapsed) && <button
             type="button"
             onClick={() => setCollapsed((c) => !c)}
             aria-expanded={!collapsed}
@@ -365,7 +423,7 @@ export function StudioDock({
           >
             <span>{collapsed ? t(language, "dockExpand") : t(language, "dockCollapse")}</span>
             {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -375,6 +433,8 @@ export function StudioDock({
           className="p-3 min-h-0 overflow-y-auto overscroll-contain focus-visible:outline focus-visible:outline-1 focus-visible:outline-studio-focus">
           {tab === "ducking" ? (
             <AutoDuckingPanel
+              key={duckingParameterContextKey}
+              mascotSlot={!simpleMode && mascotEnabled ? <MascotFloor language={language}/> : undefined}
               language={language}
               deviceAliases={deviceAliases}
               config={duckingConfig}
@@ -386,6 +446,9 @@ export function StudioDock({
               outputs={outputs}
               inputs={inputs}
               onChange={onDuckingChange}
+              onChangeParameters={onDuckingParameters}
+              parameterWriter={duckingParameterWriter}
+              parameterContextKey={duckingParameterContextKey}
               onSetIsolatedAppMeter={onSetIsolatedAppMeter}
               onSaveHoldDuck={onHoldDuckSave}
               onManualHoldDuck={onManualHoldDuck}
@@ -447,7 +510,20 @@ export function StudioDock({
               onRouteAppOutput={onRouteAppOutput}
             />
           ) : (
-            <ParametricEqPanel
+            <OutputEqWorkspace
+              language={language}
+              config={eqConfig}
+              activeProfileId={activeProfileId}
+              outputs={outputs}
+              defaultOutputId={defaultOutputId}
+              selectedOutputId={selectedOutputId}
+              setSelectedOutputId={setSelectedOutputId}
+              aliases={deviceAliases}
+              controller={outputEq}
+              otherPending={eqAnyPending}
+              onInstallEqApo={onInstallEqApo}
+              onOpenEqApoConfigurator={onOpenEqApoConfigurator}
+              legacyPanel={<ParametricEqPanel
               language={language}
               activeProfile={profiles.find((p) => p.id === activeProfileId) ?? null}
               eqApoEnabled={eqApoEnabled}
@@ -464,6 +540,7 @@ export function StudioDock({
               onRefreshEqApo={onRefreshEqApo}
               onInstallEqApo={onInstallEqApo}
               onOpenEqApoConfigurator={onOpenEqApoConfigurator}
+              />}
             />
           )}
         </div>

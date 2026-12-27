@@ -1,4 +1,9 @@
+import { installMotionPreference } from "./onboardingMotion";
+
 /** Appearance is local UI preference only. No audio IPC/config/profile side effects. */
+export const DESIGN_KEY = "flowmix.design";
+export type Design = "classic" | "fusion";
+export const normalizeDesign = (value: unknown): Design => value === "fusion" ? "fusion" : "classic";
 export const VIEW_MODE_KEY = "flowmix.viewMode";
 export const THEME_KEY = "flowmix.theme";
 export const APPEARANCE_EVENT = "flowmix:appearance";
@@ -15,12 +20,14 @@ export const APPEARANCE_THEME_NAMES: Record<ThemeId, string> = {
 };
 
 export interface StoredAppearance {
+  design: Design;
   /** Null means the legacy layout choice is unset/invalid; resolve after config loads. */
   viewMode: ViewMode | null;
   theme: ThemeId;
 }
 
 export interface AppearancePreferences {
+  design: Design;
   viewMode: ViewMode;
   theme: ThemeId;
 }
@@ -40,8 +47,8 @@ export function normalizeTheme(value: unknown): ThemeId {
     ? value as ThemeId : DEFAULT_THEME;
 }
 
-export function normalizeStoredAppearance(viewMode: unknown, theme: unknown): StoredAppearance {
-  return { viewMode: normalizeViewMode(viewMode), theme: normalizeTheme(theme) };
+export function normalizeStoredAppearance(viewMode: unknown, theme: unknown, design?: unknown): StoredAppearance {
+  return { design: normalizeDesign(design), viewMode: normalizeViewMode(viewMode), theme: normalizeTheme(theme) };
 }
 
 /** Call when existing onboarding_completed is known. Missing legacy flags mean existing user. */
@@ -49,6 +56,7 @@ export function resolveAppearance(stored: StoredAppearance, onboardingCompleted:
   return {
     viewMode: normalizeViewMode(stored.viewMode) ?? (onboardingCompleted === false ? "simple" : "studio"),
     theme: normalizeTheme(stored.theme),
+    design: normalizeDesign(stored.design),
   };
 }
 
@@ -68,7 +76,7 @@ export function readStoredAppearance(): StoredAppearance {
   if (!volatileChoice) {
     try {
       const storage = browserStorage();
-      if (storage) memory = normalizeStoredAppearance(storage.getItem(VIEW_MODE_KEY), storage.getItem(THEME_KEY));
+      if (storage) memory = normalizeStoredAppearance(storage.getItem(VIEW_MODE_KEY), storage.getItem(THEME_KEY), storage.getItem(DESIGN_KEY));
     } catch { /* Private or disabled storage: retain the in-memory preference. */ }
   }
   return { ...memory };
@@ -84,6 +92,7 @@ export function commitAppearance(preferences: AppearancePreferences): Appearance
   const next = {
     viewMode: normalizeViewMode(preferences.viewMode) ?? "simple",
     theme: normalizeTheme(preferences.theme),
+    design: normalizeDesign(preferences.design),
   } satisfies AppearancePreferences;
   memory = next;
   let persisted = false;
@@ -92,19 +101,20 @@ export function commitAppearance(preferences: AppearancePreferences): Appearance
     if (storage) {
       const previousView = storage.getItem(VIEW_MODE_KEY);
       const previousTheme = storage.getItem(THEME_KEY);
+      const previousDesign = storage.getItem(DESIGN_KEY);
       try {
         storage.setItem(VIEW_MODE_KEY, next.viewMode);
         storage.setItem(THEME_KEY, next.theme);
+        storage.setItem(DESIGN_KEY, next.design);
         persisted = true;
       } catch {
-        // Best effort: avoid leaving a half-committed pair in persistent storage.
-        // This touches only our two local preference keys.
-        try {
-          if (previousView === null) storage.removeItem(VIEW_MODE_KEY);
-          else storage.setItem(VIEW_MODE_KEY, previousView);
-          if (previousTheme === null) storage.removeItem(THEME_KEY);
-          else storage.setItem(THEME_KEY, previousTheme);
-        } catch { /* The new choice remains available in this window only. */ }
+        // One denied key must not prevent restoration of other successful writes.
+        for (const [key, previous] of [[VIEW_MODE_KEY, previousView], [THEME_KEY, previousTheme], [DESIGN_KEY, previousDesign]] as const) {
+          try {
+            if (previous === null) storage.removeItem(key);
+            else storage.setItem(key, previous);
+          } catch { /* Memory and the visible warning still reflect the local selection. */ }
+        }
       }
     }
   } catch { /* Keep this window usable even when persistence fails. */ }
@@ -119,11 +129,11 @@ export function commitAppearance(preferences: AppearancePreferences): Appearance
 }
 
 /** Subscribe to both the local commit and other same-origin FlowMix webviews.
- * The callback receives the two normalized preferences together. */
+ * The callback receives the three normalized preferences together. */
 export function subscribeAppearance(listener: (appearance: StoredAppearance) => void): () => void {
   if (typeof window === "undefined") return () => {};
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== null && event.key !== VIEW_MODE_KEY && event.key !== THEME_KEY) return;
+    if (event.key !== null && event.key !== VIEW_MODE_KEY && event.key !== THEME_KEY && event.key !== DESIGN_KEY) return;
     const storage = browserStorage();
     if (!storage || (event.storageArea && event.storageArea !== storage)) return;
     volatileChoice = false;
@@ -132,7 +142,7 @@ export function subscribeAppearance(listener: (appearance: StoredAppearance) => 
   const onLocal = (event: Event) => {
     const detail = (event as CustomEvent<StoredAppearance>).detail;
     if (!detail) return;
-    memory = normalizeStoredAppearance(detail.viewMode, detail.theme);
+    memory = normalizeStoredAppearance(detail.viewMode, detail.theme, detail.design);
     listener({ ...memory });
   };
   window.addEventListener("storage", onStorage);
@@ -143,11 +153,59 @@ export function subscribeAppearance(listener: (appearance: StoredAppearance) => 
   };
 }
 
+// More than one overlay can briefly coexist (e.g. the tray Audio Doctor
+// can open while Settings is visible). The order must govern both keyboard
+// focus and visual stacking: all JSX wrappers otherwise share z-50 and DOM
+// order may conceal the dialog that currently owns the keyboard.
+type DialogEntry = {
+  dialog: HTMLElement;
+  overlay: HTMLElement;
+  previous: HTMLElement | null;
+  zIndex: string;
+  inert: boolean;
+  ariaHidden: string | null;
+};
+const activeDialogStack = new WeakMap<Document, DialogEntry[]>();
+function restoreOverlay(entry: DialogEntry) {
+  entry.overlay.style.zIndex = entry.zIndex;
+  entry.overlay.inert = entry.inert;
+  if (entry.ariaHidden === null) entry.overlay.removeAttribute("aria-hidden");
+  else entry.overlay.setAttribute("aria-hidden", entry.ariaHidden);
+}
+function reconcileDialogStack(stack: DialogEntry[]) {
+  stack.forEach((entry, index) => {
+    entry.overlay.style.zIndex = String(100 + index);
+    const top = index === stack.length - 1;
+    if (top) {
+      entry.overlay.inert = entry.inert;
+      if (entry.ariaHidden === null) entry.overlay.removeAttribute("aria-hidden");
+      else entry.overlay.setAttribute("aria-hidden", entry.ariaHidden);
+    } else {
+      entry.overlay.inert = true;
+      entry.overlay.setAttribute("aria-hidden", "true");
+    }
+  });
+}
+
 /** Install keyboard focus handling for an existing modal. The caller decides the
  * non-destructive Escape action; native radio Arrow navigation is untouched. */
 export function installDialogFocus(dialog: HTMLElement, onEscape: () => void): () => void {
   const doc = dialog.ownerDocument;
-  const previous = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
+  const dialogs = activeDialogStack.get(doc) ?? [];
+  if (!activeDialogStack.has(doc)) activeDialogStack.set(doc, dialogs);
+  const overlay = dialog.parentElement ?? dialog;
+  const entry: DialogEntry = {
+    dialog, overlay,
+    previous: doc.activeElement instanceof HTMLElement ? doc.activeElement : null,
+    zIndex: overlay.style.zIndex,
+    inert: overlay.inert,
+    ariaHidden: overlay.getAttribute("aria-hidden"),
+  };
+  dialogs.push(entry);
+  const isTop = () => dialogs[dialogs.length - 1] === entry;
+  // Raise the new overlay before it receives focus. Hide/inert the old one
+  // after transferring focus, avoiding aria-hidden on a focused descendant.
+  overlay.style.zIndex = String(100 + dialogs.length - 1);
   const focusables = (): HTMLElement[] => {
     const candidates = Array.from(dialog.querySelectorAll<HTMLElement>(
       "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]",
@@ -166,12 +224,16 @@ export function installDialogFocus(dialog: HTMLElement, onEscape: () => void): (
   };
   const focusInside = (reverse = false) => {
     const candidates = focusables();
-    (candidates[reverse ? candidates.length - 1 : 0] ?? dialog).focus({ preventScroll: true });
+    // Wrapping Tab must reveal a target in the modal's scrollable body.
+    const target = candidates[reverse ? candidates.length - 1 : 0];
+    if (target) target.focus();
+    else dialog.focus({ preventScroll: true });
   };
   // Announce the dialog itself before any action, particularly before Skip/Start.
   dialog.focus({ preventScroll: true });
+  reconcileDialogStack(dialogs);
   const key = (event: KeyboardEvent) => {
-    if (!dialog.isConnected || event.defaultPrevented) return;
+    if (!isTop() || !dialog.isConnected || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
@@ -189,7 +251,7 @@ export function installDialogFocus(dialog: HTMLElement, onEscape: () => void): (
     }
   };
   const focus = (event: FocusEvent) => {
-    if (dialog.isConnected && event.target instanceof Node && !dialog.contains(event.target)) focusInside();
+    if (isTop() && dialog.isConnected && event.target instanceof Node && !dialog.contains(event.target)) focusInside();
   };
   // Bubble from fields first so a native/select popup may consume Escape.
   doc.addEventListener("keydown", key);
@@ -197,8 +259,26 @@ export function installDialogFocus(dialog: HTMLElement, onEscape: () => void): (
   return () => {
     doc.removeEventListener("keydown", key);
     doc.removeEventListener("focusin", focus);
-    if (previous?.isConnected && !previous.matches(":disabled") && !previous.closest("[inert]")) {
+    const wasTop = isTop();
+    const at = dialogs.lastIndexOf(entry);
+    if (at < 0) return;
+    // If a lower overlay disappears first, surviving overlays must not keep
+    // a restoration target inside that removed subtree.
+    for (const other of dialogs) {
+      if (other !== entry && other.previous && entry.overlay.contains(other.previous)) other.previous = entry.previous;
+    }
+    dialogs.splice(at, 1);
+    restoreOverlay(entry);
+    if (!dialogs.length) activeDialogStack.delete(doc);
+    else reconcileDialogStack(dialogs);
+    if (!wasTop) return;
+    const remaining = dialogs[dialogs.length - 1]?.dialog;
+    const previous = entry.previous;
+    if (previous?.isConnected && !previous.matches(":disabled") && !previous.closest("[inert]") &&
+        (!remaining || remaining.contains(previous))) {
       previous.focus({ preventScroll: true });
+    } else if (remaining?.isConnected) {
+      remaining.focus({ preventScroll: true });
     }
   };
 }
@@ -206,5 +286,7 @@ export function installDialogFocus(dialog: HTMLElement, onEscape: () => void): (
 /** Optional bootstrap for every webview (main, mini-HUD, tray, OSD). */
 export function installAppearanceTheme(): () => void {
   applyAppearanceTheme(readStoredAppearance().theme);
-  return subscribeAppearance((appearance) => applyAppearanceTheme(appearance.theme));
+  const stopMotion = installMotionPreference();
+  const stopTheme = subscribeAppearance((appearance) => applyAppearanceTheme(appearance.theme));
+  return () => { stopTheme(); stopMotion(); };
 }

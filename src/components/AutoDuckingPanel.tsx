@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Keyboard, SlidersHorizontal, X } from "lucide-react";
 import { WindowsDuckingNotice } from "./WindowsDuckingNotice";
 import type {
@@ -8,11 +8,15 @@ import type {
   DuckingConfig,
   HoldDuckShortcut,
 } from "../types/audio";
+import { beginMixerGesture } from "../lib/mixerGesture";
 import { HorizontalStudioFader } from "./StudioFader";
+import type { DuckingParameterPatch, DuckingParameterWriter } from "../lib/duckingParameters";
+const noDraftSubscribe=(_cb:()=>void)=>()=>{};
+const noDraft=()=>null;
 import { appMeterStatusText, isApplicationTrigger, meterStore, useAppMeterUiState, type AppMeterSelection } from "../lib/meterStore";
 import { watchCanvasTheme, type CanvasTheme } from "../lib/canvasTheme";
 import { captureKeyboardEvent } from "../lib/hotkeys";
-import { getDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, t, tr } from "../lib/i18n";
 
 function percentile(values: number[], p: number): number {
   if (values.length === 0) return 0;
@@ -31,24 +35,28 @@ function computeCalibratedThreshold(ambient: number[], speech: number[]): number
 
 function TriggerWaveformCanvas({
   threshold,
+  visible,
   active,
   appMeter,
   disabled,
   hintTitle,
+  compactHeight = false,
   onChangeThreshold,
 }: {
   threshold: number;
+  visible: boolean;
   active: boolean;
   appMeter: AppMeterSelection | null;
   disabled: boolean;
   hintTitle: string;
+  compactHeight?: boolean;
   onChangeThreshold: (next: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const thresholdRef = useRef(threshold);
   const activeRef = useRef(active);
   const appMeterRef = useRef(appMeter);
-  const draggingRef = useRef(false);
+  const draggingRef = useRef<number|null>(null);
   thresholdRef.current = threshold;
   activeRef.current = active;
   appMeterRef.current = appMeter;
@@ -75,6 +83,7 @@ function TriggerWaveformCanvas({
   };
 
   useEffect(() => {
+    if (!visible) return;
     const targetCanvas = canvasRef.current;
     if (!targetCanvas) return;
     let colors!: CanvasTheme;
@@ -195,34 +204,53 @@ function TriggerWaveformCanvas({
     };
 
     rafId = window.requestAnimationFrame(render);
-    return () => { window.cancelAnimationFrame(rafId); stopTheme(); };
-  }, []);
+    const cancel = () => { draggingRef.current = null; };
+    const visibility = () => {
+      cancel();
+      window.cancelAnimationFrame(rafId);
+      if (!document.hidden) rafId = window.requestAnimationFrame(render);
+    };
+    window.addEventListener("blur", cancel);
+    document.addEventListener("visibilitychange", visibility);
+    if (document.hidden) visibility();
+    return () => {
+      cancel();
+      window.removeEventListener("blur", cancel);
+      document.removeEventListener("visibilitychange", visibility);
+      window.cancelAnimationFrame(rafId);
+      stopTheme();
+    };
+  }, [visible]);
 
   return (
     <canvas
       ref={canvasRef}
       title={hintTitle}
       onPointerDown={(e) => {
-        if (disabled) return;
-        draggingRef.current = true;
-        e.currentTarget.setPointerCapture(e.pointerId);
+        if (disabled||e.button!==0||draggingRef.current!==null) return;
+        draggingRef.current = e.pointerId;
+        try{e.currentTarget.setPointerCapture(e.pointerId);}catch{/* leave/cancel still terminate the gesture */}
         updateFromClientY(e.clientY);
       }}
       onPointerMove={(e) => {
-        if (!disabled && draggingRef.current) updateFromClientY(e.clientY);
+        if (!disabled && draggingRef.current===e.pointerId) updateFromClientY(e.clientY);
       }}
       onPointerUp={(e) => {
-        if (draggingRef.current) {
-          draggingRef.current = false;
-          e.currentTarget.releasePointerCapture(e.pointerId);
+        if (draggingRef.current===e.pointerId) {
+          draggingRef.current = null;
+          if(e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);
         }
       }}
-      className="block w-full h-[66px] border border-studio-border rounded-sm cursor-ns-resize touch-none"
+      onPointerCancel={(e)=>{if(draggingRef.current===e.pointerId)draggingRef.current=null;}}
+      onLostPointerCapture={(e)=>{if(draggingRef.current===e.pointerId)draggingRef.current=null;}}
+      onPointerLeave={(e)=>{if(draggingRef.current===e.pointerId&&!e.currentTarget.hasPointerCapture(e.pointerId))draggingRef.current=null;}}
+      className={`block w-full h-[66px] border border-studio-border rounded-sm cursor-ns-resize touch-none ${compactHeight ? "[@media(max-height:850px)]:h-[54px]" : ""}`}
     />
   );
 }
 
 interface AutoDuckingPanelProps {
+  active?: boolean;
   language: AppLanguage;
   deviceAliases: Record<string, string>;
   config: DuckingConfig;
@@ -234,16 +262,22 @@ interface AutoDuckingPanelProps {
   outputs: AudioDevice[];
   inputs: AudioDevice[];
   onChange: (next: DuckingConfig) => void;
+  onChangeParameters?: (patch: DuckingParameterPatch, contextKey?:string) => void;
+  parameterWriter?: DuckingParameterWriter;
+  parameterContextKey?: string;
   /** The sole explicit permission action; generic updates cannot grant consent. */
   onSetIsolatedAppMeter: (enabled: boolean) => void;
   onSaveHoldDuck: (next: HoldDuckShortcut) => void;
   onManualHoldDuck: (hold: boolean) => void;
+  /** Optional arena; takes only the unused height of the existing right card. */
+  mascotSlot?: ReactNode;
 }
 
 export function AutoDuckingPanel({
+  active = true,
   language,
   deviceAliases,
-  config,
+  config:confirmedConfig,
   appMeterConfigGeneration,
   configPending = false,
   holdDuck,
@@ -252,10 +286,22 @@ export function AutoDuckingPanel({
   outputs,
   inputs,
   onChange,
+  onChangeParameters,
+  parameterWriter,
+  parameterContextKey,
   onSetIsolatedAppMeter,
   onSaveHoldDuck,
   onManualHoldDuck,
+  mascotSlot,
 }: AutoDuckingPanelProps) {
+  const draft=useSyncExternalStore(parameterWriter?.subscribe??noDraftSubscribe,parameterWriter?.getSnapshot??noDraft);
+  const config=draft&&draft.key===parameterContextKey?{...confirmedConfig,...draft.values}:confirmedConfig;
+  const changeParameters=(patch:DuckingParameterPatch)=>{
+    if(!configPending){if(onChangeParameters)onChangeParameters(patch,parameterContextKey);else onChange({...config,...patch});}
+  };
+
+  const inputLabels = getDistinctDeviceDisplayLabels(inputs, deviceAliases);
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
   const [calState, setCalState] = useState<"idle" | "ambient" | "speak" | "done">("idle");
   const [calPct, setCalPct] = useState<number | null>(null);
   const [calInterrupted, setCalInterrupted] = useState(false);
@@ -268,22 +314,53 @@ export function AutoDuckingPanel({
     pending: configPending,
   };
   const appMeterState = useAppMeterUiState(meterSelection);
+  const fullMeterStatus = configPending ? t(language, "duckIsolatedPending") : appMeterStatusText(language, appMeterState);
+  // Brief status is always visible; the detailed localized status is in the
+  // disclosure/tooltip, so compact windows do not hide actionable state.
+  const compactMeterStatuses = {
+    consent_required: tr(language, "Consent required; app detection paused.", "Нужно согласие; автообнаружение на паузе."),
+    waiting_for_app: tr(language, "Waiting for app audio; detection paused.", "Ожидание звука приложения; автообнаружение на паузе."),
+    acquiring: tr(language, "Verifying app meter; detection paused.", "Проверка измерения; автообнаружение на паузе."),
+    ready: tr(language, "Ready: selected app only, not the output mix.", "Готово: только выбранное приложение, не общий звук."),
+    ambiguous: tr(language, "App could not be isolated; detection paused.", "Не удалось изолировать приложение; автообнаружение на паузе."),
+    unavailable: tr(language, "Meter unavailable; use a mic/device source.", "Измерение недоступно; выберите микрофон или устройство."),
+    disabled: tr(language, "Ducking off; no app measurement.", "Auto-Ducking выключен; измерение остановлено."),
+    checking: tr(language, "Waiting for app meter verification.", "Ожидание проверки измерения."),
+    not_app: fullMeterStatus,
+  };
+  const compactMeterStatus = configPending ? fullMeterStatus : compactMeterStatuses[appMeterState];
   const latestMeterSelection = useRef(meterSelection);
   latestMeterSelection.current = meterSelection;
   const latestPending = useRef(configPending);
   latestPending.current = configPending;
   const [capturingHoldKey, setCapturingHoldKey] = useState(false);
   const [testingHold, setTestingHold] = useState(false);
+  const testPointer=useRef<number|null>(null);
+  const releaseTestHold=()=>{
+    if(testPointer.current===null)return;
+    testPointer.current=null;
+    setTestingHold(false);
+    onManualHoldDuck(false);
+  };
+  useEffect(()=>{
+    const release=()=>{
+      if(testPointer.current!==null){testPointer.current=null;setTestingHold(false);onManualHoldDuck(false);}
+    };
+    const visibility=()=>{if(document.visibilityState!=="visible")release();};
+    window.addEventListener("blur",release);
+    window.addEventListener("pagehide",release);
+    document.addEventListener("visibilitychange",visibility);
+    return()=>{window.removeEventListener("blur",release);window.removeEventListener("pagehide",release);document.removeEventListener("visibilitychange",visibility);release();};
+  },[onManualHoldDuck]);
   const calTimerRef = useRef<number | null>(null);
   const calDoneRef = useRef<number | null>(null);
-  const latestConfig = useRef(config);
-  useLayoutEffect(() => {
-    latestConfig.current = config;
-  }, [config]);
+
 
   useEffect(() => {
+    if (!active) { setCapturingHoldKey(false); releaseTestHold(); return; }
     if (!capturingHoldKey) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || document.querySelector('[aria-modal="true"]')) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape") {
@@ -303,7 +380,7 @@ export function AutoDuckingPanel({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [capturingHoldKey, holdDuck, onSaveHoldDuck]);
+  }, [active, capturingHoldKey, holdDuck, onSaveHoldDuck]);
 
   // Calibration is tied to the source selection and non-ducked source set.
   const sourceSelection = JSON.stringify([config.trigger_app_key, config.enabled, config.isolated_app_meter === true,
@@ -320,7 +397,7 @@ export function AutoDuckingPanel({
       calTimerRef.current = null;
       calDoneRef.current = null;
     };
-  }, [sourceSelection]);
+  }, [active, sourceSelection]);
 
   const startCalibration = () => {
     const expectedLease = appTrigger ? meterStore.getAppMeterLease(meterSelection) : null;
@@ -361,7 +438,7 @@ export function AutoDuckingPanel({
         const nextThr = computeCalibratedThreshold(ambient, speech);
         setCalPct(Math.round(nextThr * 100));
         setCalState("done");
-        onChange({ ...latestConfig.current, threshold: nextThr });
+        changeParameters({threshold:nextThr});
         calDoneRef.current = window.setTimeout(() => {
           setCalState((cur) => (cur === "done" ? "idle" : cur));
         }, 4000);
@@ -424,10 +501,10 @@ export function AutoDuckingPanel({
   const appEntries = Array.from(knownApps.entries());
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs min-w-0">
       <WindowsDuckingNotice language={language} className="lg:col-span-12" />
       {/* Left: Explicit Two-Position Toggle + Trigger + Live Calibrator */}
-      <div className="lg:col-span-4 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2.5">
+      <div className={`lg:col-span-4 min-w-0 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2.5 ${appTrigger ? "[@media(max-height:850px)]:gap-1 [@media(max-height:850px)]:p-2" : ""}`}>
         <div className="flex items-center justify-between gap-2">
           {/* Explicit 2-position studio switch: BYPASSED vs ACTIVE */}
           <div className="inline-flex items-center bg-studio-strip border border-studio-border rounded p-0.5">
@@ -473,22 +550,24 @@ export function AutoDuckingPanel({
           </span>
         </div>
 
-        <div className="flex flex-col gap-1">
+        <div className={`min-w-0 flex flex-col gap-1 ${appTrigger ? "[@media(max-height:850px)]:flex-row [@media(max-height:850px)]:items-center [@media(max-height:850px)]:gap-2" : ""}`}>
           <label className="text-[10px] uppercase tracking-wider text-studio-muted">
             {t(language, "duckTriggerSource")}
           </label>
           <select
+            aria-label={t(language, "duckTriggerSource")}
+            title={appTrigger ? knownApps.get(config.trigger_app_key) : undefined}
             value={config.trigger_app_key}
             disabled={configPending}
             onChange={(e) => onChange({ ...config, trigger_app_key: e.target.value,
               isolated_app_meter: e.target.value === config.trigger_app_key && config.isolated_app_meter === true })}
-            className="bg-studio-strip border border-studio-border rounded px-2 py-1 text-xs text-studio-text focus:outline-none focus:border-studio-accent"
+            className="min-w-0 flex-1 bg-studio-strip border border-studio-border rounded px-2 py-1 text-xs text-studio-text focus:outline-none focus:border-studio-accent"
           >
             <optgroup label={t(language, "duckInputGroup")}>
               <option value="__mic__">{t(language, "duckDefaultMic")}</option>
               {inputs.map((dev) => (
                 <option key={`in-${dev.id}`} value={`input::${dev.id}`}>
-                  {t(language, "in")}: {getDeviceDisplayName(dev, deviceAliases)}
+                  {t(language, "in")}: {inputLabels.get(dev.id) ?? dev.name}
                 </option>
               ))}
             </optgroup>
@@ -496,7 +575,7 @@ export function AutoDuckingPanel({
               <optgroup label={t(language, "duckOutputGroup")}>
                 {outputs.map((dev) => (
                   <option key={`out-${dev.id}`} value={`output::${dev.id}`}>
-                    {t(language, "out")}: {getDeviceDisplayName(dev, deviceAliases)}
+                    {t(language, "out")}: {outputLabels.get(dev.id) ?? dev.name}
                   </option>
                 ))}
               </optgroup>
@@ -512,7 +591,7 @@ export function AutoDuckingPanel({
         </div>
 
         {appTrigger && (
-          <div className="rounded border border-studio-border bg-studio-strip p-2 flex flex-col gap-1.5">
+          <div className="rounded border border-studio-border bg-studio-strip p-2 flex flex-col gap-1.5 [@media(max-height:850px)]:p-1 [@media(max-height:850px)]:gap-0.5">
             <label className="flex items-start gap-1.5 text-[11px] text-studio-text">
               <input type="checkbox" className="accent-studio-accent mt-0.5 shrink-0"
                 checked={config.isolated_app_meter === true}
@@ -520,15 +599,22 @@ export function AutoDuckingPanel({
                 onChange={(e) => onSetIsolatedAppMeter(e.target.checked)} />
               <span>{t(language, "duckIsolatedOptIn")}</span>
             </label>
-            <p className="text-[10px] text-studio-muted break-words">{t(language, "duckIsolatedPrivacy")}</p>
-            <p role="status" className={"text-[11px] break-words " +
+            <details className="min-w-0 text-[10px] text-studio-muted break-words">
+              <summary className="cursor-pointer">
+                {tr(language, "Local app peaks only; no recording, storage or transfer.",
+                  "Локальные пики приложения; без записи, хранения и передачи.")}
+              </summary>
+              <p className="mt-1">{t(language, "duckIsolatedPrivacy")}</p>
+              <p className="mt-1">{fullMeterStatus}</p>
+            </details>
+            <p role="status" title={fullMeterStatus} className={"text-[11px] break-words " +
               (appMeterState === "ready" ? "text-studio-green" : appMeterState === "disabled" ? "text-studio-muted" : "text-studio-warn")}>
-              {configPending ? t(language, "duckIsolatedPending") : appMeterStatusText(language, appMeterState)}
+              {compactMeterStatus}
             </p>
           </div>
         )}
         {configPending && !appTrigger && <p role="status" className="text-[11px] text-studio-muted">{t(language, "duckIsolatedPending")}</p>}
-        <div className="flex flex-col gap-1">
+        <div className={`flex flex-col gap-1 ${appTrigger ? "[@media(max-height:850px)]:gap-0.5" : ""}`}>
           <div className="flex items-center justify-between gap-2 text-[10px] text-studio-muted">
             <span className="uppercase tracking-wider truncate">{t(language, "duckOscilloscope")}</span>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -564,19 +650,21 @@ export function AutoDuckingPanel({
           </div>
           {calInterrupted && <p role="status" className="text-[11px] text-studio-warn">{t(language, "duckIsolatedCalibration")}</p>}
           <TriggerWaveformCanvas
+            visible={active}
             key={sourceSelection}
             threshold={config.threshold}
             active={duckingActive}
             appMeter={appTrigger ? meterSelection : null}
             disabled={configPending}
             hintTitle={appTrigger && appMeterState !== "ready" ? appMeterStatusText(language, appMeterState) : t(language, "duckScopeHint")}
-            onChangeThreshold={(nextThr) => { if (!configPending) onChange({ ...config, threshold: nextThr }); }}
+            compactHeight={appTrigger}
+            onChangeThreshold={(nextThr) => { if (!configPending) changeParameters({threshold:nextThr}); }}
           />
         </div>
       </div>
 
       {/* Middle: Mode Switch (Targets vs All-Except) + Whitelist/Targets + Hold-to-Duck */}
-      <div className="lg:col-span-4 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col justify-between gap-2">
+      <div className="lg:col-span-4 min-w-0 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2">
         <div className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-1.5 flex-wrap">
             <span className="text-[10px] uppercase tracking-wider text-studio-muted">
@@ -689,22 +777,17 @@ export function AutoDuckingPanel({
             )}
             <button
               type="button"
-              onPointerDown={() => {
+              onPointerDown={(e) => {
+                if(e.button!==0||testPointer.current!==null)return;
+                testPointer.current=e.pointerId;
+                try{e.currentTarget.setPointerCapture(e.pointerId);}catch{/* fallback to blur/leave/lease expiry */}
                 setTestingHold(true);
                 onManualHoldDuck(true);
               }}
-              onPointerUp={() => {
-                if (testingHold) {
-                  setTestingHold(false);
-                  onManualHoldDuck(false);
-                }
-              }}
-              onPointerLeave={() => {
-                if (testingHold) {
-                  setTestingHold(false);
-                  onManualHoldDuck(false);
-                }
-              }}
+              onPointerUp={(e)=>{if(e.pointerId===testPointer.current)releaseTestHold();}}
+              onPointerCancel={(e)=>{if(e.pointerId===testPointer.current)releaseTestHold();}}
+              onLostPointerCapture={(e)=>{if(e.pointerId===testPointer.current)releaseTestHold();}}
+              onPointerLeave={(e)=>{if(e.pointerId===testPointer.current&&!e.currentTarget.hasPointerCapture(e.pointerId))releaseTestHold();}}
               className={`px-1.5 py-0.5 rounded-sm border text-[10px] mono-num select-none ${
                 testingHold
                   ? "bg-studio-warn/10 border-studio-warn text-studio-warn font-semibold"
@@ -717,13 +800,14 @@ export function AutoDuckingPanel({
         </div>
       </div>
 
-      {/* Right: Presets + Unified Rectangular Studio Fader Parameters */}
-      <div className="lg:col-span-4 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col justify-between gap-2">
-        <div className="flex items-center justify-between gap-1 pb-1 border-b border-studio-border/60">
+      {/* Right: compact controls first; optional mascot uses remaining row height only. */}
+      <div data-flowmix-duck-preset-card className="lg:col-span-4 min-w-0 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col">
+        <div data-flowmix-duck-preset-controls className="min-w-0 shrink-0 flex flex-col gap-1">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pb-1 border-b border-studio-border/60">
           <span className="text-[10px] uppercase tracking-wider text-studio-dim">
             Curve Presets
           </span>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {[
               { key: "duckPresetDiscord" as const, thr: 0.05, lvl: 0.2, hold: 1200, fade: 150 },
               { key: "duckPresetPodcast" as const, thr: 0.04, lvl: 0.15, hold: 2000, fade: 350 },
@@ -734,8 +818,7 @@ export function AutoDuckingPanel({
                 type="button"
                 disabled={configPending}
                 onClick={() =>
-                  onChange({
-                    ...config,
+                  changeParameters({
                     threshold: p.thr,
                     duck_level: p.lvl,
                     release_hold_ms: p.hold,
@@ -749,7 +832,7 @@ export function AutoDuckingPanel({
             ))}
           </div>
         </div>
-        <div className="grid grid-cols-2 gap-x-3 gap-y-2 flex-1 content-center">
+        <div className="grid grid-cols-2 gap-x-3 gap-y-1 min-w-0">
         <SliderParam
           disabled={configPending}
           label={t(language, "duckThreshold")}
@@ -759,7 +842,7 @@ export function AutoDuckingPanel({
           step={1}
           resetValue={5}
           value={Math.round(config.threshold * 100)}
-          onChange={(v) => onChange({ ...config, threshold: v / 100 })}
+          onChange={(v) => changeParameters({ threshold: v / 100 })}
         />
         <SliderParam
           disabled={configPending}
@@ -770,7 +853,7 @@ export function AutoDuckingPanel({
           step={1}
           resetValue={20}
           value={Math.round(config.duck_level * 100)}
-          onChange={(v) => onChange({ ...config, duck_level: v / 100 })}
+          onChange={(v) => changeParameters({ duck_level: v / 100 })}
         />
         <SliderParam
           disabled={configPending}
@@ -781,7 +864,7 @@ export function AutoDuckingPanel({
           step={100}
           resetValue={1500}
           value={config.release_hold_ms}
-          onChange={(v) => onChange({ ...config, release_hold_ms: v })}
+          onChange={(v) => changeParameters({ release_hold_ms: v })}
         />
         <SliderParam
           disabled={configPending}
@@ -792,9 +875,15 @@ export function AutoDuckingPanel({
           step={25}
           resetValue={250}
           value={config.fade_ms}
-          onChange={(v) => onChange({ ...config, fade_ms: v })}
+          onChange={(v) => changeParameters({ fade_ms: v })}
         />
         </div>
+        </div>
+        {mascotSlot != null && (
+          <div data-flowmix-duck-mascot-slot className="relative min-w-0 min-h-0 flex-1 overflow-hidden">
+            <div className="absolute inset-0">{mascotSlot}</div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -824,10 +913,10 @@ function SliderParam({
   onChange,
 }: SliderParamProps) {
   return (
-    <div className="flex flex-col justify-center gap-0.5">
-      <div className="flex items-center justify-between text-[11px]">
-        <span className="text-studio-muted">{label}</span>
-        <span className="mono-num text-studio-text font-medium">{valueLabel}</span>
+    <div className="min-w-0 flex flex-col gap-0.5">
+      <div className="min-w-0 flex flex-wrap items-center justify-between gap-x-1 text-[11px]">
+        <span className="min-w-0 break-words text-studio-muted">{label}</span>
+        <span className="shrink-0 mono-num text-studio-text font-medium">{valueLabel}</span>
       </div>
       <HorizontalStudioFader
         value={value}
@@ -837,6 +926,8 @@ function SliderParam({
         step={step}
         resetValue={resetValue}
         ariaLabel={label}
+        wheelAdjust={false}
+        onGesture={beginMixerGesture}
         onChange={onChange}
         className="w-full"
       />

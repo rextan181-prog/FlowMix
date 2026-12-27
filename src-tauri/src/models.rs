@@ -1,7 +1,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::output_eq::{EqScope, OutputEq};
 
 /// Current on-disk `config.json` schema version (bumped on breaking migrations).
 pub const CONFIG_VERSION: u32 = 2;
@@ -18,6 +19,10 @@ pub fn reset_dropped_config_items() {
 /// Number of config list entries skipped by [`lenient_vec`] since the last reset on this thread.
 pub fn dropped_config_items() -> usize {
     DROPPED_CONFIG_ITEMS.with(|c| c.get())
+}
+
+pub(crate) fn note_dropped_config_item() {
+    DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1));
 }
 
 /// Deserializes a list while skipping individual malformed entries (instead of failing the whole
@@ -48,6 +53,37 @@ where
         }
     }
     Ok(out)
+}
+
+/// Keep each profile's original JSON until its typed decoder has run. The generic
+/// lenient_vec uses Value, which collapses duplicate endpoint keys before the
+/// independent EQ reader can quarantine conflicting curves.
+fn read_audio_profiles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<AudioProfile>, D::Error> {
+    use serde_json::value::RawValue;
+    let field = Box::<RawValue>::deserialize(deserializer)?;
+    let raw = field.get().trim();
+    if raw == "null" {
+        return Ok(Vec::new());
+    }
+    if !raw.starts_with('[') {
+        note_dropped_config_item();
+        return Ok(Vec::new());
+    }
+    // Borrow items from this single raw field, rather than copying all profiles.
+    let items = serde_json::from_str::<Vec<&RawValue>>(raw).map_err(serde::de::Error::custom)?;
+    let mut profiles = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_str::<AudioProfile>(item.get()) {
+            Ok(profile) => profiles.push(profile),
+            Err(err) => {
+                tracing::warn!("config: skipped malformed profile: {err}");
+                note_dropped_config_item();
+            }
+        }
+    }
+    Ok(profiles)
 }
 
 fn default_one() -> f32 {
@@ -136,6 +172,9 @@ pub struct AppChannelGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioSnapshot {
+    /// Decimal, process-local monotonic capture revision. Never config data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_audio_revision: Option<String>,
     pub outputs: Vec<AudioDevice>,
     pub inputs: Vec<AudioDevice>,
     pub default_output_id: Option<String>,
@@ -379,7 +418,7 @@ pub struct RemoteStatus {
     pub qr_svgs: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioMirrorConfig {
     pub enabled: bool,
@@ -408,6 +447,9 @@ impl Default for AudioMirrorConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AudioMirrorStatus {
+    #[serde(default)] pub config_generation: Option<String>,
+    #[serde(default)] pub applied_generation: Option<String>,
+    #[serde(default)] pub pending: bool,
     pub active: bool,
     pub error: Option<String>,
 }
@@ -486,24 +528,58 @@ impl HeadphoneCorrection {
 fn read_corrections<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<HashMap<String, HeadphoneCorrection>, D::Error> {
-    let mut valid = HashMap::new();
-    match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Object(entries) => {
-            for (id, value) in entries {
-                if let Some(correction) = serde_json::from_value::<HeadphoneCorrection>(value)
-                    .ok()
-                    .filter(|c| crate::eq_apo::endpoint_guid(&id).is_some() && c.is_valid())
-                {
-                    valid.insert(id, correction);
-                } else {
-                    DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1));
+    use serde::de::{MapAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    struct Corrections;
+    impl<'de> Visitor<'de> for Corrections {
+        type Value = HashMap<String, HeadphoneCorrection>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of output IDs to headphone corrections")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self::Value, A::Error> {
+            let mut valid = HashMap::new();
+            // The original spelling matters to legacy code; use folded IDs
+            // only for detecting conflicts. A bare legacy GUID is never
+            // promoted into a full independent render endpoint.
+            let mut seen: HashMap<String, String> = HashMap::new();
+            while let Some((id, raw)) = entries.next_entry::<String, &RawValue>()? {
+                if crate::eq_apo::endpoint_guid(&id).is_none() {
+                    note_dropped_config_item();
+                    continue;
+                }
+                let identity = id.to_ascii_lowercase();
+                if let Some(first) = seen.get(&identity) {
+                    valid.remove(first);
+                    note_dropped_config_item();
+                    continue;
+                }
+                seen.insert(identity, id.clone());
+                match serde_json::from_str::<HeadphoneCorrection>(raw.get()) {
+                    Ok(correction) if correction.is_valid() => {
+                        valid.insert(id, correction);
+                    }
+                    _ => note_dropped_config_item(),
                 }
             }
+            Ok(valid)
         }
-        serde_json::Value::Null => {}
-        _ => DROPPED_CONFIG_ITEMS.with(|c| c.set(c.get() + 1)),
     }
-    Ok(valid)
+
+    let field = Box::<RawValue>::deserialize(deserializer)?;
+    let raw = field.get().trim();
+    if raw == "null" {
+        return Ok(HashMap::new());
+    }
+    if !raw.starts_with('{') {
+        note_dropped_config_item();
+        return Ok(HashMap::new());
+    }
+    serde_json::Deserializer::from_str(raw)
+        .deserialize_map(Corrections)
+        .map_err(serde::de::Error::custom)
 }
 
 /// An intentional app route, not a route observed in a Windows mixer snapshot.
@@ -550,9 +626,12 @@ pub struct AudioProfile {
     pub eq_bands: Vec<EqBandConfig>,
     #[serde(default = "default_true")]
     pub eq_auto_preamp: bool,
+    /// Machine-local independent manual EQ. Never included in portable scenes.
+    #[serde(default, deserialize_with = "crate::output_eq::read_output_eq_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub output_eq: BTreeMap<String, OutputEq>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SidetoneConfig {
     pub enabled: bool,
@@ -588,6 +667,9 @@ impl Default for SidetoneConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SidetoneStatus {
+    #[serde(default)] pub config_generation: Option<String>,
+    #[serde(default)] pub applied_generation: Option<String>,
+    #[serde(default)] pub pending: bool,
     pub active: bool,
     pub gate_open: bool,
     pub error: Option<String>,
@@ -814,10 +896,13 @@ pub struct AppConfig {
     /// and never set on the stored config.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub app_meter_config_generation: Option<String>,
+    /// Per-process publication order, never stored or accepted from imports.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub runtime_config_revision: Option<String>,
     pub active_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_profile_recovery: Option<TemporaryProfileRecovery>,
-    #[serde(deserialize_with = "lenient_vec")]
+    #[serde(deserialize_with = "read_audio_profiles")]
     pub profiles: Vec<AudioProfile>,
     #[serde(deserialize_with = "lenient_vec")]
     pub pinned_apps: Vec<PinnedAppConfig>,
@@ -853,6 +938,8 @@ pub struct AppConfig {
     pub auto_restore_output: bool,
     #[serde(default)]
     pub mirror: AudioMirrorConfig,
+    #[serde(default,skip_deserializing,skip_serializing_if="Option::is_none")]
+    pub mirror_config_generation: Option<String>,
     #[serde(default)]
     pub hold_duck: HoldDuckShortcut,
     #[serde(default)]
@@ -861,10 +948,18 @@ pub struct AppConfig {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub sidetone: SidetoneConfig,
+    #[serde(default,skip_deserializing,skip_serializing_if="Option::is_none")]
+    pub sidetone_config_generation: Option<String>,
     #[serde(default)]
     pub hud: HudConfig,
     #[serde(default)]
     pub eq_apo_enabled: bool,
+    /// Existing settings stay global until the user explicitly opts in.
+    #[serde(default)]
+    pub eq_scope: EqScope,
+    /// Explicit independent-mode activation. Distinct from legacy enabled flags.
+    #[serde(default, deserialize_with = "crate::output_eq::read_output_eq_corrections", skip_serializing_if = "BTreeSet::is_empty")]
+    pub output_eq_corrections: BTreeSet<String>,
     #[serde(default, deserialize_with = "read_corrections")]
     pub headphone_eq: HashMap<String, HeadphoneCorrection>,
     #[serde(default, deserialize_with = "lenient_vec")]
@@ -887,6 +982,7 @@ impl Default for AppConfig {
         Self {
             config_version: CONFIG_VERSION,
             app_meter_config_generation: None,
+            runtime_config_revision: None,
             active_profile_id: Some("gaming".to_string()),
             temporary_profile_recovery: None,
             profiles: crate::profiles::default_profiles(),
@@ -908,12 +1004,16 @@ impl Default for AppConfig {
             remote: RemoteServerConfig::default(),
             auto_restore_output: true,
             mirror: AudioMirrorConfig::default(),
+            mirror_config_generation: None,
             hold_duck: HoldDuckShortcut::default(),
             schedule: ScheduleConfig::default(),
             onboarding_completed: false,
             sidetone: SidetoneConfig::default(),
+            sidetone_config_generation: None,
             hud: HudConfig::default(),
             eq_apo_enabled: false,
+            eq_scope: EqScope::LegacyGlobal,
+            output_eq_corrections: BTreeSet::new(),
             headphone_eq: HashMap::new(),
             autoeq_dismissed: Vec::new(),
             safe_new_app_ceiling: None,
@@ -933,4 +1033,105 @@ pub struct OsdPayload {
     pub icon_base64: Option<String>,
     pub kind: String,
     pub timestamp_ms: u64,
+}
+
+#[cfg(test)]
+mod eq_config_boundary_tests {
+    use super::*;
+    use crate::output_eq::{independent_plan, EqScope};
+    use crate::profiles::parse_config;
+
+    const A: &str = "{0.0.0.00000000}.{12345678-90ab-cdef-1234-567890abcdef}";
+    const B: &str = "{0.0.0.00000000}.{87654321-4321-4321-4321-0987654321ab}";
+    const MANUAL: &str = r#"{"enabled":true,"bands":[{"freq_hz":1000,"gain_db":2}]}"#;
+    const CORRECTION: &str = r#"{"model":"test","source":"fixture","preamp_db":-3,"enabled":false,"bands":[{"freq_hz":1000,"gain_db":1}]}"#;
+
+    #[test]
+    fn production_config_quarantines_duplicate_curves_without_losing_sibling_or_profile() {
+        for alias in [A.to_string(), A.to_ascii_uppercase()] {
+            let raw = format!(r#"{{
+                "eq_scope":"per_output","eq_apo_enabled":true,"active_profile_id":"p",
+                "profiles":[{{"id":"p","name":"Custom","output_eq":{{
+                    "{A}":{MANUAL},"{alias}":{{"enabled":true}},"{B}":{MANUAL}
+                }}}},null,{{"id":"other","name":"Other"}}]
+            }}"#);
+            let (cfg, dropped) = parse_config(&raw).unwrap();
+            assert!(dropped >= 2); // ambiguous output plus unrelated malformed profile
+            assert_eq!(cfg.profiles.len(), 2);
+            assert_eq!(cfg.active_profile_id.as_deref(), Some("p"));
+            assert_eq!(cfg.profiles[0].output_eq.keys().map(String::as_str).collect::<Vec<_>>(), vec![B]);
+            assert!(independent_plan(&cfg, &BTreeSet::new()).unwrap().outputs.contains_key(B));
+            assert!(!independent_plan(&cfg, &BTreeSet::new()).unwrap().outputs.contains_key(A));
+            let (restored, second_drop) = parse_config(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(second_drop, 0);
+            assert_eq!(restored.profiles[0].output_eq.len(), 1);
+        }
+    }
+
+    #[test]
+    fn full_config_rejects_conflicting_corrections_even_when_one_is_malformed() {
+        for alias in [A.to_string(), A.to_ascii_uppercase()] {
+            for (first, second) in [(CORRECTION, CORRECTION), ("null", CORRECTION), (CORRECTION, "null")] {
+                let b_upper = B.to_ascii_uppercase();
+                let raw = format!(r#"{{
+                    "eq_scope":"per_output","eq_apo_enabled":true,
+                    "output_eq_corrections":["{A}","{B}"],
+                    "headphone_eq":{{"{A}":{first},"{alias}":{second},"{b_upper}":{CORRECTION}}}
+                }}"#);
+                let (cfg, dropped) = parse_config(&raw).unwrap();
+                assert!(dropped > 0);
+                assert_eq!(cfg.headphone_eq.len(), 1);
+                assert!(cfg.headphone_eq.contains_key(&b_upper)); // retain legacy spelling
+                let plan = independent_plan(&cfg, &BTreeSet::new()).unwrap();
+                assert!(plan.unresolved_corrections.contains(A));
+                assert!(!plan.outputs.contains_key(A));
+                assert!(plan.outputs[B].correction.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn importing_a_full_backup_never_turns_duplicate_output_curves_into_audio() {
+        use crate::profiles::ProfileStore;
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        let dir = std::env::temp_dir().join(format!("flowmix-raw-eq-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        // Prepopulate a valid primary: no HKCU/first-run device detection.
+        fs::write(dir.join("config.json"), r#"{"language":"en"}"#).unwrap();
+        let mut store = ProfileStore::load_or_default(dir.clone());
+        let raw = format!(r#"{{
+            "eq_scope":"per_output","eq_apo_enabled":true,"active_profile_id":"p",
+            "profiles":[{{"id":"p","name":"P","output_eq":{{"{A}":{MANUAL},"{A}":{MANUAL},"{B}":{MANUAL}}}}}],
+            "output_eq_corrections":["{A}","{B}"],
+            "headphone_eq":{{"{A}":{CORRECTION},"{A}":{CORRECTION},"{B}":{CORRECTION}}}
+        }}"#);
+        store.import_json(&raw).unwrap();
+        let exported = store.export_json().unwrap();
+        let (exported, dropped) = parse_config(&exported).unwrap();
+        assert_eq!(dropped, 0);
+        let reopened = ProfileStore::load_or_default(dir.clone());
+        for cfg in [&store.config, &exported, &reopened.config] {
+            let plan = independent_plan(cfg, &BTreeSet::new()).unwrap();
+            assert!(plan.unresolved_corrections.contains(A));
+            assert!(!plan.outputs.contains_key(A));
+            assert!(plan.outputs[B].manual_enabled);
+            assert!(plan.outputs[B].correction.is_some());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn raw_profile_boundary_preserves_lenient_recovery_and_value_input() {
+        let (nulls, dropped) = parse_config(r#"{"profiles":null,"headphone_eq":null}"#).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(nulls.eq_scope, EqScope::LegacyGlobal);
+        assert!(!nulls.profiles.is_empty()); // normal recovery supplies built-ins
+        let (bad, dropped) = parse_config(r#"{"profiles":{},"headphone_eq":[]}"#).unwrap();
+        assert_eq!(dropped, 2);
+        assert!(bad.headphone_eq.is_empty());
+        let value = serde_json::json!({"profiles":[{"id":"one","name":"One"}],"headphone_eq":{}});
+        let value_input: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(value_input.profiles[0].id, "one");
+    }
 }

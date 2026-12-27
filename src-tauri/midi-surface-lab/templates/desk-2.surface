@@ -1,0 +1,4 @@
+flowmix-surface 1
+# slot    input (kind:channel:number)   feedback (or -)
+master    cc:1:7                        cc:2:7
+mic-mute  note:1:36                     note:2:36

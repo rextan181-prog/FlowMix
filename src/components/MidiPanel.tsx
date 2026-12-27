@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { MidiSurfacePanel } from "./MidiSurfacePanel";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Radio, RefreshCw, Sliders, Trash2 } from "lucide-react";
@@ -16,6 +17,7 @@ import type {
 import { t, tr } from "../lib/i18n";
 
 interface MidiPanelProps {
+  active?: boolean;
   language: AppLanguage;
   config: MidiConfig;
   groups: AppChannelGroup[];
@@ -24,12 +26,14 @@ interface MidiPanelProps {
 }
 
 export function MidiPanel({
+  active = true,
   language,
   config,
   groups,
   profiles,
   onSave,
 }: MidiPanelProps) {
+  const [surfaceSelected,setSurfaceSelected]=useState(false);
   const [devices, setDevices] = useState<MidiDeviceInfo[]>([]);
   const [learningId, setLearningId] = useState<string | null>(null);
   const [lastActivity, setLastActivity] = useState<MidiActivityEvent | null>(null);
@@ -44,6 +48,8 @@ export function MidiPanel({
   };
 
   useEffect(() => {
+    if (!active) { setLearningId(null); return; }
+    let disposed = false;
     void refreshDevices();
 
     const unlistenDevices = listen<MidiDeviceInfo[]>("midi://devices", (e) => {
@@ -53,6 +59,7 @@ export function MidiPanel({
       setLastActivity(e.payload);
     });
     const unlistenLearned = listen<MidiActivityEvent>("midi://learned", (e) => {
+      if (disposed) return;
       const ev = e.payload;
       setLastActivity(ev);
       if (learningId === "__new__") {
@@ -95,18 +102,20 @@ export function MidiPanel({
     });
 
     return () => {
+      disposed = true;
       void unlistenDevices.then((u) => u());
       void unlistenActivity.then((u) => u());
       void unlistenLearned.then((u) => u());
     };
-  }, [learningId, config, groups, onSave]);
+  }, [active, learningId, config, groups, onSave]);
 
   useEffect(() => {
-    void invoke("set_midi_learn", { active: learningId !== null }).catch(() => undefined);
+    if (!active || !learningId) return;
+    void invoke("set_midi_learn", { active: true }).catch(() => undefined);
     return () => {
       void invoke("set_midi_learn", { active: false }).catch(() => undefined);
     };
-  }, [learningId]);
+  }, [active, learningId]);
 
   const knownApps = new Map<string, string>();
   for (const g of groups) {
@@ -192,10 +201,12 @@ export function MidiPanel({
   };
 
   return (
-    <div className="flex flex-col gap-2.5 text-xs">
+    <div className="fp-midi flex flex-col gap-2.5 text-xs">
+      {active && <MidiSurfacePanel language={language} groups={groups} enabled={config.enabled} onExclusiveChange={setSurfaceSelected} />}
+      <fieldset disabled={surfaceSelected} className="min-w-0 flex flex-col gap-2.5">
       {/* Top Bar: Toggle + Connected Devices + Live Signal + Learn */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-studio-bg border border-studio-border rounded px-2.5 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="fp-midi-stats flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center bg-studio-strip border border-studio-border rounded p-0.5">
             <button
               type="button"
@@ -300,7 +311,7 @@ export function MidiPanel({
       </div>
 
       {/* Bindings Table */}
-      <div className="bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
+      <div className="fp-bindings fp-midi-bindings bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
         {config.bindings.length === 0 ? (
           <div className="px-3 py-4 text-center text-studio-dim text-[11px]">
             {t(language, "midiNoDevices")}
@@ -324,7 +335,7 @@ export function MidiPanel({
                 const isLearning = learningId === b.id;
                 return (
                   <tr key={b.id} className="border-b border-studio-border/60 last:border-b-0">
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColOn")} className="py-1.5 px-2.5">
                       <input
                         type="checkbox"
                         checked={b.enabled}
@@ -332,7 +343,7 @@ export function MidiPanel({
                         className="accent-studio-accent cursor-pointer"
                       />
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColControl")} className="py-1.5 px-2.5">
                       <button
                         type="button"
                         onClick={() => setLearningId(isLearning ? null : b.id)}
@@ -347,7 +358,7 @@ export function MidiPanel({
                           : `${b.device_name || t(language, "midiAnyDevice")} · ${b.kind.toUpperCase()}${b.number}`}
                       </button>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColCh")} className="py-1.5 px-2.5">
                       <input
                         type="number"
                         min={0}
@@ -362,7 +373,7 @@ export function MidiPanel({
                         className="w-12 bg-studio-strip border border-studio-border rounded px-1.5 py-0.5 mono-num text-[11px] text-studio-text"
                       />
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColKind")} className="py-1.5 px-2.5">
                       <select
                         value={b.kind}
                         onChange={(e) =>
@@ -374,7 +385,7 @@ export function MidiPanel({
                         <option value="note">Note</option>
                       </select>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColNum")} className="py-1.5 px-2.5">
                       <input
                         type="number"
                         min={0}
@@ -388,7 +399,7 @@ export function MidiPanel({
                         className="w-14 bg-studio-strip border border-studio-border rounded px-1.5 py-0.5 mono-num text-[11px] text-studio-text"
                       />
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColAction")} className="py-1.5 px-2.5">
                       <select
                         value={b.action.type}
                         onChange={(e) =>
@@ -404,7 +415,7 @@ export function MidiPanel({
                         <option value="apply_profile">{t(language, "midiActProfile")}</option>
                       </select>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "midiColTarget")} className="py-1.5 px-2.5">
                       {(b.action.type === "app_volume" || b.action.type === "mute_app") && (
                         <select
                           value={b.action.app_key}
@@ -473,6 +484,7 @@ export function MidiPanel({
           </table>
         )}
       </div>
+      </fieldset>
     </div>
   );
 }

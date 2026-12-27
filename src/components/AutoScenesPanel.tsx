@@ -17,7 +17,7 @@ import type {
   ScheduleConfig,
   ScheduleRule,
 } from "../types/audio";
-import { getDeviceDisplayName, t, tr, type TranslationKey } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, t, tr, type TranslationKey } from "../lib/i18n";
 
 interface AutoScenesPanelProps {
   language: AppLanguage;
@@ -33,7 +33,7 @@ interface AutoScenesPanelProps {
   onDismissGame: (process: GameProcessStatus) => Promise<void>;
   onSetProfileFallback: (profileId: string, outputDeviceId: string | null) => Promise<void>;
   onSave: (next: AutoSceneConfig) => Promise<void>;
-  onSaveSchedule: (next: ScheduleConfig) => void;
+  onSaveSchedule: (next: ScheduleConfig) => Promise<void>;
 }
 
 const GAME_PHASE_LABELS: Record<GameModePhase, TranslationKey> = {
@@ -105,6 +105,7 @@ export function AutoScenesPanel({
   onSave,
   onSaveSchedule,
 }: AutoScenesPanelProps) {
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
   const [processes, setProcesses] = useState<RunningProcessInfo[]>([]);
   const [selectedExe, setSelectedExe] = useState("");
   const [customExe, setCustomExe] = useState("");
@@ -121,6 +122,9 @@ export function AutoScenesPanel({
   const localBusy = useRef(false);
   const [localPending, setLocalPending] = useState(false);
   const busy = sceneMutationPending || localPending;
+  // A deleted draft selection is not a request to switch to another profile.
+  const ruleTarget = profiles.some((profile) => profile.id === selectedProfileId) ? selectedProfileId : "";
+  const scheduleTarget = profiles.some((profile) => profile.id === schedProfileId) ? schedProfileId : "";
   const game: GameModeConfig = config.game_mode ?? { enabled: false, profile_id: null, excluded_exes: [] };
   const gameProfile = profiles.find((p) => p.id === game.profile_id);
   const primaryId = gameProfile?.output_device_id?.toLowerCase() ?? null;
@@ -141,6 +145,7 @@ export function AutoScenesPanel({
     finally { localBusy.current = false; setLocalPending(false); }
   };
   const submitConfig = (next: AutoSceneConfig) => withSceneAction(() => onSave(next));
+  const submitSchedule = (next: ScheduleConfig) => { void withSceneAction(() => onSaveSchedule(next)); };
   const updateGame = (next: GameModeConfig) => submitConfig({ ...config, game_mode: next });
   const addExclusion = async () => {
     const normalized = normalizeExe(excludedExe);
@@ -177,11 +182,11 @@ export function AutoScenesPanel({
 
   const addRule = (exeCandidate?: string) => {
     const exe = normalizeExe(exeCandidate ?? (customExe.trim() || selectedExe));
-    if (!exe) return;
+    if (!exe || !ruleTarget) return;
     const rule: AutoSceneRule = {
       id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       exe_name: exe,
-      profile_id: selectedProfileId || profiles[0]?.id || "gaming",
+      profile_id: ruleTarget,
       enabled: true,
     };
     void withSceneAction(async () => {
@@ -223,14 +228,14 @@ export function AutoScenesPanel({
 
   const addScheduleRule = () => {
     const cleanTime = schedTime.trim();
-    if (!/^\d{2}:\d{2}$/.test(cleanTime)) return;
+    if (!scheduleTarget || !/^\d{2}:\d{2}$/.test(cleanTime)) return;
     const rule: ScheduleRule = {
       id: `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       time_hhmm: cleanTime,
-      profile_id: schedProfileId || profiles[0]?.id || "gaming",
+      profile_id: scheduleTarget,
       enabled: true,
     };
-    onSaveSchedule({
+    submitSchedule({
       ...schedule,
       enabled: true,
       rules: [...schedule.rules, rule],
@@ -238,8 +243,8 @@ export function AutoScenesPanel({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-2.5 text-xs">
-      <section className="lg:col-span-12 rounded border border-studio-border bg-studio-bg p-2.5 flex flex-col gap-2">
+    <div className="fp-scenes grid grid-cols-1 lg:grid-cols-12 gap-2.5 text-xs">
+      <section className="fp-game lg:col-span-12 rounded border border-studio-border bg-studio-bg p-2.5 flex flex-col gap-2">
         <div className="flex items-start justify-between gap-2 flex-wrap">
           <div className="min-w-0 flex-1">
             <h3 className="flex gap-1.5 items-center font-semibold text-studio-text">
@@ -281,13 +286,13 @@ export function AutoScenesPanel({
                 {gameFallback && !outputs.some((dev) => dev.id.toLowerCase() === gameFallback) &&
                   <option value={gameFallback} disabled>{t(language, "routeSavedUnavailable")}</option>}
                 {outputs.filter((dev) => dev.id.toLowerCase() !== primaryId).map((dev) =>
-                  <option key={dev.id} value={dev.id.toLowerCase()}>{getDeviceDisplayName(dev, deviceAliases)}</option>
+                  <option key={dev.id} value={dev.id.toLowerCase()}>{outputLabels.get(dev.id)}</option>
                 )}
               </select>
             </label>
             <p className="text-[10px] text-studio-dim break-words">
               {gameProfile?.output_device_id
-                ? t(language, "gameStoredPrimary") + ": " + (gamePrimary ? getDeviceDisplayName(gamePrimary, deviceAliases) : t(language, "routeSavedUnavailable"))
+                ? t(language, "gameStoredPrimary") + ": " + (gamePrimary ? (outputLabels.get(gamePrimary.id) ?? gamePrimary.name) : t(language, "routeSavedUnavailable"))
                 : t(language, "gameFallbackNeedsPrimary")}
             </p>
           </div>
@@ -346,10 +351,10 @@ export function AutoScenesPanel({
         </div>
         {sceneError && <p role="alert" className="text-[11px] text-studio-warn break-words">{sceneError}</p>}
       </section>
-      <div className="lg:col-span-7 flex flex-col gap-2">
+      <div className="fp-auto lg:col-span-7 flex flex-col gap-2">
         {/* Top Controls: Master Switch + 2-Click Rule Adder */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-studio-bg border border-studio-border rounded px-2.5 py-2">
-        <div className="flex items-center gap-2">
+        <div className="fp-rule-toggle flex items-center gap-2">
           <div className="inline-flex items-center bg-studio-strip border border-studio-border rounded p-0.5">
             <button
               type="button"
@@ -386,7 +391,7 @@ export function AutoScenesPanel({
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="fp-rule-add flex flex-wrap items-center gap-1.5">
           <select
             value={selectedExe}
             onChange={(e) => {
@@ -440,10 +445,12 @@ export function AutoScenesPanel({
           <span className="text-studio-dim text-[11px]">→</span>
 
           <select
-            value={selectedProfileId}
+            value={ruleTarget}
+            disabled={busy}
             onChange={(e) => setSelectedProfileId(e.target.value)}
             className="bg-studio-strip border border-studio-border rounded px-2 py-1 text-xs text-studio-text"
           >
+            <option value="" disabled>{t(language, "gameChooseProfile")}</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -454,7 +461,7 @@ export function AutoScenesPanel({
           <button
             type="button"
             onClick={() => addRule()}
-            disabled={busy || (!selectedExe && !customExe.trim())}
+            disabled={busy || !ruleTarget || (!selectedExe && !customExe.trim())}
             className="inline-flex items-center gap-1 px-2.5 py-1 bg-studio-accent disabled:opacity-40 text-on-accent font-semibold rounded text-[11px]"
           >
             <Plus className="w-3 h-3" />
@@ -464,7 +471,7 @@ export function AutoScenesPanel({
       </div>
 
       {/* Rules Table */}
-      <div className="bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
+      <div className="fp-bindings fp-rules bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
         {config.rules.length === 0 ? (
           <div className="px-3 py-4 text-center text-studio-dim text-[11px]">
             {t(language, "rulesEmpty")}
@@ -486,7 +493,7 @@ export function AutoScenesPanel({
                 const isMatched = config.active_rule_id === r.id;
                 return (
                   <tr key={r.id} className="border-b border-studio-border/60 last:border-b-0">
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "rulesColOn")} className="py-1.5 px-2.5">
                       <input
                         type="checkbox"
                         checked={r.enabled}
@@ -495,7 +502,7 @@ export function AutoScenesPanel({
                         className="accent-studio-accent cursor-pointer"
                       />
                     </td>
-                    <td className="py-1.5 px-2.5 mono-num text-studio-text">
+                    <td data-col={t(language, "rulesColExe")} className="py-1.5 px-2.5 mono-num text-studio-text">
                       <span>{r.exe_name}</span>
                       {isRunning && (
                         <span className="ml-2 px-1 py-0.5 text-[9px] bg-studio-active border border-studio-border rounded-sm text-studio-accent">
@@ -503,7 +510,7 @@ export function AutoScenesPanel({
                         </span>
                       )}
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "rulesColScene")} className="py-1.5 px-2.5">
                       <select
                         value={r.profile_id}
                         disabled={busy}
@@ -517,7 +524,7 @@ export function AutoScenesPanel({
                         ))}
                       </select>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "rulesColState")} className="py-1.5 px-2.5">
                       {isMatched ? (
                         <span className="px-1.5 py-0.5 text-[10px] mono-num font-semibold bg-studio-green/10 border border-studio-green text-studio-green rounded-sm">
                           {t(language, "rulesStateActive")}
@@ -553,7 +560,7 @@ export function AutoScenesPanel({
       </div>
 
       {/* Right: Day / Night Time Schedule */}
-      <div className="lg:col-span-5 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2">
+      <div className="fp-schedule lg:col-span-5 bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-studio-accent" />
@@ -565,7 +572,8 @@ export function AutoScenesPanel({
             <input
               type="checkbox"
               checked={schedule.enabled}
-              onChange={(e) => onSaveSchedule({ ...schedule, enabled: e.target.checked })}
+              disabled={busy}
+              onChange={(e) => submitSchedule({ ...schedule, enabled: e.target.checked })}
               className="accent-studio-accent cursor-pointer"
             />
             <span className={schedule.enabled ? "text-studio-green" : "text-studio-dim"}>
@@ -578,16 +586,19 @@ export function AutoScenesPanel({
           <input
             type="time"
             value={schedTime}
+            disabled={busy}
             onChange={(e) => setSchedTime(e.target.value)}
             aria-label={t(language, "schedTime")}
             className="bg-studio-strip border border-studio-border rounded px-2 py-1 text-xs mono-num text-studio-text focus:outline-none focus:border-studio-accent"
           />
           <span className="text-studio-dim">→</span>
           <select
-            value={schedProfileId}
+            value={scheduleTarget}
+            disabled={busy}
             onChange={(e) => setSchedProfileId(e.target.value)}
             className="flex-1 min-w-[90px] bg-studio-strip border border-studio-border rounded px-2 py-1 text-xs text-studio-text"
           >
+            <option value="" disabled>{t(language, "gameChooseProfile")}</option>
             {profiles.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name}
@@ -597,6 +608,7 @@ export function AutoScenesPanel({
           <button
             type="button"
             onClick={addScheduleRule}
+            disabled={busy || !scheduleTarget}
             className="inline-flex items-center gap-1 px-2 py-1 bg-studio-accent text-on-accent font-semibold rounded text-[11px]"
           >
             <Plus className="w-3 h-3" />
@@ -612,13 +624,14 @@ export function AutoScenesPanel({
           ) : (
             <div className="divide-y divide-studio-border/60">
               {schedule.rules.map((sr) => (
-                <div key={sr.id} className="px-2 py-1 flex items-center justify-between gap-2">
+                <div key={sr.id} className="fp-scheduled-item px-2 py-1 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <input
                       type="checkbox"
                       checked={sr.enabled}
+                      disabled={busy}
                       onChange={(e) =>
-                        onSaveSchedule({
+                        submitSchedule({
                           ...schedule,
                           rules: schedule.rules.map((x) =>
                             x.id === sr.id ? { ...x, enabled: e.target.checked } : x
@@ -637,8 +650,9 @@ export function AutoScenesPanel({
                   </div>
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() =>
-                      onSaveSchedule({
+                      submitSchedule({
                         ...schedule,
                         rules: schedule.rules.filter((x) => x.id !== sr.id),
                       })

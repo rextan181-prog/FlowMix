@@ -22,6 +22,7 @@ const DOWNLOAD_PREFIX: &str = "https://github.com/rextan181-prog/FlowMix/release
 #[derive(Default)]
 pub struct UpdateState {
     pending: Mutex<Option<Update>>,
+    check_serial: tokio::sync::Mutex<()>,
     installing: AtomicBool,
 }
 
@@ -56,35 +57,66 @@ fn is_allowed_download(url: &str) -> bool {
 
 /// Asks GitHub whether a newer release exists and remembers it for [`install`].
 pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let exit_app = app.clone();
-    let updater = app
-        .updater_builder()
-        .timeout(Duration::from_secs(30))
-        // Runs after the download is verified and unpacked, right before the installer starts.
-        .on_before_exit(move || crate::graceful_shutdown(&exit_app, "installing update"))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let found = updater.check().await.map_err(|e| e.to_string())?;
-    if let Some(update) = &found {
-        if !is_allowed_download(update.download_url.as_str()) {
-            return Err(format!("unexpected download address: {}", update.download_url));
-        }
+    let state = app.state::<UpdateState>();
+    let _guard = state.check_serial.lock().await;
+    if state.installing.load(Ordering::Acquire) {
+        return Err("Update installation in progress; check again afterward.".into());
     }
-    let info = found.as_ref().map(update_info);
-    *app.state::<UpdateState>().pending.lock() = found;
-    Ok(info)
+    // A failed fresh check never leaves an older pending installer eligible.
+    *state.pending.lock() = None;
+    let result = async {
+        let exit_app = app.clone();
+        let updater = app
+            .updater_builder()
+            .timeout(Duration::from_secs(30))
+            // Runs after the download is verified and unpacked, right before the installer starts.
+            .on_before_exit(move || crate::graceful_shutdown(&exit_app, "installing update"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let found = updater.check().await.map_err(|e| e.to_string())?;
+        if let Some(update) = &found {
+            if !is_allowed_download(update.download_url.as_str()) {
+                return Err(format!("unexpected download address: {}", update.download_url));
+            }
+        }
+        let info = found.as_ref().map(update_info);
+        *state.pending.lock() = found;
+        Ok(info)
+    }.await;
+
+    // Publish in check order, while holding check_serial. Manual and automatic
+    // checks use the same event; a delayed frontend IPC reply cannot overwrite
+    // a newer check. A successful repeat can restore a previously cleared banner.
+    let _ = app.emit("update://available", result.as_ref().ok().and_then(|info| info.as_ref()));
+    result
+}
+
+fn verify_expected_version(expected: &str, pending: Option<&str>) -> Result<(), String> {
+    match pending {
+        Some(actual) if expected == actual => Ok(()),
+        Some(actual) => Err(format!("Update changed from {expected} to {actual}; check again in Settings.")),
+        None => Err("No update to install; check again in Settings.".into()),
+    }
 }
 
 /// Downloads and installs the update found by the last [`check`]. On success the process exits
 /// inside `install`; an `Err` means FlowMix keeps running (or restarts, if it had already shut down).
-pub async fn install(app: AppHandle) -> Result<(), String> {
+pub async fn install(app: AppHandle, expected_version: String) -> Result<(), String> {
     let state = app.state::<UpdateState>();
-    let Some(update) = state.pending.lock().clone() else {
-        return Err("no update to install, check again".to_string());
+    let update = {
+        let _guard = state.check_serial.lock().await;
+        if state.installing.load(Ordering::Acquire) {
+            return Err("the update is already being installed".to_string());
+        }
+        let pending = state.pending.lock();
+        verify_expected_version(&expected_version, pending.as_ref().map(|u| u.version.as_str()))?;
+        let update = pending.as_ref().cloned().ok_or_else(|| "No update to install; check again in Settings.".to_string())?;
+        // Reserve this exact user-approved release under the same lock as check.
+        if state.installing.swap(true, Ordering::AcqRel) {
+            return Err("the update is already being installed".to_string());
+        }
+        update
     };
-    if state.installing.swap(true, Ordering::AcqRel) {
-        return Err("the update is already being installed".to_string());
-    }
 
     let mut downloaded: u64 = 0;
     let mut last_emit: u64 = 0;
@@ -130,7 +162,24 @@ pub async fn install(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_download;
+    use super::{is_allowed_download, verify_expected_version};
+
+    #[test]
+    fn install_consent_requires_exact_current_pending_version() {
+        assert!(verify_expected_version("2.4.0", Some("2.4.0")).is_ok());
+        let stale = verify_expected_version("2.4.0", Some("2.5.0")).unwrap_err();
+        assert!(stale.contains("2.4.0") && stale.contains("2.5.0") && stale.contains("check again"));
+        assert!(verify_expected_version("2.4.0", None).unwrap_err().contains("check again"));
+        assert!(verify_expected_version("", Some("2.4.0")).is_err());
+    }
+
+    #[test]
+    fn approval_does_not_match_a_different_prerelease() {
+        assert!(verify_expected_version("2.4.0-beta.1", Some("2.4.0-beta.2")).is_err());
+        assert!(verify_expected_version("2.4.0-beta.1", Some("2.4.0")).is_err());
+        assert!(verify_expected_version("2.4.0-beta.1", Some("2.4.0-beta.1")).is_ok());
+    }
+
 
     #[test]
     fn installers_only_from_flowmix_releases() {

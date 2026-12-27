@@ -1,0 +1,284 @@
+/* All of these components also ship in Classic. Layout depends on the width
+   offered by the Fusion inspector, which can differ from the window width. */
+.fm-page :is(.fp-scenes, .fp-routes, .fp-eq-workspace, .fp-hotkeys, .fp-midi) :is(fieldset, label, section, select) {
+  min-inline-size: 0;
+}
+.fm-page :is(.fp-scenes, .fp-routes, .fp-eq-workspace, .fp-hotkeys, .fp-midi) :is(.break-words, [role=alert]) {
+  overflow-wrap: anywhere;
+}
+.fm-page :is(.fp-scenes, .fp-routes, .fp-eq-workspace, .fp-hotkeys, .fp-midi) :is(select, input[type=text]) {
+  text-overflow: ellipsis;
+}
+
+/* Keep the device name and source credits on separate lines if necessary. */
+.fm-page .fp-correction-head {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 274px), 1fr));
+  gap: 10px;
+}
+.fm-page .fp-opra {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  min-width: 0;
+}
+.fm-page .fp-opra > div { line-height: 1.45 }
+.fm-page .fp-opra > button { align-self: center }
+.fm-page .fp-opra button.underline { min-height: 20px }
+.fm-page .fp-correction :is(li, div.flex-wrap) > .flex-1 { flex-basis: 190px }
+.fm-page .fp-correction .flex-wrap > label { flex-basis: 234px }
+.fm-page :is(.fp-apo-actions, .fp-apo-status) { flex-wrap: wrap; min-width: 0; max-width: 100% }
+.fm-page .fp-apo-actions { flex-shrink: 1 }
+.fm-page .fp-equalizer > canvas { flex: none }
+
+/* Let the outer workspace own vertical scrolling, including the rows formerly
+   constrained to a 144px viewport. Keep complete rows in view on keyboard focus. */
+.fm-page .fp-bindings {
+  container-type: inline-size;
+  max-height: none;
+  overflow: visible;
+  min-width: 0;
+}
+.fm-page .fp-bindings table { table-layout: fixed }
+.fm-page .fp-bindings :is(td, th) { vertical-align: middle; padding: 6px 8px }
+.fm-page .fp-bindings th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  color: var(--fm-subtle);
+  background: var(--fm-raised);
+  box-shadow: inset 0 -1px var(--fm-hairline);
+}
+.fm-page .fp-bindings th:first-child { width: 54px }
+.fm-page .fp-bindings th:last-child { width: 46px }
+.fm-page .fp-bindings td { overflow-wrap: anywhere }
+.fm-page .fp-bindings td :is(button, select, input) { scroll-margin-block: 46px 14px }
+.fm-page .fp-bindings td input[type=checkbox] { width: 16px; height: 16px; vertical-align: middle }
+.fm-page .fp-bindings td :is(button, select, input[type=number]) { min-height: 28px }
+.fm-page .fp-bindings td:last-child button { min-width: 28px }
+.fm-page .fp-bindings td:nth-child(2) button { white-space: normal; overflow-wrap: anywhere }
+.fm-page .fp-bindings td select { max-width: 100% }
+.fm-page .fp-hotkeys-toolbar { align-items: end }
+.fm-page .fp-output-pair {
+  flex: 1 1 526px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 4px 8px;
+  min-width: 0;
+}
+.fm-page .fp-output-pair > span:first-child { grid-column: 1/-1 }
+.fm-page .fp-output-pair select { width: 100%; max-width: none }
+.fm-page .fp-output-pair + div { align-self: end }
+@container (max-width: 465px) {
+  .fm-page .fp-output-pair { grid-template-columns: minmax(0, 1fr) }
+  .fm-page .fp-output-pair > span:not(:first-child) { display: none }
+}
+
+/* Reflow each hotkey, MIDI binding or scene rule in its original tab order.
+   The real column headers remain accessible. Compact labels use the same i18n keys. */
+@container (max-width: 906px) {
+  .fm-page .fp-bindings table { display: block }
+  .fm-page .fp-bindings thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .fm-page .fp-bindings tbody {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(100%,330px),1fr));
+    gap: 1px;
+    background: var(--fm-hairline);
+  }
+  .fm-page .fp-bindings tbody tr {
+    display: grid;
+    grid-template-columns: repeat(6,minmax(0,1fr));
+    align-items: end;
+    align-content: start;
+    gap: 6px 8px;
+    min-width: 0;
+    background: rgb(var(--studio-bg));
+    padding: 10px;
+    border: 0;
+  }
+  .fm-page .fp-bindings td {
+    grid-column: span 3;
+    min-width: 0;
+    padding: 0;
+    min-height: 28px;
+  }
+  .fm-page .fp-bindings td[data-col]::before {
+    display: block;
+    content: attr(data-col);
+    color: var(--fm-subtle);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 16px;
+    margin-bottom: 3px;
+    overflow-wrap: normal;
+  }
+  .fm-page .fp-bindings td:first-child {
+    grid-column: span 1;
+    align-self: start;
+  }
+  .fm-page .fp-bindings td:nth-child(2) { grid-column: span 5; align-self: start }
+  .fm-page .fp-bindings td:last-child { grid-column: 6; text-align: right }
+  .fm-page .fp-bindings td:nth-last-child(2) { grid-column: span 5 }
+  .fm-page .fp-bindings td :is(select, input[type=number]) { width: 100% }
+  .fm-page .fp-midi-bindings td:nth-child(n+3):nth-child(-n+5) { grid-column: span 2 }
+  .fm-page .fp-midi-bindings td:nth-child(6) { grid-column: span 6 }
+  .fm-page .fp-rules td:nth-child(3) { grid-column: span 6 }
+}
+@container (max-width: 338px) {
+  .fm-page .fp-shortcuts td:nth-child(3), .fm-page .fp-shortcuts td:nth-child(4) { grid-column: span 6 }
+}
+
+/* Never let a long status or process name collapse the on/off switch. */
+.fm-page .fp-scenes { display: flex; flex-direction: column }
+.fm-page .fp-scenes .fp-game > div.flex-wrap > .flex-1 { flex-basis: 224px }
+.fm-page .fp-scenes > * { min-width: 0 }
+.fm-page .fp-rule-toggle { flex-wrap: wrap }
+.fm-page .fp-rule-toggle > div,
+.fm-page .fp-midi-stats > div:first-child {
+  flex: none;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.fm-page .fp-rule-toggle > span { display: inline; flex: 1 1 214px }
+.fm-page .fp-rule-add {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0,1fr) 32px minmax(0,1fr) auto minmax(0,1fr) auto;
+  align-items: center;
+}
+.fm-page .fp-rule-add :is(input,select) { width: 100%; max-width: none }
+.fm-page .fp-rule-add > span { text-align: center }
+.fm-page .fp-schedule > div:nth-child(2) > select { flex-basis: 145px }
+.fm-page .fp-schedule > div:last-child { max-height: none }
+.fm-page .fp-schedule .fp-scheduled-item > div { flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere }
+.fm-page .fp-schedule .fp-scheduled-item > button { flex: none }
+@container (max-width: 820px) {
+  .fm-page .fp-rule-add { grid-template-columns: minmax(0,1fr) 32px minmax(0,1fr) }
+  .fm-page .fp-rule-add > span { display: none }
+  .fm-page .fp-rule-add > select:last-of-type { grid-column: span 2 }
+}
+@container (max-width: 504px) {
+  .fm-page .fp-rule-add { grid-template-columns: minmax(0,1fr) 32px }
+  .fm-page .fp-rule-add > input, .fm-page .fp-rule-add > button:last-child { grid-column: 1/-1 }
+  .fm-page .fp-game > div.grid { grid-template-columns: minmax(0,1fr) }
+}
+@container (min-width: 1150px) {
+  .fm-drawer[data-tool=rules] .fm-page > .fp-scenes.grid {
+    display: grid;
+    align-items: start;
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 32%);
+  }
+  .fm-page .fp-scenes > .fp-game { grid-column: 1/-1 }
+  .fm-page .fp-scenes > :is(.fp-auto, .fp-schedule) { grid-column: auto }
+  .fm-page .fp-rule-add { grid-template-columns: minmax(0,1fr) 32px minmax(0,1fr) }
+  .fm-page .fp-rule-add > span { display: none }
+  .fm-page .fp-rule-add > select:last-of-type { grid-column: span 2 }
+}
+
+/* The experimental surface can expose four additional output assignments. */
+.fm-page .fp-surface fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,206px),1fr));
+  align-items: end;
+  gap: 10px;
+}
+.fm-page .fp-surface label {
+  display: grid;
+  gap: 4px;
+  color: var(--fm-subtle);
+  font-size: 11px;
+}
+.fm-page .fp-surface fieldset :is(select,button) {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgb(var(--studio-bg));
+  border: var(--fm-line);
+  color: var(--fm-ink);
+  font-size: 12px;
+}
+.fm-page .fp-surface fieldset button:enabled:hover { border-color: rgb(var(--studio-accent)) }
+.fm-page .fp-surface [role=status] { color: var(--fm-subtle); overflow-wrap: anywhere }
+.fm-page .fp-surface [role=alert] { color: rgb(var(--studio-warn)) }
+.fm-page .fp-midi-stats > div:not(:first-child) { flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere }
+
+/* The header, app identity and reset button stay visible when routing across
+   many outputs. Scroll padding also keeps a keyboard-focused cell clear. */
+.fm-page .fp-routes-title { flex-wrap: wrap; gap: 4px 12px }
+.fm-page .fp-routes-title > span:last-child { flex: 1 1 360px }
+.fm-drawer[data-tool=matrix] .fm-page .fp-routes .fp-route-scroll {
+  --source-width: 204px;
+  max-height: clamp(195px, 42vh, 490px);
+  min-width: 0;
+  scroll-padding-inline: var(--source-width) 8px;
+  scroll-padding-block: 74px 8px;
+  isolation: isolate;
+}
+.fm-page .fp-route-scroll table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.fm-page .fp-route-scroll thead { position: sticky; top: 0; z-index: 3 }
+.fm-page .fp-route-scroll th { background: var(--fm-raised); box-shadow: inset 0 -1px var(--fm-hairline) }
+.fm-page .fp-route-scroll tbody td { border-bottom: 1px solid var(--fm-hairline) }
+.fm-page .fp-route-scroll tr > :first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: var(--source-width);
+  min-width: var(--source-width);
+  max-width: var(--source-width);
+  background: rgb(var(--studio-bg));
+  white-space: normal;
+  box-shadow: 1px 0 var(--fm-hairline);
+}
+.fm-drawer[data-tool=matrix] .fm-page .fp-route-scroll th:first-child {
+  z-index: 4;
+  background: var(--fm-raised);
+  box-shadow: 1px 0 var(--fm-hairline), inset 0 -1px var(--fm-hairline);
+}
+.fm-page .fp-route-source > div:first-child {
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  overflow-wrap: anywhere;
+}
+.fm-page .fp-route-source > div:first-child span:first-of-type {
+  white-space: normal;
+  text-overflow: clip;
+  max-width: 100%;
+  overflow: visible;
+}
+.fm-page .fp-route-scroll th:not(:first-child) span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 84px;
+  max-width: 148px;
+}
+.fm-page .fp-route-scroll button { min-height: 28px; min-width: 28px }
+.fm-page .fp-route-memory .fp-route-fields {
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,225px),1fr));
+}
+.fm-page .fp-route-memory .fp-saved-route > .flex-1 { flex-basis: 210px }
+@container (max-width: 565px) {
+  .fm-drawer[data-tool=matrix] .fm-page .fp-routes .fp-route-scroll { --source-width: 140px }
+  .fm-page .fp-route-source { flex-direction: column; align-items: start; gap: 2px }
+  .fm-page .fp-route-source > div:last-child { gap: 8px; width: 100%; justify-content: space-between }
+  .fm-page .fp-route-scroll th:not(:first-child) span {
+    max-width: 106px;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 14px;
+  }
+  .fm-drawer[data-max=true] .fm-page .fp-routes .fp-route-scroll {max-height: max(245px,55vh)}
+  .fm-page .fp-route-scroll :is(th,td) { padding: 4px 6px }
+}

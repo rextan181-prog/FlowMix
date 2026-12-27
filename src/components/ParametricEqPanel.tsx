@@ -19,6 +19,7 @@ import type {
   HeadphoneAction,
   HeadphoneCorrection,
   HeadphoneModel,
+  OutputEq,
 } from "../types/audio";
 import { t, tr } from "../lib/i18n";
 import { HeadphoneCorrectionPanel, correctionWriteConfirmed, headphoneErrorText } from "./HeadphoneCorrectionPanel";
@@ -183,7 +184,7 @@ export function computeSummedCurveAutoPreampDb(bands: EqBandConfig[]): number {
   const lo = Math.max(F_MIN, bestF / step);
   const hi = Math.min(F_MAX, bestF * step);
   for (let i = 0; i <= 64; i++) best = Math.max(best, sumAt(lo * Math.pow(hi / lo, i / 64)));
-  return best <= 0.05 ? 0 : -Math.min(24, best + 0.1);
+  return best <= 0.05 ? 0 : -(best + 0.1);
 }
 
 function sameBands(a: EqBandConfig[], b: EqBandConfig[]): boolean {
@@ -268,7 +269,7 @@ export function EqApoActionButtons({
       Boolean(eqApoStatus?.error));
 
   return (
-    <div className="inline-flex items-center gap-1.5 flex-wrap shrink-0">
+    <div className="fp-apo-actions inline-flex items-center gap-1.5 flex-wrap shrink-0">
       {showInstall && (
         <button
           type="button"
@@ -327,6 +328,15 @@ interface ParametricEqPanelProps {
   correction: HeadphoneCorrection | null;
   suggestion: HeadphoneModel | null;
   onHeadphoneAction: (deviceId: string, action: HeadphoneAction) => Promise<EqApoStatus>;
+  /** Independent mode edits a scoped draft. No delayed write can target a different endpoint. */
+  explicitManual?: {
+    enabled: boolean;
+    revision: number;
+    editable: boolean;
+    extraBands: EqBandConfig[];
+    onSave: (value: OutputEq, expectedRevision: number) => Promise<EqApoStatus>;
+    onDirtyChange: (dirty: boolean) => void;
+  };
   onSetEqApoEnabled: (enabled: boolean) => Promise<EqApoStatus>;
   onSaveProfileEqBands: (
     profileId: string,
@@ -350,6 +360,7 @@ export function ParametricEqPanel({
   correction,
   suggestion,
   onHeadphoneAction,
+  explicitManual,
   onSetEqApoEnabled,
   onSaveProfileEqBands,
   onRefreshEqApo,
@@ -371,6 +382,12 @@ export function ParametricEqPanel({
   }, [outputGeneration]);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [manualPending, setManualPending] = useState(false);
+  const [draftRevision, setDraftRevision] = useState<number | null>(null);
+  const [manualEnabled, setManualEnabled] = useState(explicitManual?.enabled ?? true);
+  const explicitDirty = draftRevision !== null;
+  const manualCanEdit = !explicitManual || (explicitManual.editable && !manualPending && !eqMutationPending);
+  const dirtyCallback = explicitManual?.onDirtyChange;
+  useEffect(() => { dirtyCallback?.(explicitDirty); }, [explicitDirty, dirtyCallback]);
   const manualPendingRef = useRef(false);
   const saveSequence = useRef(0);
   const saveTail = useRef<Promise<void>>(Promise.resolve());
@@ -411,15 +428,21 @@ export function ParametricEqPanel({
       draggingRangeRef.current = null;
     }
     // Older backend echoes must not snap the curve back under the cursor.
-    if (!profileChanged && (draggingIdxRef.current !== null || manualPendingRef.current)) return;
+    if (!profileChanged && (draggingIdxRef.current !== null || manualPendingRef.current || explicitDirty)) return;
     const incoming = normalizeSixBands(activeProfile?.eq_bands);
     setLocalBands((prev) => (sameBands(prev, incoming) ? prev : incoming));
     setAutoPreamp(activeProfile?.eq_auto_preamp ?? true);
-  }, [activeProfile?.id, activeProfile?.eq_bands, activeProfile?.eq_auto_preamp]);
+    if (explicitManual) setManualEnabled(explicitManual.enabled);
+  }, [activeProfile?.id, activeProfile?.eq_bands, activeProfile?.eq_auto_preamp, explicitDirty, explicitManual?.enabled]);
 
   const commitDebounced = useCallback(
     (nextBands: EqBandConfig[], nextPreamp: boolean, immediate = false) => {
       if (!activeProfile) return;
+      if (explicitManual) {
+        setDraftRevision((old) => old ?? explicitManual.revision);
+        setSaveError(null);
+        return;
+      }
       const profileId = activeProfile.id;
       const seq = ++saveSequence.current;
       manualPendingRef.current = true;
@@ -450,7 +473,7 @@ export function ParametricEqPanel({
       if (immediate) submit();
       else debounceTimerRef.current = window.setTimeout(submit, 110);
     },
-    [activeProfile, onSaveProfileEqBands]
+    [activeProfile, onSaveProfileEqBands, explicitManual]
   );
 
   useEffect(() => {
@@ -462,13 +485,15 @@ export function ParametricEqPanel({
     return () => { observer.disconnect(); stopTheme(); };
   }, []);
 
+  const allManualBands = useMemo(() => explicitManual ? [...localBands, ...explicitManual.extraBands] : localBands,
+    [localBands, explicitManual?.extraBands]);
   const preampDb = useMemo(
-    () => (autoPreamp ? computeSummedCurveAutoPreampDb(localBands) : 0),
-    [localBands, autoPreamp]
+    () => (autoPreamp ? computeSummedCurveAutoPreampDb(allManualBands) : 0),
+    [allManualBands, autoPreamp]
   );
   const actualCorrection = correction?.enabled && correctionWriteConfirmed(deviceId, eqApoStatus, eqApoEnabled) ? correction : null;
   const graphCorrection = preview ?? actualCorrection;
-  const manualCurve = useMemo(() => localBands.map(writtenBand).filter((b): b is EqBandConfig => b !== null), [localBands]);
+  const manualCurve = useMemo(() => allManualBands.map(writtenBand).filter((b): b is EqBandConfig => b !== null), [allManualBands]);
   const correctionCurve = graphCorrection?.bands ?? null;
   const graphFreqMin = correctionCurve ? 10 : F_MIN;
   const graphFreqMax = correctionCurve ? 22000 : F_MAX;
@@ -622,6 +647,7 @@ export function ParametricEqPanel({
   }, [localBands, selectedBand, eqApoEnabled, manualCurve, correctionCurve, preview, writtenPreamp, graphRange, graphFreqMin, graphFreqMax, sizeRevision, colors]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!manualCanEdit) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -655,6 +681,7 @@ export function ParametricEqPanel({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!manualCanEdit) return;
     const idx = draggingIdxRef.current;
     if (idx === null) return;
     const canvas = canvasRef.current;
@@ -676,11 +703,12 @@ export function ParametricEqPanel({
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
-      commitDebounced(localBands, autoPreamp, true);
+      if (manualCanEdit) commitDebounced(localBands, autoPreamp, true);
     }
   };
 
   const handleWheelOnCanvas = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!manualCanEdit) return;
     e.preventDefault();
     const deltaQ = e.deltaY < 0 ? 0.15 : -0.15;
     const next = localBands.map((b, i) =>
@@ -693,6 +721,7 @@ export function ParametricEqPanel({
   };
 
   const applyEqPreset = (preset: "flat" | "footsteps" | "vocal" | "music" | "night") => {
+    if (!manualCanEdit) return;
     let next: EqBandConfig[];
     if (preset === "flat") {
       next = DEFAULT_6_BANDS.map((b) => ({ ...b, gain_db: 0 }));
@@ -760,9 +789,42 @@ export function ParametricEqPanel({
                       : null;
 
   const sel = localBands[selectedBand] ?? localBands[0];
-
+  const editSelectedBand = (patch: Partial<EqBandConfig>) => {
+    if (!manualCanEdit) return;
+    const next = localBands.map((band, index) => index === selectedBand ? { ...band, ...patch } : band);
+    setLocalBands(next);
+    commitDebounced(next, autoPreamp, true);
+  };
+  const saveDraft = async () => {
+    if (!explicitManual || draftRevision === null || draftRevision !== explicitManual.revision ||
+        !manualCanEdit || manualPendingRef.current) return;
+    manualPendingRef.current = true;
+    setManualPending(true);
+    setSaveError(null);
+    try {
+      const confirmed = await explicitManual.onSave({
+        enabled: manualEnabled, bands: allManualBands, auto_preamp: autoPreamp,
+      }, draftRevision);
+      if (!mounted.current) return;
+      if (confirmed.error) setSaveError(confirmed.error);
+      else setDraftRevision(null);
+    } catch (error) {
+      if (mounted.current) setSaveError(headphoneErrorText(language, error));
+    } finally {
+      manualPendingRef.current = false;
+      if (mounted.current) setManualPending(false);
+    }
+  };
+  const discardDraft = () => {
+    if (!explicitManual) return;
+    setLocalBands(normalizeSixBands(activeProfile?.eq_bands));
+    setAutoPreamp(activeProfile?.eq_auto_preamp ?? true);
+    setManualEnabled(explicitManual.enabled);
+    setDraftRevision(null);
+    setSaveError(null);
+  };
   return (
-    <div className="bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2 text-xs">
+    <div className="fp-equalizer bg-studio-bg border border-studio-border rounded p-2.5 flex flex-col gap-2 text-xs">
       <HeadphoneCorrectionPanel
         key={outputGeneration}
         language={language}
@@ -772,17 +834,51 @@ export function ParametricEqPanel({
         suggestion={suggestion}
         status={eqApoStatus}
         eqApoEnabled={eqApoEnabled}
-        mutationPending={eqMutationPending || manualPending}
+        mutationPending={eqMutationPending || manualPending || explicitDirty}
+        independent={Boolean(explicitManual)}
+        readOnly={Boolean(explicitManual && !explicitManual.editable)}
         onAction={onHeadphoneAction}
         onPreviewChange={onPreviewChange}
       />
+      {explicitManual && <section className="flex flex-col gap-2 rounded border border-studio-border p-2 text-[11px]">
+        <span className="font-semibold text-studio-text">{tr(language, "Manual EQ for this output and profile", "Ручной EQ для этого выхода и профиля")}</span>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" className="accent-studio-accent w-4 h-4"
+            checked={manualEnabled} disabled={!manualCanEdit}
+            onChange={(event) => {
+              setManualEnabled(event.target.checked);
+              setDraftRevision((old) => old ?? explicitManual.revision);
+            }} />
+          {tr(language, "Enable the manual EQ for this output", "Включить ручной EQ для этого выхода")}
+        </label>
+        <p className="text-studio-muted">{tr(language,
+          "The graph is a preview until you apply. Unapplied changes are discarded when closing the panel or switching profiles.",
+          "График — предпросмотр до применения. Неприменённые изменения сбрасываются при закрытии панели или смене профиля.")}</p>
+        {!manualEnabled && <p className="text-studio-muted">{tr(language, "Manual EQ is disabled in this draft; the graph shows the saved/edited filters only.", "Ручной EQ отключён в черновике; график показывает сохранённые или редактируемые фильтры.")}</p>}
+        {explicitManual.extraBands.length > 0 && <p className="text-studio-warn">{tr(language, "Extra migrated bands (beyond the six editor controls) remain in the graph and are preserved on every save. Presets edit only the first six.", "Дополнительные перенесённые полосы (сверх шести редактируемых) остаются на графике и сохраняются при каждом применении. Пресеты меняют только первые шесть.")} ({explicitManual.extraBands.length})</p>}
+        {explicitDirty && <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-studio-warn">{draftRevision !== explicitManual.revision
+            ? tr(language, "Settings changed since this draft; discard and review.", "Настройки изменились после создания черновика; сбросьте и проверьте.")
+            : tr(language, "Unsaved changes", "Несохранённые изменения")}</span>
+          <button type="button" disabled={!manualCanEdit || draftRevision !== explicitManual.revision}
+            onClick={() => void saveDraft()}
+            className="px-3 py-1.5 rounded border border-studio-accent text-studio-text bg-studio-accent/15 disabled:opacity-40">
+            {tr(language, "Apply to selected output", "Применить к выбранному выходу")}
+          </button>
+          <button type="button" disabled={manualPending} onClick={discardDraft}
+            className="px-3 py-1.5 rounded border border-studio-border text-studio-muted hover:text-studio-text">
+            {tr(language, "Discard draft", "Сбросить черновик")}
+          </button>
+        </div>}
+      </section>}
       {/* Top Controls & APO Status */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap">
+          {explicitManual && <span className="text-[11px] text-studio-muted">{tr(language, "EQ for all outputs", "EQ для всех выходов")}</span>}
           <div className="inline-flex items-center bg-studio-strip border border-studio-border rounded p-0.5">
             <button
               type="button"
-              disabled={eqMutationPending || manualPending}
+              disabled={eqMutationPending || manualPending || explicitDirty}
               onClick={() => {
                 setSaveError(null);
                 void onSetEqApoEnabled(false).catch((error) => setSaveError(String(error)));
@@ -797,7 +893,7 @@ export function ParametricEqPanel({
             </button>
             <button
               type="button"
-              disabled={eqMutationPending || manualPending}
+              disabled={eqMutationPending || manualPending || explicitDirty}
               onClick={() => {
                 setSaveError(null);
                 void onSetEqApoEnabled(true).catch((error) => setSaveError(String(error)));
@@ -836,6 +932,7 @@ export function ParametricEqPanel({
             <button
               key={id}
               type="button"
+              disabled={!manualCanEdit}
               onClick={() => applyEqPreset(id)}
               className="px-2 py-0.5 rounded-sm bg-studio-strip border border-studio-border text-[10px] text-studio-muted hover:text-studio-text hover:border-studio-accent"
             >
@@ -845,6 +942,7 @@ export function ParametricEqPanel({
 
           <button
             type="button"
+            disabled={!manualCanEdit}
             onClick={() => {
               const next = !autoPreamp;
               setAutoPreamp(next);
@@ -856,7 +954,7 @@ export function ParametricEqPanel({
                 : "bg-studio-strip border-studio-border text-studio-dim hover:text-studio-text"
             }`}
           >
-            {t(language, "eqAutoPreamp")} ({t(language, "aeManual")}): {preampDb < -0.05 ? `${preampDb.toFixed(1)} dB` : "0.0 dB"}
+            {t(language, "eqAutoPreamp")} ({tr(language, "preview 48 kHz", "предпросмотр 48 кГц")}): {preampDb < -0.05 ? `${preampDb.toFixed(1)} dB` : "0.0 dB"}
           </button>
         </div>
       </div>
@@ -881,6 +979,7 @@ export function ParametricEqPanel({
         onPointerCancel={handlePointerUp}
         onWheel={handleWheelOnCanvas}
         onDoubleClick={() => {
+          if (!manualCanEdit) return;
           const next = localBands.map((b, i) =>
             i === selectedBand ? { ...b, gain_db: 0 } : b
           );
@@ -893,6 +992,37 @@ export function ParametricEqPanel({
         className="w-full h-[126px] border border-studio-border rounded-sm cursor-crosshair touch-none"
       />
 
+      {explicitManual && sel && <div className="flex gap-2 items-end flex-wrap text-[11px]">
+        <span className="font-semibold text-studio-text">B{selectedBand + 1}</span>
+        {([
+          ["freq_hz", tr(language, "Frequency (Hz)", "Частота (Гц)"), 20, 20000, 1],
+          ["gain_db", tr(language, "Gain (dB)", "Усиление (дБ)"), -15, 15, 0.1],
+          ["q", "Q", 0.3, 12, 0.1],
+        ] as const).map(([field, label, min, max, step]) => (
+          <label key={field} className="flex flex-col gap-1 min-w-0 text-studio-muted">
+            {label}
+            <input type="number" min={min} max={max} step={step} disabled={!manualCanEdit}
+              value={sel[field]} onChange={(event) => {
+                const value = Number(event.target.value);
+                if (event.target.value !== "" && Number.isFinite(value)) editSelectedBand({ [field]: Math.max(min, Math.min(max, value)) });
+              }}
+              className="w-24 min-w-0 px-1.5 py-1 border border-studio-border rounded bg-studio-strip text-studio-text" />
+          </label>
+        ))}
+        <label className="flex flex-col gap-1 text-studio-muted">
+          {tr(language, "Filter", "Фильтр")}
+          <select value={sel.kind} disabled={!manualCanEdit}
+            onChange={(event) => editSelectedBand({ kind: event.target.value as EqBandConfig["kind"] })}
+            className="px-1.5 py-1 border border-studio-border rounded bg-studio-strip text-studio-text">
+            <option value="PK">PK</option><option value="LSC">LSC</option><option value="HSC">HSC</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1 pb-1 text-studio-muted">
+          <input type="checkbox" checked={sel.enabled} disabled={!manualCanEdit}
+            onChange={(event) => editSelectedBand({ enabled: event.target.checked })} />
+          {tr(language, "Band enabled", "Полоса включена")}
+        </label>
+      </div>}
       {/* Footer: 6 Band Pills + Selected Readout + Explicit Status Hint */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-1 flex-wrap">
@@ -919,6 +1049,7 @@ export function ParametricEqPanel({
           )}
           <button
             type="button"
+            disabled={!manualCanEdit}
             onClick={() => applyEqPreset("flat")}
             title={t(language, "eqPresetFlat")}
             className="p-1 text-studio-muted hover:text-studio-accent"
@@ -945,7 +1076,7 @@ export function ParametricEqPanel({
             />
           </div>
         ) : (
-          <div className="inline-flex items-center gap-1 text-[10px] mono-num text-studio-green">
+          <div className="fp-apo-status inline-flex items-center gap-1 text-[10px] mono-num text-studio-green">
             <CheckCircle2 className="w-3 h-3" />
             <span>{t(language, "aeApoVerified")}</span>
             <EqApoActionButtons

@@ -1,10 +1,14 @@
+#[path="monitor_safety.rs"]
+pub(crate) mod monitor_safety;
+use monitor_safety::{finish_acquired_packet,RetryGate};
+use crate::audio_extra_settings::{Desired, Observed, mirror_topology_matches};
 use crate::models::{AudioMirrorConfig, AudioMirrorStatus};
 use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::Thread;
-use std::time::Duration;
+use std::time::{Duration,Instant};
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -31,30 +35,40 @@ pub enum SampleFmt {
     Pcm16,
     Raw,
 }
+impl SampleFmt {
+    pub(crate) fn bytes_per_sample(self)->Option<usize>{match self{Self::Float32=>Some(4),Self::Pcm16=>Some(2),Self::Raw=>None}}
+}
 
 #[derive(Clone)]
 pub struct AudioMirrorHandle {
-    config: Arc<Mutex<AudioMirrorConfig>>,
-    status: Arc<Mutex<AudioMirrorStatus>>,
-    dirty: Arc<AtomicBool>,
+    config: Arc<Mutex<Desired<AudioMirrorConfig>>>,
+    status: Arc<Mutex<Observed<AudioMirrorStatus>>>,
     stop: Arc<AtomicBool>,
     worker_thread: Thread,
 }
 
 impl AudioMirrorHandle {
     pub fn reload(&self, cfg: AudioMirrorConfig) {
-        *self.config.lock() = cfg;
-        self.dirty.store(true, Ordering::Release);
+        self.config.lock().replace(cfg);
         self.worker_thread.unpark();
     }
+    pub(crate) fn generation(&self) -> u64 {self.config.lock().generation}
+    pub(crate) fn desired_matches(&self, cfg:&AudioMirrorConfig)->bool {self.config.lock().config==*cfg}
 
     pub fn status(&self) -> AudioMirrorStatus {
-        self.status.lock().clone()
+        let desired=self.config.lock();
+        let generation=desired.generation;
+        let observed=self.status.lock();
+        let pending=observed.pending(generation);
+        let mut value=if pending {AudioMirrorStatus::default()}else{observed.value.clone()};
+        value.config_generation=Some(generation.to_string());
+        value.applied_generation=observed.generation.map(|g|g.to_string());
+        value.pending=pending;
+        value
     }
 
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
-        self.dirty.store(true, Ordering::Release);
         self.worker_thread.unpark();
     }
 }
@@ -89,19 +103,32 @@ pub fn copy_scaled_frames(
     dst: &mut [u8],
     fmt: SampleFmt,
     gain_ui: f32,
-) {
+) -> Result<(),String> {
+    let width=fmt.bytes_per_sample().ok_or("Unsupported mirror PCM format; gain not safely applicable")?;
+    if src.len()!=dst.len() || !src.len().is_multiple_of(width) || !gain_ui.is_finite(){
+        return Err("Invalid mirror frame alignment or gain".into());
+    }
     let g = gain_ui.clamp(0.0, 1.0);
     let scalar = g * g;
     let len = src.len().min(dst.len());
-    if (scalar - 1.0).abs() < 1e-4 || fmt == SampleFmt::Raw {
+    if g==0.0 {dst.fill(0);return Ok(());}
+    if (scalar - 1.0).abs() < 1e-4 && fmt == SampleFmt::Pcm16 {
         dst[..len].copy_from_slice(&src[..len]);
-        return;
+        return Ok(());
     }
     match fmt {
         SampleFmt::Float32 => {
             for (s_chunk, d_chunk) in src[..len].as_chunks::<4>().0.iter().zip(dst[..len].as_chunks_mut::<4>().0.iter_mut()) {
                 let sample = f32::from_le_bytes(*s_chunk);
-                let scaled = (sample * scalar).clamp(-1.0, 1.0);
+                let scaled = if !sample.is_finite() {
+                    // A nonfinite source sample must never reach the render endpoint.
+                    0.0
+                } else if (scalar - 1.0).abs() < 1e-4 {
+                    // Preserve existing near-unity passthrough, including finite overs.
+                    sample
+                } else {
+                    (sample * scalar).clamp(-1.0, 1.0)
+                };
                 *d_chunk = scaled.to_le_bytes();
             }
         }
@@ -112,10 +139,9 @@ pub fn copy_scaled_frames(
                 d_chunk.copy_from_slice(&scaled.to_le_bytes());
             }
         }
-        SampleFmt::Raw => {
-            dst[..len].copy_from_slice(&src[..len]);
-        }
+        SampleFmt::Raw => return Err("Unsupported mirror PCM format".into()),
     }
+    Ok(())
 }
 
 unsafe fn detect_sample_format(pwfx: *const WAVEFORMATEX) -> SampleFmt {
@@ -174,7 +200,9 @@ impl MirrorSession {
 
         let block_align = unsafe { (*pwfx).nBlockAlign } as usize;
         let sample_fmt = unsafe { detect_sample_format(pwfx) };
-        if block_align == 0 {
+        let channels=unsafe {(*pwfx).nChannels} as usize;
+        let width=sample_fmt.bytes_per_sample().ok_or("Unsupported mirror format; use float32 or PCM16 audio")?;
+        if channels==0 || block_align!=channels*width {
             return Err("Invalid source mix format block alignment".to_string());
         }
 
@@ -213,7 +241,10 @@ impl MirrorSession {
             .map_err(|e| format!("GetBufferSize failed: {e}"))?;
 
         unsafe { ren_audio.Start() }.map_err(|e| format!("Target Start failed: {e}"))?;
-        unsafe { cap_audio.Start() }.map_err(|e| format!("Source Start failed: {e}"))?;
+        if let Err(e)=unsafe {cap_audio.Start()} {
+            let _=unsafe {ren_audio.Stop()};
+            return Err(format!("Source Start failed: {e}"));
+        }
 
         Ok(Self {
             cap_audio,
@@ -231,43 +262,42 @@ impl MirrorSession {
             let packet_len = unsafe { self.cap_client.GetNextPacketSize() }
                 .map_err(|e| format!("GetNextPacketSize failed: {e}"))?;
             if packet_len == 0 {
+                // Even with a silent capture source, detect a disconnected render sink.
+                unsafe {self.ren_audio.GetCurrentPadding()}.map_err(|e|format!("Mirror render padding failed: {e}"))?;
                 break;
             }
             let mut data_ptr: *mut u8 = std::ptr::null_mut();
             let mut frames: u32 = 0;
             let mut flags: u32 = 0;
-            unsafe {
-                self.cap_client
-                    .GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None)
-            }
-            .map_err(|e| format!("Capture GetBuffer failed: {e}"))?;
-
-            if frames > 0 {
-                let padding = unsafe { self.ren_audio.GetCurrentPadding() }.unwrap_or(0);
-                let avail = self.ren_buf_frames.saturating_sub(padding);
-                if avail >= frames {
-                    if let Ok(dst_ptr) = unsafe { self.ren_client.GetBuffer(frames) } {
-                        let byte_len = (frames as usize) * self.block_align;
-                        let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
-                        if is_silent || data_ptr.is_null() {
-                            let _ = unsafe {
-                                self.ren_client
-                                    .ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)
-                            };
-                        } else {
-                            let src_slice = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, byte_len) };
-                            copy_scaled_frames(src_slice, dst_slice, self.sample_fmt, gain_ui);
-                            let _ = unsafe { self.ren_client.ReleaseBuffer(frames, 0) };
-                        }
+            unsafe { self.cap_client.GetBuffer(&mut data_ptr, &mut frames, &mut flags, None, None) }
+                .map_err(|e| format!("Capture GetBuffer failed: {e}"))?;
+            let body=(|| -> Result<(),String>{
+                if frames==0 {return Ok(());}
+                let padding=unsafe {self.ren_audio.GetCurrentPadding()}.map_err(|e|format!("Mirror render padding failed: {e}"))?;
+                let avail=self.ren_buf_frames.saturating_sub(padding);
+                if avail<frames {return Ok(());} // ordinary backpressure: retain previous drop behavior
+                let dst_ptr=unsafe {self.ren_client.GetBuffer(frames)}.map_err(|e|format!("Mirror render GetBuffer failed: {e}"))?;
+                let rendered=(|| -> Result<u32,String>{
+                    if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)!=0 || data_ptr.is_null(){
+                        return Ok(AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
                     }
-                }
-            }
-
-            let _ = unsafe { self.cap_client.ReleaseBuffer(frames) };
+                    if dst_ptr.is_null(){return Err("Mirror render buffer has no data pointer".into());}
+                    let byte_len=(frames as usize)*self.block_align;
+                    let source=unsafe {std::slice::from_raw_parts(data_ptr,byte_len)};
+                    let target=unsafe {std::slice::from_raw_parts_mut(dst_ptr,byte_len)};
+                    copy_scaled_frames(source,target,self.sample_fmt,gain_ui)?;
+                    Ok(0)
+                })();
+                let render_flags=rendered.as_ref().copied().unwrap_or(AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+                finish_acquired_packet(rendered.map(|_|()),|| unsafe {self.ren_client.ReleaseBuffer(frames,render_flags)}
+                    .map_err(|e|format!("Mirror render ReleaseBuffer failed: {e}")))
+            })();
+            finish_acquired_packet(body,|| unsafe {self.cap_client.ReleaseBuffer(frames)}
+                .map_err(|e|format!("Mirror capture ReleaseBuffer failed: {e}")))?;
         }
         Ok(())
     }
+
 }
 
 impl Drop for MirrorSession {
@@ -280,89 +310,90 @@ impl Drop for MirrorSession {
 }
 
 pub fn spawn_audio_mirror(initial: AudioMirrorConfig) -> Result<AudioMirrorHandle, String> {
-    let config = Arc::new(Mutex::new(initial));
-    let status = Arc::new(Mutex::new(AudioMirrorStatus::default()));
-    let dirty = Arc::new(AtomicBool::new(true));
+    let config = Arc::new(Mutex::new(Desired::new(initial)));
+    let status = Arc::new(Mutex::new(Observed::<AudioMirrorStatus>::default()));
     let stop = Arc::new(AtomicBool::new(false));
 
     let cfg_t = Arc::clone(&config);
     let status_t = Arc::clone(&status);
-    let dirty_t = Arc::clone(&dirty);
     let stop_t = Arc::clone(&stop);
 
     let join = std::thread::Builder::new()
         .name("flowmix-mirror-mta".to_string())
         .spawn(move || {
             let Ok(_com) = ComGuard::init() else {
-                status_t.lock().error = Some("COM MTA init failed".to_string());
+                *status_t.lock()=Observed::failed(AudioMirrorStatus{error:Some("COM MTA init failed".to_string()),..Default::default()});
                 return;
             };
             let enumerator: IMMDeviceEnumerator =
                 match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
                     Ok(e) => e,
                     Err(err) => {
-                        status_t.lock().error = Some(format!("MMDeviceEnumerator failed: {err}"));
+                        *status_t.lock()=Observed::failed(AudioMirrorStatus{error:Some(format!("MMDeviceEnumerator failed: {err}")),..Default::default()});
                         return;
                     }
                 };
 
             let mut session: Option<MirrorSession> = None;
 
+            let mut session_config=None;
+            let mut retry=RetryGate::<AudioMirrorConfig>::default();
             while !stop_t.load(Ordering::Acquire) {
-                let cfg = cfg_t.lock().clone();
+                let desired=cfg_t.lock().clone();
+                let generation=desired.generation;
+                let cfg=desired.config;
                 if !cfg.enabled {
                     session = None;
-                    *status_t.lock() = AudioMirrorStatus {
-                        active: false,
-                        error: None,
-                    };
-                    dirty_t.store(false, Ordering::Release);
+                    retry.clear();
+                    *status_t.lock()=Observed::readback(generation,AudioMirrorStatus::default());
                     std::thread::park_timeout(Duration::from_millis(400));
                     continue;
                 }
 
-                if dirty_t.swap(false, Ordering::AcqRel) || session.is_none() {
+                if let Some((remaining,error))=retry.remaining(&cfg,Instant::now(),mirror_topology_matches) {
+                    *status_t.lock()=Observed::readback(generation,AudioMirrorStatus{error:Some(error),..Default::default()});
+                    std::thread::park_timeout(remaining);continue;
+                }
+                if session.is_none() || !session_config.as_ref().is_some_and(|old|mirror_topology_matches(old,&cfg)) {
                     session = None;
+                    if cfg_t.lock().generation!=generation {continue;}
                     match (cfg.source_device_id.as_deref(), cfg.target_device_id.as_deref()) {
                         (Some(src), Some(dst)) if !src.is_empty() && !dst.is_empty() => {
                             match MirrorSession::open(&enumerator, src, dst) {
                                 Ok(s) => {
-                                    *status_t.lock() = AudioMirrorStatus {
-                                        active: true,
-                                        error: None,
-                                    };
+                                    if cfg_t.lock().generation!=generation {continue;}
+                                    session_config=Some(cfg.clone());
                                     session = Some(s);
                                 }
                                 Err(err) => {
-                                    *status_t.lock() = AudioMirrorStatus {
-                                        active: false,
-                                        error: Some(err),
-                                    };
+                                    retry.record(cfg.clone(),Instant::now(),Duration::from_millis(1200),err.clone());
+                                    *status_t.lock()=Observed::readback(generation,AudioMirrorStatus{error:Some(err),..Default::default()});
                                     std::thread::park_timeout(Duration::from_millis(1200));
                                     continue;
                                 }
                             }
                         }
                         _ => {
-                            *status_t.lock() = AudioMirrorStatus {
-                                active: false,
-                                error: Some("Select Source and Target outputs".to_string()),
-                            };
+                            retry.record(cfg.clone(),Instant::now(),Duration::from_millis(500),"Select Source and Target outputs".into());
+                            *status_t.lock()=Observed::readback(generation,AudioMirrorStatus{error:Some("Select Source and Target outputs".to_string()),..Default::default()});
                             std::thread::park_timeout(Duration::from_millis(500));
                             continue;
                         }
                     }
                 }
 
+                if cfg_t.lock().generation!=generation {continue;}
                 if let Some(ref s) = session {
                     if let Err(err) = s.pump_once(cfg.gain) {
-                        *status_t.lock() = AudioMirrorStatus {
-                            active: false,
-                            error: Some(err),
-                        };
+                        retry.record(cfg.clone(),Instant::now(),Duration::from_millis(800),err.clone());
+                        *status_t.lock()=Observed::readback(generation,AudioMirrorStatus{error:Some(err),..Default::default()});
                         session = None;
                         std::thread::park_timeout(Duration::from_millis(800));
                         continue;
+                    }
+                    let mut status=status_t.lock();
+                    if status.generation!=Some(generation)||!status.value.active {
+                        *status=Observed::readback(generation,AudioMirrorStatus{active:true,..Default::default()});
                     }
                 }
                 std::thread::sleep(Duration::from_millis(4));
@@ -373,7 +404,6 @@ pub fn spawn_audio_mirror(initial: AudioMirrorConfig) -> Result<AudioMirrorHandl
     Ok(AudioMirrorHandle {
         config,
         status,
-        dirty,
         stop,
         worker_thread: join.thread().clone(),
     })
@@ -384,11 +414,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsupported_raw_never_bypasses_gain_and_valid_zero_gain_is_silent() {
+        let raw=[0x11,0x33,0x55,0x77];let mut output=[0xAB;4];
+        assert!(copy_scaled_frames(&raw,&mut output,SampleFmt::Raw,0.0).is_err());
+        assert_eq!(output,[0xAB;4]); // no passthrough; adapter refuses Raw before stream open
+        let input=0.9f32.to_le_bytes();copy_scaled_frames(&input,&mut output,SampleFmt::Float32,0.0).unwrap();
+        assert_eq!(f32::from_le_bytes(output),0.0);
+        assert!(copy_scaled_frames(&raw,&mut output,SampleFmt::Float32,f32::NAN).is_err());
+    }
+    #[test]
+    fn float_mirror_sanitizes_nonfinite_samples_without_changing_finite_unity_passthrough() {
+        let input = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.25, -0.0, 0.5];
+        let src: Vec<_> = input.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let mut dst = vec![0u8; src.len()];
+        for gain in [1.0, 0.99999, 0.5, 0.0] {
+            copy_scaled_frames(&src, &mut dst, SampleFmt::Float32, gain).unwrap();
+            let rendered: Vec<_> = dst.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect();
+            assert!(rendered.iter().all(|sample| sample.is_finite()));
+            assert_eq!(&rendered[..3], &[0.0; 3]);
+            if gain == 1.0 || gain == 0.99999 {
+                assert_eq!(&dst[12..], &src[12..]); // Includes overs and negative zero.
+            } else if gain == 0.5 {
+                assert_eq!(&rendered[3..], &[0.3125, -0.0, 0.125]);
+            } else {
+                assert!(rendered.iter().all(|sample| sample.to_bits() == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn pcm16_unity_and_near_unity_preserve_all_extreme_sample_bytes() {
+        let input = [i16::MIN, -1, 0, 1, i16::MAX];
+        let src: Vec<_> = input.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let mut dst = vec![0u8; src.len()];
+        for gain in [1.0, 0.99999] {
+            copy_scaled_frames(&src, &mut dst, SampleFmt::Pcm16, gain).unwrap();
+            assert_eq!(dst, src);
+        }
+    }
+
+    #[test]
     fn mirror_float32_and_pcm16_gain_scaling_preserves_zero_clipping() {
         let f_in = [0.8f32.to_le_bytes(), (-0.6f32).to_le_bytes()].concat();
         let mut f_out = vec![0u8; 8];
         // gain_ui = 0.5 -> perceptual scalar = 0.25
-        copy_scaled_frames(&f_in, &mut f_out, SampleFmt::Float32, 0.5);
+        copy_scaled_frames(&f_in, &mut f_out, SampleFmt::Float32, 0.5).unwrap();
         let s0 = f32::from_le_bytes(f_out[0..4].try_into().unwrap());
         let s1 = f32::from_le_bytes(f_out[4..8].try_into().unwrap());
         assert!((s0 - 0.2).abs() < 1e-5);
@@ -396,7 +466,7 @@ mod tests {
 
         let p_in = [20000i16.to_le_bytes(), (-16000i16).to_le_bytes()].concat();
         let mut p_out = vec![0u8; 4];
-        copy_scaled_frames(&p_in, &mut p_out, SampleFmt::Pcm16, 0.5);
+        copy_scaled_frames(&p_in, &mut p_out, SampleFmt::Pcm16, 0.5).unwrap();
         let p0 = i16::from_le_bytes(p_out[0..2].try_into().unwrap());
         let p1 = i16::from_le_bytes(p_out[2..4].try_into().unwrap());
         assert_eq!(p0, 5000);

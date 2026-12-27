@@ -1,0 +1,34 @@
+[data-theme="amber"] { --mascot-accent:#ecad5d; --mascot-shadow:#20140d; }
+[data-theme="midnight-violet"] { --mascot-accent:#b58aff; --mascot-shadow:#130e20; }
+.fm-cat-art, .fm-yarn-art { display:block; width:100%; height:100%; pointer-events:none; user-select:none; }
+.fm-cat-art { position:relative; }
+.fm-cat-sprite { position:absolute; inset:0; display:block; background-repeat:no-repeat; pointer-events:none; }
+.fm-cat-art { filter:drop-shadow(0 1px 1px var(--mascot-shadow)); }
+.fm-yarn-art { object-fit:contain; filter:drop-shadow(0 1px 1px var(--mascot-shadow)); }
+.fm-cat-blink { opacity:0; }
+/* Exactly one short blink in an idle scene; no continuous idle animation. */
+.fm-cat-art[data-idle-blink=yes] .fm-cat-base { animation:fmCatEyesOpen 2.2s step-end 1; }
+.fm-cat-art[data-idle-blink=yes] .fm-cat-blink { animation:fmCatEyesClosed 2.2s step-end 1; }
+@keyframes fmCatEyesOpen { 0%, 62%, 72%, 100% { opacity:1 } 63%, 71% { opacity:0 } }
+@keyframes fmCatEyesClosed { 0%, 62%, 72%, 100% { opacity:0 } 63%, 71% { opacity:1 } }
+@media(prefers-reduced-motion:reduce) { .fm-cat-art * { animation:none!important; } }
+
+/* Only the resting cat's narrow hit region accepts mouse strokes. Yarn sits
+   higher (z-index 1), controls above the floor stay completely transparent. */
+.mascot-pet-target {position:absolute;inset:8% 12% 9%;pointer-events:auto;
+  cursor:grab;user-select:none;touch-action:pan-y;}
+.mascot-pet-target:active {cursor:grabbing;}
+.fm-cat-pet-blink {opacity:0;}
+.fm-cat-art[data-petting=yes] {animation:fmCatPurr 1.65s ease-in-out 1;transform-origin:center 85%;}
+.fm-cat-art[data-petting=yes] .fm-cat-base {animation:fmPetEyesOpen 1.65s step-end 1;}
+.fm-cat-art[data-petting=yes] .fm-cat-pet-blink {animation:fmPetEyesClosed 1.65s step-end 1;}
+@keyframes fmCatPurr {0%,100%{transform:scale(1) rotate(0)} 20%,60%{transform:scale(1.025,.985) rotate(-1.5deg)} 40%,80%{transform:scale(.99,1.015) rotate(1deg)}}
+@keyframes fmPetEyesOpen {0%,100%{opacity:1} 18%,82%{opacity:0}}
+@keyframes fmPetEyesClosed {0%,100%{opacity:0} 18%,82%{opacity:1}}
+.mascot-pet-reaction {position:absolute;inset:0;pointer-events:none;user-select:none;}
+.mascot-heart {position:absolute;top:2%;left:58%;font-size:11px;line-height:1;
+  color:var(--mascot-accent);opacity:0;animation:fmPetHeart 1.3s ease-out 1;}
+.mascot-heart + .mascot-heart {left:72%;top:12%;font-size:8px;animation-delay:.22s;}
+@keyframes fmPetHeart {0%{opacity:0;transform:translateY(3px) scale(.65)}
+  18%{opacity:.72} 70%{opacity:.4} 100%{opacity:0;transform:translateY(-13px) scale(1.04)}}
+@media(prefers-reduced-motion:reduce){.mascot-pet-target,.mascot-pet-reaction{display:none!important}.fm-cat-art{animation:none!important}}

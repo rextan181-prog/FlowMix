@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Check,
@@ -35,15 +35,55 @@ import type {
   RemoteStatus,
   SidetoneConfig,
   SidetoneStatus,
-  UpdateInfo,
+
 } from "../types/audio";
 import { HorizontalStudioFader } from "./StudioFader";
+import { audioExtraContext, audioExtraContextEqual, audioExtraPhase, type AudioExtraPhase, type AudioExtraPatchWriter } from "../lib/audioExtraSettings";
 import { EqApoActionButtons } from "./ParametricEqPanel";
 import { UpdateSettingsSection } from "./Updates";
-import { getDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, t, tr } from "../lib/i18n";
 import { CHAT_OR_BROWSER_EXE, EAR_GUARD_CEILING } from "../lib/appClasses";
+import { commitReducedMotion, useMotionPreference } from "../lib/onboardingMotion";
 import { AppearancePicker } from "./AppearancePicker";
+import { MascotSettings } from "./MascotFloor";
 import { installDialogFocus, type AppearanceCommitResult, type AppearancePreferences } from "../lib/appearance";
+
+/** Bounded observation while Settings is visible. An old generation's status
+ * can never claim activation after a newer write, and an unavailable readback
+ * is distinct from an inactive worker. */
+function useAudioExtraStatus<T extends AudioMirrorStatus | SidetoneStatus>(open: boolean, command: string, generation: string | null) {
+  const latest = useRef(generation); latest.current = generation;
+  const busy = useRef(false);
+  const [result, setResult] = useState<{ status: T | null; readError: boolean }>({ status: null, readError: false });
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    setResult({ status: null, readError: false });
+    const poll = async () => {
+      if (!alive || busy.current || !latest.current) return;
+      busy.current = true;
+      try {
+        const status = await invoke<T>(command);
+        if (alive && status.config_generation === latest.current) setResult({ status, readError: false });
+      } catch {
+        if (alive) setResult({ status: null, readError: true });
+      } finally { busy.current = false; }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 250);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [open, command]);
+  return result;
+}
+function AudioExtraStatusBadge({ language, phase }: { language: AppLanguage; phase: AudioExtraPhase }) {
+  const labels: Record<AudioExtraPhase,string> = {
+    saving: tr(language, "Saving", "Сохранение"), checking: tr(language, "Checking", "Проверка"),
+    unknown: tr(language, "Status unavailable", "Статус недоступен"), applying: tr(language, "Applying", "Применение"),
+    error: tr(language, "Error", "Ошибка"), active: tr(language, "Active", "Активно"),
+    off: tr(language, "Off", "Выкл."), inactive: tr(language, "Not active", "Не активно"),
+  };
+  return <span role="status" className={`text-[10px] mono-num px-1.5 py-0.5 rounded-sm border ${phase === "active" ? "bg-studio-green/15 border-studio-green text-studio-green" : phase === "error" ? "border-studio-danger text-studio-danger" : "bg-studio-strip border-studio-border text-studio-muted"}`}>{labels[phase]}</span>;
+}
 
 interface SettingsModalProps {
   open: boolean;
@@ -56,8 +96,15 @@ interface SettingsModalProps {
   peakGuard: PeakGuardConfig;
   remoteConfig: RemoteServerConfig;
   mirrorConfig: AudioMirrorConfig;
+  mirrorGeneration: string | null;
+  mirrorWriter: AudioExtraPatchWriter<"mirror">;
+  sidetoneGeneration: string | null;
+  sidetoneWriter: AudioExtraPatchWriter<"sidetone">;
+  extraProfileId: string | null;
   sidetoneConfig: SidetoneConfig;
   hudConfig: HudConfig;
+  independentEq: boolean;
+  onOpenOutputEq: () => void;
   eqApoEnabled: boolean;
   eqApoStatus: EqApoStatus | null;
   eqMutationPending: boolean;
@@ -77,8 +124,6 @@ interface SettingsModalProps {
   onSaveAutoRestore: (enabled: boolean) => Promise<void>;
   onSavePeakGuard: (next: PeakGuardConfig) => Promise<void>;
   onSaveRemoteConfig: (next: RemoteServerConfig) => Promise<RemoteStatus>;
-  onSaveMirrorConfig: (next: AudioMirrorConfig) => Promise<AudioMirrorStatus>;
-  onSaveSidetoneConfig: (next: SidetoneConfig) => Promise<SidetoneStatus>;
   onSaveHudConfig: (next: HudConfig) => Promise<void>;
   onSetEqApoEnabled: (enabled: boolean) => Promise<EqApoStatus>;
   onSetProfileEqPreset: (profileId: string, preset: string | null) => Promise<EqApoStatus>;
@@ -89,7 +134,6 @@ interface SettingsModalProps {
   onConfigImported: (snap: AudioSnapshot, cfg: AppConfig) => void;
   checkUpdates: boolean;
   onSetCheckUpdates: (enabled: boolean) => Promise<void>;
-  onUpdateFound: (info: UpdateInfo) => void;
 }
 
 export function SettingsModal({
@@ -102,9 +146,16 @@ export function SettingsModal({
   deviceAliases,
   peakGuard,
   remoteConfig,
-  mirrorConfig,
-  sidetoneConfig,
+  mirrorConfig: confirmedMirror,
+  sidetoneConfig: confirmedSidetone,
+  mirrorGeneration,
+  sidetoneGeneration,
+  mirrorWriter,
+  sidetoneWriter,
+  extraProfileId,
   hudConfig,
+  independentEq,
+  onOpenOutputEq,
   eqApoEnabled,
   eqApoStatus,
   eqMutationPending,
@@ -120,8 +171,6 @@ export function SettingsModal({
   onSaveAutoRestore,
   onSavePeakGuard,
   onSaveRemoteConfig,
-  onSaveMirrorConfig,
-  onSaveSidetoneConfig,
   onSaveHudConfig,
   onSetEqApoEnabled,
   onSetProfileEqPreset,
@@ -132,8 +181,21 @@ export function SettingsModal({
   onConfigImported,
   checkUpdates,
   onSetCheckUpdates,
-  onUpdateFound,
 }: SettingsModalProps) {
+  const mirrorDraft = useSyncExternalStore(mirrorWriter.subscribe, mirrorWriter.getSnapshot, mirrorWriter.getSnapshot);
+  const sidetoneDraft = useSyncExternalStore(sidetoneWriter.subscribe, sidetoneWriter.getSnapshot, sidetoneWriter.getSnapshot);
+  const mirrorContext = audioExtraContext(mirrorGeneration, extraProfileId);
+  const sidetoneContext = audioExtraContext(sidetoneGeneration, extraProfileId);
+  const mirrorReady = mirrorContext !== null && audioExtraContextEqual(mirrorContext, mirrorDraft.context);
+  const sidetoneReady = sidetoneContext !== null && audioExtraContextEqual(sidetoneContext, sidetoneDraft.context);
+  const mirrorConfig = { ...confirmedMirror, ...(mirrorReady ? mirrorDraft.values : {}) };
+  const sidetoneConfig = { ...confirmedSidetone, ...(sidetoneReady ? sidetoneDraft.values : {}) };
+  const mirrorReadback = useAudioExtraStatus<AudioMirrorStatus>(open, "get_mirror_status", mirrorGeneration);
+  const sidetoneReadback = useAudioExtraStatus<SidetoneStatus>(open, "get_sidetone_status", sidetoneGeneration);
+  const mirrorStatus = mirrorReadback.status;
+  const sidetoneStatus = sidetoneReadback.status;
+  const mirrorPhase = audioExtraPhase(confirmedMirror.enabled, mirrorGeneration, mirrorReady && mirrorDraft.pending, mirrorStatus, mirrorReadback.readError);
+  const sidetonePhase = audioExtraPhase(confirmedSidetone.enabled, sidetoneGeneration, sidetoneReady && sidetoneDraft.pending, sidetoneStatus, sidetoneReadback.readError);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -142,9 +204,11 @@ export function SettingsModal({
   const [localMin, setLocalMin] = useState(startMinimized);
   const [localAliases, setLocalAliases] = useState<Record<string, string>>(deviceAliases);
   const [appearanceDraft, setAppearanceDraft] = useState<AppearancePreferences>(appearance);
+  const motionPreference = useMotionPreference();
+  const [motionDraft, setMotionDraft] = useState(motionPreference);
   const appearanceEdited = useRef(false);
   const [appearanceResult, setAppearanceResult] = useState<"saved" | "not-persisted" | "error" | null>(null);
-  const appearanceChanged = appearanceDraft.viewMode !== appearance.viewMode || appearanceDraft.theme !== appearance.theme;
+  const appearanceChanged = motionPreference !== motionDraft || appearanceDraft.design !== appearance.design || appearanceDraft.viewMode !== appearance.viewMode || appearanceDraft.theme !== appearance.theme;
 
   useEffect(() => {
     if (!open) {
@@ -154,15 +218,20 @@ export function SettingsModal({
     }
     // A snapshot/config event or another webview cannot erase the user's unsaved draft.
     // If they have not edited it, adopt any newly committed preference.
-    if (!appearanceEdited.current) setAppearanceDraft(appearance);
-  }, [open, appearance.viewMode, appearance.theme]);
+    if (!appearanceEdited.current) {
+      setAppearanceDraft(appearance);
+      setMotionDraft(motionPreference);
+    }
+  }, [open, appearance.design, appearance.viewMode, appearance.theme, motionPreference]);
 
   const saveAppearance = () => {
     try {
       const result = onSaveAppearance(appearanceDraft);
+      const motionSaved = motionDraft === motionPreference && appearanceResult !== "not-persisted"
+        ? true : commitReducedMotion(motionDraft);
       appearanceEdited.current = false;
       setAppearanceDraft(result.preferences);
-      setAppearanceResult(result.persisted ? "saved" : "not-persisted");
+      setAppearanceResult(result.persisted && motionSaved ? "saved" : "not-persisted");
     } catch {
       setAppearanceResult("error");
     }
@@ -171,6 +240,7 @@ export function SettingsModal({
   const cancelAppearance = () => {
     appearanceEdited.current = false;
     setAppearanceDraft(appearance);
+    setMotionDraft(motionPreference);
     setAppearanceResult(null);
   };
   // Ear Guard is the two protections together; each can still be tuned on its own below.
@@ -201,11 +271,15 @@ export function SettingsModal({
   const [localPort, setLocalPort] = useState(String(remoteConfig.port || 7420));
   const [localPin, setLocalPin] = useState(remoteConfig.pin || "");
   const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
-  const [mirrorStatus, setMirrorStatus] = useState<AudioMirrorStatus | null>(null);
-  const [sidetoneStatus, setSidetoneStatus] = useState<SidetoneStatus | null>(null);
   const [eqActionError, setEqActionError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsgRaw] = useState<{ text: string; error: boolean } | null>(null);
+  const setStatusMsg = (text: string | null) => setStatusMsgRaw(text === null ? null : { text, error: false });
+  const setStatusError = (err: unknown) => setStatusMsgRaw({ text: String(err), error: true });
+  const reportFailure = async (action: () => Promise<unknown>) => {
+    try { await action(); } catch (error) { setStatusError(error); }
+  };
+  useEffect(() => { if (open) setStatusMsgRaw(null); }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -213,36 +287,21 @@ export function SettingsModal({
     setLocalAliases(deviceAliases);
     setLocalPort(String(remoteConfig.port || 7420));
     setLocalPin(remoteConfig.pin || "");
-    setStatusMsg(null);
     void invoke<boolean>("get_autostart_status")
       .then(setAutostart)
       .catch(() => undefined);
     void invoke<RemoteStatus>("get_remote_status")
       .then(setRemoteStatus)
       .catch(() => undefined);
-    void invoke<AudioMirrorStatus>("get_mirror_status")
-      .then(setMirrorStatus)
-      .catch(() => undefined);
-    void invoke<SidetoneStatus>("get_sidetone_status")
-      .then(setSidetoneStatus)
-      .catch(() => undefined);
     setEqActionError(null);
-  }, [open, startMinimized, deviceAliases, remoteConfig, mirrorConfig]);
-
-  useEffect(() => {
-    if (!open || !sidetoneConfig.enabled) return;
-    const id = window.setInterval(() => {
-      void invoke<SidetoneStatus>("get_sidetone_status")
-        .then(setSidetoneStatus)
-        .catch(() => undefined);
-    }, 200);
-    return () => window.clearInterval(id);
-  }, [open, sidetoneConfig.enabled]);
+  }, [open, startMinimized, deviceAliases, remoteConfig]);
 
   useEffect(() => {
     if (!open || !dialogRef.current) return;
     return installDialogFocus(dialogRef.current, () => closeRef.current());
   }, [open]);
+
+  useEffect(() => { if (!open) { void mirrorWriter.flush(); void sidetoneWriter.flush(); } }, [open, mirrorWriter, sidetoneWriter]);
 
   if (!open) return null;
 
@@ -252,7 +311,7 @@ export function SettingsModal({
       const actual = await invoke<boolean>("set_autostart", { enabled: next });
       setAutostart(actual);
     } catch (err) {
-      setStatusMsg(String(err));
+      setStatusError(err);
     } finally {
       setAutostartBusy(false);
     }
@@ -278,7 +337,7 @@ export function SettingsModal({
       });
       if (path) setStatusMsg(`${t(language, "shareSaved")} ${path}`);
     } catch (err) {
-      setStatusMsg(String(err));
+      setStatusError(err);
     }
   };
 
@@ -286,7 +345,7 @@ export function SettingsModal({
     try {
       await invoke("open_logs_folder");
     } catch (err) {
-      setStatusMsg(String(err));
+      setStatusError(err);
     }
   };
 
@@ -296,7 +355,7 @@ export function SettingsModal({
       await navigator.clipboard.writeText(report);
       setStatusMsg(t(language, "settingsDiagCopied"));
     } catch (err) {
-      setStatusMsg(String(err));
+      setStatusError(err);
     }
   };
 
@@ -315,13 +374,15 @@ export function SettingsModal({
         setLocalAliases(cfg.device_aliases ?? {});
         setStatusMsg(t(language, "settingsSaved"));
       } catch (err) {
-        setStatusMsg(String(err));
+        setStatusError(err);
       }
     };
     reader.readAsText(file);
     e.target.value = "";
   };
 
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, localAliases);
+  const inputLabels = getDistinctDeviceDisplayLabels(inputs, localAliases);
   const allDevices = [
     ...outputs.map((d) => ({ ...d, tag: t(language, "out") })),
     ...inputs.map((d) => ({ ...d, tag: t(language, "in") })),
@@ -344,15 +405,15 @@ export function SettingsModal({
               {t(language, "settingsTitle")}
             </span>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             {statusMsg && (
-              <span className="text-[11px] mono-num text-studio-green">{statusMsg}</span>
+              <span role={statusMsg.error ? "alert" : "status"} className={"min-w-0 break-all text-[11px] mono-num " + (statusMsg.error ? "text-studio-danger" : "text-studio-green")}>{statusMsg.text}</span>
             )}
             <button
               type="button"
               onClick={onClose}
               aria-label={tr(language, "Close settings", "Закрыть настройки")}
-              className="p-1 text-studio-muted hover:text-studio-text rounded border border-transparent hover:border-studio-border"
+              className="shrink-0 p-1 text-studio-muted hover:text-studio-text rounded border border-transparent hover:border-studio-border"
             >
               <X className="w-4 h-4" />
             </button>
@@ -366,6 +427,11 @@ export function SettingsModal({
               {t(language, "appearanceSection")}
             </div>
             <AppearancePicker language={language} value={appearanceDraft} showTitle={false} compact
+              reducedMotion={motionDraft} onMotionChange={(next) => {
+                appearanceEdited.current = true;
+                setMotionDraft(next);
+                setAppearanceResult(null);
+              }}
               onChange={(next) => {
                 appearanceEdited.current = true;
                 setAppearanceDraft(next);
@@ -391,6 +457,7 @@ export function SettingsModal({
                 </button>
               </div>
             </div>
+            <MascotSettings language={language}/>
           </section>
 
           {/* System & Startup */}
@@ -468,7 +535,7 @@ export function SettingsModal({
               <input
                 type="checkbox"
                 checked={autoRestoreOutput}
-                onChange={(e) => void onSaveAutoRestore(e.target.checked)}
+                onChange={(e) => void reportFailure(() => onSaveAutoRestore(e.target.checked))}
                 className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
@@ -477,8 +544,7 @@ export function SettingsModal({
           <UpdateSettingsSection
             language={language}
             checkUpdates={checkUpdates}
-            onSetCheckUpdates={onSetCheckUpdates}
-            onUpdateFound={onUpdateFound}
+            onSetCheckUpdates={(enabled) => reportFailure(() => onSetCheckUpdates(enabled))}
           />
 
           {/* Peak Guard (Anti-Scream Limiter) */}
@@ -750,15 +816,7 @@ export function SettingsModal({
                   {t(language, "settingsMirrorTitle")}
                 </span>
               </div>
-              <span
-                className={`text-[10px] mono-num px-1.5 py-0.5 rounded-sm border ${
-                  mirrorStatus?.active
-                    ? "bg-studio-green/15 border-studio-green text-studio-green"
-                    : "bg-studio-strip border-studio-border text-studio-dim"
-                }`}
-              >
-                {mirrorStatus?.active ? "ACTIVE" : "OFF"}
-              </span>
+              <AudioExtraStatusBadge language={language} phase={mirrorPhase} />
             </div>
 
             <label className="flex items-center justify-between gap-3 cursor-pointer">
@@ -768,14 +826,8 @@ export function SettingsModal({
               </div>
               <input
                 type="checkbox"
-                checked={mirrorConfig.enabled}
-                onChange={async (e) => {
-                  const st = await onSaveMirrorConfig({
-                    ...mirrorConfig,
-                    enabled: e.target.checked,
-                  });
-                  setMirrorStatus(st);
-                }}
+                checked={mirrorConfig.enabled} disabled={!mirrorReady}
+                onChange={(e) => mirrorWriter.edit(mirrorContext, mirrorDraft.epoch, { enabled: e.target.checked })}
                 className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
@@ -786,20 +838,14 @@ export function SettingsModal({
                   {t(language, "settingsMirrorSource")}
                 </span>
                 <select
-                  value={mirrorConfig.source_device_id ?? ""}
-                  onChange={async (e) => {
-                    const st = await onSaveMirrorConfig({
-                      ...mirrorConfig,
-                      source_device_id: e.target.value || null,
-                    });
-                    setMirrorStatus(st);
-                  }}
+                  value={mirrorConfig.source_device_id ?? ""} disabled={!mirrorReady}
+                  onChange={(e) => mirrorWriter.edit(mirrorContext, mirrorDraft.epoch, { source_device_id: e.target.value || null })}
                   className="bg-studio-strip border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text"
                 >
                   <option value="">—</option>
                   {outputs.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {getDeviceDisplayName(d, localAliases)}
+                      {outputLabels.get(d.id) ?? d.name}
                     </option>
                   ))}
                 </select>
@@ -810,20 +856,14 @@ export function SettingsModal({
                   {t(language, "settingsMirrorTarget")}
                 </span>
                 <select
-                  value={mirrorConfig.target_device_id ?? ""}
-                  onChange={async (e) => {
-                    const st = await onSaveMirrorConfig({
-                      ...mirrorConfig,
-                      target_device_id: e.target.value || null,
-                    });
-                    setMirrorStatus(st);
-                  }}
+                  value={mirrorConfig.target_device_id ?? ""} disabled={!mirrorReady}
+                  onChange={(e) => mirrorWriter.edit(mirrorContext, mirrorDraft.epoch, { target_device_id: e.target.value || null })}
                   className="bg-studio-strip border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text"
                 >
                   <option value="">—</option>
                   {outputs.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {getDeviceDisplayName(d, localAliases)}
+                      {outputLabels.get(d.id) ?? d.name}
                     </option>
                   ))}
                 </select>
@@ -835,29 +875,24 @@ export function SettingsModal({
                 {t(language, "settingsMirrorGain")}
               </span>
               <HorizontalStudioFader
-                value={Math.round((mirrorConfig.gain ?? 1) * 100)}
+                key={mirrorDraft.epoch}
+                disabled={!mirrorReady}
+                value={Math.round(Math.max(0, Math.min(1, mirrorConfig.gain ?? 1)) * 100)}
                 min={0}
                 max={100}
                 step={1}
                 resetValue={100}
-                ariaLabel="Mirror Volume"
-                onChange={async (v) => {
-                  const st = await onSaveMirrorConfig({
-                    ...mirrorConfig,
-                    gain: v / 100,
-                  });
-                  setMirrorStatus(st);
-                }}
+                ariaLabel={t(language, "settingsMirrorGain")}
+                onChange={(v) => mirrorWriter.edit(mirrorContext, mirrorDraft.epoch, { gain: v / 100 })}
                 className="flex-1"
               />
               <span className="w-10 text-right mono-num font-semibold text-studio-accent">
-                {Math.round((mirrorConfig.gain ?? 1) * 100)}%
+                {Math.round(Math.max(0, Math.min(1, mirrorConfig.gain ?? 1)) * 100)}%
               </span>
             </div>
 
-            {mirrorStatus?.error && (
-              <div className="text-[11px] mono-num text-studio-danger">{mirrorStatus.error}</div>
-            )}
+            {mirrorReady && mirrorDraft.error && <p role="alert" className="text-[11px] text-studio-danger break-words">{mirrorDraft.error}</p>}
+            {mirrorPhase === "error" && mirrorStatus?.error && <p role="alert" className="text-[11px] text-studio-danger break-words">{mirrorStatus.error}</p>}
           </section>
 
           {/* Mic Sidetone + DSP Noise Gate */}
@@ -869,7 +904,8 @@ export function SettingsModal({
                   {t(language, "settingsSidetoneTitle")}
                 </span>
               </div>
-              {sidetoneStatus?.active && (
+              <AudioExtraStatusBadge language={language} phase={sidetonePhase} />
+              {sidetonePhase === "active" && sidetoneStatus && (
                 <span
                   className={`text-[10px] mono-num px-1.5 py-0.5 rounded-sm border ${
                     sidetoneStatus.gate_open
@@ -895,14 +931,8 @@ export function SettingsModal({
               </div>
               <input
                 type="checkbox"
-                checked={sidetoneConfig.enabled}
-                onChange={async (e) => {
-                  const st = await onSaveSidetoneConfig({
-                    ...sidetoneConfig,
-                    enabled: e.target.checked,
-                  });
-                  setSidetoneStatus(st);
-                }}
+                checked={sidetoneConfig.enabled} disabled={!sidetoneReady}
+                onChange={(e) => sidetoneWriter.edit(sidetoneContext, sidetoneDraft.epoch, { enabled: e.target.checked })}
                 className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
             </label>
@@ -913,20 +943,14 @@ export function SettingsModal({
                   {t(language, "settingsSidetoneInput")}
                 </span>
                 <select
-                  value={sidetoneConfig.input_device_id ?? ""}
-                  onChange={async (e) => {
-                    const st = await onSaveSidetoneConfig({
-                      ...sidetoneConfig,
-                      input_device_id: e.target.value || null,
-                    });
-                    setSidetoneStatus(st);
-                  }}
+                  value={sidetoneConfig.input_device_id ?? ""} disabled={!sidetoneReady}
+                  onChange={(e) => sidetoneWriter.edit(sidetoneContext, sidetoneDraft.epoch, { input_device_id: e.target.value || null })}
                   className="bg-studio-strip border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text"
                 >
                   <option value="">{t(language, "duckDefaultMic")}</option>
                   {inputs.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {getDeviceDisplayName(d, localAliases)}
+                      {inputLabels.get(d.id) ?? d.name}
                     </option>
                   ))}
                 </select>
@@ -937,20 +961,14 @@ export function SettingsModal({
                   {t(language, "settingsSidetoneOutput")}
                 </span>
                 <select
-                  value={sidetoneConfig.output_device_id ?? ""}
-                  onChange={async (e) => {
-                    const st = await onSaveSidetoneConfig({
-                      ...sidetoneConfig,
-                      output_device_id: e.target.value || null,
-                    });
-                    setSidetoneStatus(st);
-                  }}
+                  value={sidetoneConfig.output_device_id ?? ""} disabled={!sidetoneReady}
+                  onChange={(e) => sidetoneWriter.edit(sidetoneContext, sidetoneDraft.epoch, { output_device_id: e.target.value || null })}
                   className="bg-studio-strip border border-studio-border rounded-sm px-2 py-1 text-[11px] text-studio-text"
                 >
                   <option value="">{t(language, "busDefault")}</option>
                   {outputs.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {getDeviceDisplayName(d, localAliases)}
+                      {outputLabels.get(d.id) ?? d.name}
                     </option>
                   ))}
                 </select>
@@ -963,23 +981,19 @@ export function SettingsModal({
                   {t(language, "settingsSidetoneGain")}
                 </span>
                 <HorizontalStudioFader
-                  value={Math.round((sidetoneConfig.gain ?? 0.7) * 100)}
-                  min={10}
-                  max={150}
+                  key={`gain:${sidetoneDraft.epoch}`}
+                  disabled={!sidetoneReady}
+                  value={Math.round(Math.max(0, Math.min(1, sidetoneConfig.gain ?? 0.7)) * 100)}
+                  min={0}
+                  max={100}
                   step={5}
                   resetValue={70}
-                  ariaLabel="Sidetone Gain"
-                  onChange={async (v) => {
-                    const st = await onSaveSidetoneConfig({
-                      ...sidetoneConfig,
-                      gain: v / 100,
-                    });
-                    setSidetoneStatus(st);
-                  }}
+                  ariaLabel={t(language, "settingsSidetoneGain")}
+                  onChange={(v) => sidetoneWriter.edit(sidetoneContext, sidetoneDraft.epoch, { gain: v / 100 })}
                   className="flex-1"
                 />
                 <span className="w-10 text-right mono-num font-semibold text-studio-accent">
-                  {Math.round((sidetoneConfig.gain ?? 0.7) * 100)}%
+                  {Math.round(Math.max(0, Math.min(1, sidetoneConfig.gain ?? 0.7)) * 100)}%
                 </span>
               </div>
 
@@ -988,30 +1002,25 @@ export function SettingsModal({
                   {t(language, "settingsSidetoneGate")}
                 </span>
                 <HorizontalStudioFader
-                  value={Math.round((sidetoneConfig.gate_threshold ?? 0.04) * 100)}
+                  key={`gate:${sidetoneDraft.epoch}`}
+                  disabled={!sidetoneReady}
+                  value={Math.round(Math.max(0, Math.min(0.5, sidetoneConfig.gate_threshold ?? 0.04)) * 100)}
                   min={0}
-                  max={25}
+                  max={50}
                   step={1}
                   resetValue={4}
-                  ariaLabel="Sidetone Noise Gate"
-                  onChange={async (v) => {
-                    const st = await onSaveSidetoneConfig({
-                      ...sidetoneConfig,
-                      gate_threshold: v / 100,
-                    });
-                    setSidetoneStatus(st);
-                  }}
+                  ariaLabel={t(language, "settingsSidetoneGate")}
+                  onChange={(v) => sidetoneWriter.edit(sidetoneContext, sidetoneDraft.epoch, { gate_threshold: v / 100 })}
                   className="flex-1"
                 />
                 <span className="w-10 text-right mono-num font-semibold text-studio-warn">
-                  {Math.round((sidetoneConfig.gate_threshold ?? 0.04) * 100)}%
+                  {Math.round(Math.max(0, Math.min(0.5, sidetoneConfig.gate_threshold ?? 0.04)) * 100)}%
                 </span>
               </div>
             </div>
 
-            {sidetoneStatus?.error && (
-              <div className="text-[11px] mono-num text-studio-danger">{sidetoneStatus.error}</div>
-            )}
+            {sidetoneReady && sidetoneDraft.error && <p role="alert" className="text-[11px] text-studio-danger break-words">{sidetoneDraft.error}</p>}
+            {sidetonePhase === "error" && sidetoneStatus?.error && <p role="alert" className="text-[11px] text-studio-danger break-words">{sidetoneStatus.error}</p>}
           </section>
 
           {/* Sticky Mini-HUD Overlay */}
@@ -1031,7 +1040,7 @@ export function SettingsModal({
                 type="checkbox"
                 checked={hudConfig.enabled}
                 onChange={(e) =>
-                  void onSaveHudConfig({ ...hudConfig, enabled: e.target.checked })
+                  void reportFailure(() => onSaveHudConfig({ ...hudConfig, enabled: e.target.checked }))
                 }
                 className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
@@ -1045,7 +1054,7 @@ export function SettingsModal({
                 type="checkbox"
                 checked={hudConfig.click_through}
                 onChange={(e) =>
-                  void onSaveHudConfig({ ...hudConfig, click_through: e.target.checked })
+                  void reportFailure(() => onSaveHudConfig({ ...hudConfig, click_through: e.target.checked }))
                 }
                 className="w-4 h-4 accent-studio-accent cursor-pointer"
               />
@@ -1062,7 +1071,7 @@ export function SettingsModal({
                 step={2}
                 resetValue={94}
                 ariaLabel="HUD Opacity"
-                onChange={(v) => void onSaveHudConfig({ ...hudConfig, opacity: v / 100 })}
+                onChange={(v) => void reportFailure(() => onSaveHudConfig({ ...hudConfig, opacity: v / 100 }))}
                 className="flex-1"
               />
               <span className="w-10 text-right mono-num font-semibold text-studio-accent">
@@ -1080,7 +1089,7 @@ export function SettingsModal({
                   {t(language, "settingsEqApoTitle")}
                 </span>
               </div>
-              {eqApoStatus && (
+              {!independentEq && eqApoStatus && (
                 <span
                   className={`text-[10px] mono-num px-1.5 py-0.5 rounded-sm border ${
                     !eqApoStatus.installed
@@ -1096,7 +1105,14 @@ export function SettingsModal({
             </div>
 
             {eqActionError && <p role="alert" className="text-[11px] text-studio-warn break-words">{eqActionError}</p>}
-            {!eqApoStatus ? (
+            {independentEq ? (
+              <div className="flex flex-col gap-2 text-[11px] text-studio-muted">
+                <p>{tr(language, "Independent EQ is enabled. Change output-specific settings and the master EQ switch in the EQ panel.", "Включён отдельный EQ. Настройки выходов и общий переключатель находятся в панели EQ.")}</p>
+                <button type="button" onClick={onOpenOutputEq} className="self-start px-2 py-1 rounded border border-studio-accent text-studio-text hover:bg-studio-accent/15">
+                  {tr(language, "Open EQ panel", "Открыть панель EQ")}
+                </button>
+              </div>
+            ) : !eqApoStatus ? (
               <div className="flex items-center justify-between gap-2 text-[11px] text-studio-muted">
                 <span>{t(language, "aeChecking")}</span>
                 <button type="button" className="underline hover:text-studio-accent"

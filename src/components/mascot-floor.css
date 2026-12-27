@@ -1,0 +1,27 @@
+.flowmix-mascot-host {
+  position:relative; overflow:hidden; width:100%; height:100%; min-width:0; min-height:0;
+  pointer-events:none;
+}
+.flowmix-mascot-floor {
+  position:absolute; isolation:isolate; overflow:hidden;
+  min-width:0; min-height:0; pointer-events:none; user-select:none; background:none; border:0;
+  --mascot-accent:rgb(var(--studio-accent));
+  --mascot-shadow:rgb(var(--studio-bg)/.85);
+}
+.flowmix-mascot-floor .mascot-overlay::after { content:""; position:absolute; left:0; right:0; bottom:4px;
+  height:1px; background:rgb(var(--studio-border)); pointer-events:none; }
+.flowmix-mascot-floor .mascot-overlay { position:absolute; inset:0; z-index:1; pointer-events:none; overflow:hidden; }
+.flowmix-mascot-floor .mascot-cat { position:absolute; top:0; left:0; pointer-events:none; }
+.flowmix-mascot-floor .mascot-cat-facing { width:100%; height:100%; pointer-events:none; }
+.flowmix-mascot-floor .mascot-yarn-handle {
+  position:absolute; display:grid; place-items:center; pointer-events:auto; touch-action:none;
+  padding:0; margin:0; background:transparent; border:0; cursor:grab; border-radius:50%;
+  z-index:1; user-select:none;
+}
+.flowmix-mascot-floor .mascot-yarn-handle[data-dragging=true] { cursor:grabbing; }
+.flowmix-mascot-floor .mascot-yarn-handle:focus-visible { outline-offset:-1px; }
+.flowmix-mascot-floor .mascot-yarn-visual { display:block; pointer-events:none; }
+.flowmix-mascot-floor .mascot-yarn-still { position:absolute; pointer-events:none; }
+@media(prefers-reduced-motion:reduce) {
+  .flowmix-mascot-floor * { animation:none!important; transition:none!important; }
+}

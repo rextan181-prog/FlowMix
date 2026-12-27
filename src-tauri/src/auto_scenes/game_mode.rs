@@ -297,6 +297,9 @@ pub(crate) struct Tracker {
     pending: Option<Pending>,
     active: Option<Game>,
     in_flight: Option<InFlight>,
+    /// A failed restoration still needs its original baseline. Keep the error
+    /// visible and stop automatic entry until a deliberate profile choice.
+    failed_restore: Option<Game>,
     suppressed: HashSet<ProcessIdentity>,
     next_token: u64,
     status: Status,
@@ -333,7 +336,7 @@ impl Tracker {
                 .as_ref()
                 .filter(|f| f.intent.kind == TransitionKind::Restore)
                 .map(|f| &f.game)
-        })?;
+        }).or(self.failed_restore.as_ref())?;
         (current == Some(game.target_profile_id.as_str()))
             .then_some(game.previous_profile_id.as_str())
     }
@@ -374,6 +377,7 @@ impl Tracker {
             .take()
             .map(|f| f.game)
             .or_else(|| self.active.take())
+            .or_else(|| self.failed_restore.take())
             .or_else(|| {
                 self.pending.take().map(|p| Game {
                     process: p.process,
@@ -383,6 +387,7 @@ impl Tracker {
             });
         self.active = None;
         self.pending = None;
+        self.failed_restore = None;
         if let Some(game) = abandoned {
             self.suppressed.insert(game.process.clone());
             self.set_status(
@@ -480,13 +485,22 @@ impl Tracker {
         }
 
         if tick.higher_priority {
-            if self.active.is_some() || self.in_flight.is_some() {
+            if self.active.is_some() || self.in_flight.is_some() || self.failed_restore.is_some() {
                 self.abandon(Reason::HigherPriority);
             } else {
                 // A mere candidate never owned a profile. Clear its timer and
                 // allow a fresh three-second confirmation once the rule ends.
                 self.pending = None;
                 self.idle(Reason::HigherPriority);
+            }
+            return None;
+        }
+
+        // Do not discard restoration failure on the next empty foreground scan.
+        // No automatic retry or new game may overwrite the retained baseline.
+        if let Some(game) = self.failed_restore.as_ref() {
+            if tick.current_profile_id.is_some_and(|id| id != game.target_profile_id && id != game.previous_profile_id) {
+                self.abandon(Reason::ManualOverride);
             }
             return None;
         }
@@ -724,10 +738,11 @@ impl Tracker {
                 self.set_status(
                     Phase::Suppressed,
                     Reason::RestoreFailed,
-                    Some(game.process),
-                    Some(game.previous_profile_id),
+                    Some(game.process.clone()),
+                    Some(game.previous_profile_id.clone()),
                     Duration::ZERO,
                 );
+                self.failed_restore=Some(game);
             }
         }
         true
@@ -1095,6 +1110,41 @@ mod tests {
             .finish_transition(restore.token, false, Some("gaming")));
         assert_eq!(f.tracker.status().reason, Reason::RestoreFailed);
         assert!(f.tick(4000, None).is_none());
+    }
+
+    #[test]
+    fn failed_restore_retains_baseline_and_notice_until_explicit_profile_choice() {
+        let game=process(12,100,"game.exe"); let fg=foreground(&game);
+        let mut f=Fixture::new(&game);
+        let enter=f.confirm(0,&fg).unwrap();f.complete(&enter);
+        f.running.clear();
+        let restore=f.tick(3500,None).unwrap();
+        assert_eq!(restore.target_profile_id,"normal");
+        assert!(f.tracker.finish_transition(restore.token,false,Some("gaming")));
+        assert!(f.tick(4000,None).is_none());
+        assert_eq!(f.tracker.status().reason,Reason::RestoreFailed);
+        assert_eq!(f.tracker.owned_previous_profile(Some("gaming")),Some("normal"));
+        let second=process(13,200,"game.exe"); let second_fg=foreground(&second);
+        f.running.insert(second);
+        assert!(f.confirm(5000,&second_fg).is_none());
+        assert_eq!(f.tracker.status().reason,Reason::RestoreFailed);
+        assert_eq!(f.tracker.owned_previous_profile(Some("gaming")),Some("normal"));
+        f.tracker.notify_manual_profile_switch();f.current="focus".into();
+        let next=f.confirm(9000,&second_fg).unwrap();
+        assert_eq!(next.expected_current_profile_id,"focus");
+    }
+
+    #[test]
+    fn ancillary_restore_failure_retains_notice_without_claiming_old_game_over_baseline() {
+        let game=process(12,100,"game.exe");let fg=foreground(&game);let mut f=Fixture::new(&game);
+        let enter=f.confirm(0,&fg).unwrap();f.complete(&enter);f.running.clear();
+        let restore=f.tick(3500,None).unwrap();f.current="normal".into();
+        assert!(f.tracker.finish_transition(restore.token,false,Some("normal")));
+        assert!(f.tick(4000,None).is_none());
+        assert_eq!(f.tracker.status().reason,Reason::RestoreFailed);
+        assert_eq!(f.tracker.owned_previous_profile(Some("normal")),None);
+        f.tracker.notify_manual_profile_switch();
+        assert_ne!(f.tracker.status().reason,Reason::RestoreFailed);
     }
 
     #[test]

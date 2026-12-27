@@ -35,6 +35,7 @@ import { playMicCue } from "../lib/audioCue";
 import {
   formatDeviceTelemetry,
   getDeviceDisplayName,
+  getDistinctDeviceDisplayLabels,
   isBluetoothHfpDevice,
   t,
   tr,
@@ -56,6 +57,8 @@ interface TopMasterBarProps {
   remotePort?: number | null;
   hudEnabled?: boolean;
   compactMode: boolean;
+  simpleMode: boolean;
+  onOpenStudio: () => void;
   canUndo: boolean;
   onUndo: () => void;
   onSelectDevice: (deviceId: string, flow: DeviceFlow) => void;
@@ -87,6 +90,8 @@ export function TopMasterBar({
   remotePort,
   hudEnabled,
   compactMode,
+  simpleMode,
+  onOpenStudio,
   canUndo,
   onUndo,
   onSelectDevice,
@@ -107,7 +112,7 @@ export function TopMasterBar({
   onOpenDoctor,
   onOpenHelp,
 }: TopMasterBarProps) {
-  // The real version from tauri.conf.json, so the badge stays right after an update.
+  // The actual version stays available on the brand tooltip, not as a permanent status badge.
   const [appVersion, setAppVersion] = useState<string | null>(null);
   useEffect(() => {
     void getVersion()
@@ -154,12 +159,20 @@ export function TopMasterBar({
   const activeInputObj = inputs.find((d) => d.id === snapshot?.default_input_id);
   const outTelemetry = formatDeviceTelemetry(activeOutputObj);
   const hfpWarning = isBluetoothHfpDevice(activeOutputObj);
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
+  const inputLabels = getDistinctDeviceDisplayLabels(inputs, deviceAliases);
   const activeOutputName = activeOutputObj
-    ? getDeviceDisplayName(activeOutputObj, deviceAliases)
-    : "No output device";
+    ? outputLabels.get(activeOutputObj.id) ?? getDeviceDisplayName(activeOutputObj, deviceAliases)
+    : tr(language, "No output device", "Нет устройства вывода");
   const activeInputName = activeInputObj
-    ? getDeviceDisplayName(activeInputObj, deviceAliases)
-    : "No input device";
+    ? inputLabels.get(activeInputObj.id) ?? getDeviceDisplayName(activeInputObj, deviceAliases)
+    : tr(language, "No input device", "Нет устройства ввода");
+  const outputTitle = activeOutputObj && activeOutputName === getDeviceDisplayName(activeOutputObj, deviceAliases)
+    ? activeOutputObj.name : activeOutputObj && activeOutputName !== activeOutputObj.name
+      ? activeOutputName + " · " + activeOutputObj.name : activeOutputName;
+  const inputTitle = activeInputObj && activeInputName === getDeviceDisplayName(activeInputObj, deviceAliases)
+    ? activeInputObj.name : activeInputObj && activeInputName !== activeInputObj.name
+      ? activeInputName + " · " + activeInputObj.name : activeInputName;
 
   const submitNewProfile = () => {
     const trimmed = newProfileName.trim();
@@ -184,22 +197,16 @@ export function TopMasterBar({
       {/* Integrated Frameless Window Titlebar */}
       <div
         onMouseDown={handleTitleMouseDown}
-        className="h-8 bg-studio-bg border-b border-studio-border/80 px-3 flex items-center justify-between gap-2 cursor-default"
+        className="min-h-8 py-1 bg-studio-bg border-b border-studio-border/80 px-3 flex flex-wrap items-center justify-between gap-1.5 cursor-default"
       >
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center flex-wrap gap-1.5 min-w-0 max-w-full">
           <BrandLogo size={17} />
-          <span className="text-[11px] font-semibold tracking-wider uppercase text-studio-text">
+          <span className="text-[11px] font-semibold tracking-wider uppercase text-studio-text truncate"
+            title={appVersion ? `FlowMix ${appVersion}` : "FlowMix"}>
             FlowMix
           </span>
-          <div className="flex items-center gap-1 text-[10px] mono-num text-studio-muted">
-            <span className="w-1.5 h-1.5 rounded-full bg-studio-green inline-block" />
-            <span>
-              {appVersion ? `v${appVersion} · ` : ""}
-              {t(language, "ready")}
-            </span>
-          </div>
 
-          {outTelemetry && hfpWarning && (
+          {!simpleMode && outTelemetry && hfpWarning && (
             <button
               type="button"
               data-no-window-drag="true"
@@ -211,7 +218,7 @@ export function TopMasterBar({
               <span>{`${t(language, "hfpWarningBadge")} ${outTelemetry}`}</span>
             </button>
           )}
-          {outTelemetry && !hfpWarning && (
+          {!simpleMode && outTelemetry && !hfpWarning && (
             <div
               title={`${activeOutputName} (${outTelemetry})`}
               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm border text-[10px] mono-num bg-studio-strip border-studio-border text-studio-dim"
@@ -220,7 +227,7 @@ export function TopMasterBar({
             </div>
           )}
 
-          {activeAutoRuleExe && (
+          {!simpleMode && activeAutoRuleExe && (
             <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-sm bg-studio-green/10 border border-studio-green/60 text-[10px] mono-num text-studio-green">
               <Cpu className="w-2.5 h-2.5" />
               <span>
@@ -229,7 +236,7 @@ export function TopMasterBar({
             </div>
           )}
 
-          {remotePort != null && (
+          {!simpleMode && remotePort != null && (
             <button
               type="button"
               data-no-window-drag="true"
@@ -244,11 +251,12 @@ export function TopMasterBar({
           )}
         </div>
 
-        <div data-no-window-drag="true" className="flex items-center gap-1">
+        <div data-no-window-drag="true" className="ml-auto flex flex-wrap justify-end items-center gap-1 max-w-full">
           <button
             type="button"
             onClick={onOpenDoctor}
             title={t(language, "doctorBtnTip")}
+            aria-label={t(language, "doctorBtn")}
             className={`relative inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] transition-colors ${
               doctorProblems > 0
                 ? "border-studio-warn bg-studio-warn/10 text-studio-warn hover:bg-studio-warn/10"
@@ -264,7 +272,7 @@ export function TopMasterBar({
             )}
           </button>
 
-          <button
+          {!simpleMode && <button
             type="button"
             onClick={onOpenCommandPalette}
             title={`${t(language, "cmdPaletteBtn")} (Ctrl+K)`}
@@ -272,7 +280,7 @@ export function TopMasterBar({
           >
             <Command className="w-2.5 h-2.5" />
             <span className="hidden md:inline">Ctrl+K</span>
-          </button>
+          </button>}
 
           <button
             type="button"
@@ -289,6 +297,7 @@ export function TopMasterBar({
             type="button"
             onClick={onUndo}
             disabled={!canUndo}
+            aria-label={t(language, "undoAction")}
             title={t(language, "undoAction")}
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border text-[10px] mono-num transition-colors ${
               canUndo
@@ -299,7 +308,7 @@ export function TopMasterBar({
             <Undo2 className="w-3 h-3" />
           </button>
 
-          <div ref={sleepRef} className="relative">
+          {!simpleMode && <div ref={sleepRef} className="relative">
             <button
               type="button"
               onClick={() => setSleepOpen((o) => !o)}
@@ -362,9 +371,9 @@ export function TopMasterBar({
                 )}
               </div>
             )}
-          </div>
+          </div>}
 
-          <button
+          {!simpleMode && <button
             type="button"
             onClick={onToggleHud}
             title={t(language, "hudToggleTip")}
@@ -376,11 +385,12 @@ export function TopMasterBar({
           >
             <Monitor className="w-3 h-3" />
             <span className="hidden sm:inline">{t(language, "hudBtn")}</span>
-          </button>
+          </button>}
 
           <button
             type="button"
             onClick={onOpenSettings}
+            aria-label={t(language, "settings")}
             title={t(language, "settings")}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-sm border border-studio-border bg-studio-strip text-[10px] text-studio-muted hover:text-studio-text hover:border-studio-accent mr-1"
           >
@@ -416,11 +426,124 @@ export function TopMasterBar({
         </div>
       </div>
 
-      {/* Output & Input Routing + Master Bus + Scenes Strip */}
-      <div className="px-3 py-1.5 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
+      {simpleMode ? (
+        <div className="px-3 py-3 flex flex-col gap-2.5">
+          {/* Deliberately show daily controls first, without the Studio console chrome. */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1.4fr)_minmax(0,1fr)] items-end gap-3">
+            <label className="flex flex-col gap-1 min-w-0 text-[11px] font-medium text-studio-muted">
+              <span className="flex items-center gap-1.5">
+                <Speaker className="w-3.5 h-3.5 text-studio-accent" />
+                {tr(language, "Sound output", "Устройство вывода")}
+              </span>
+              <select
+                value={activeOutputObj ? activeOutputObj.id : ""}
+                disabled={!outputs.length}
+                onChange={(event) => {
+                  if (event.target.value) onSelectDevice(event.target.value, "render");
+                }}
+                title={outputTitle}
+                className="w-full min-w-0 h-9 px-2 rounded border border-studio-border bg-studio-bg text-sm text-studio-text focus-visible:outline focus-visible:outline-studio-focus"
+              >
+                {!activeOutputObj && <option value="" disabled>{activeOutputName}</option>}
+                {outputs.map((device) => (
+                  <option key={device.id} value={device.id} className="bg-studio-strip">
+                    {outputLabels.get(device.id) ?? getDeviceDisplayName(device, deviceAliases)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="flex flex-col gap-1 min-w-0">
+              <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-studio-muted">
+                <span>{tr(language, "Master volume", "Общая громкость")}</span>
+                <span className="mono-num font-semibold text-studio-text">
+                  {masterMuted ? t(language, "muted") : activeOutputObj ? formatPercent(masterVol) : "—"}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 min-w-0 h-9 px-2 border border-studio-border rounded bg-studio-bg">
+                <button
+                  type="button"
+                  disabled={!activeOutputObj}
+                  aria-pressed={masterMuted}
+                  aria-label={tr(language, "Mute master output", "Выключить общий звук")}
+                  title={masterMuted ? tr(language, "Unmute", "Включить звук") : tr(language, "Mute", "Выключить звук")}
+                  onClick={() => onMasterMute(!masterMuted)}
+                  className={"p-1.5 border rounded shrink-0 " + (masterMuted ? "border-studio-danger text-studio-danger bg-studio-danger/10" : "border-studio-border text-studio-text hover:border-studio-accent")}
+                >
+                  {masterMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                </button>
+                <div className="flex-1 min-w-0">
+                  <HorizontalStudioFader
+                    value={masterVol}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    muted={masterMuted}
+                    disabled={!activeOutputObj}
+                    resetValue={1}
+                    ariaLabel={tr(language, "Master output volume", "Общая громкость")}
+                    onChange={onMasterVolume}
+                  />
+                </div>
+              </div>
+            </div>
+            <label className="flex flex-col gap-1 min-w-0 text-[11px] font-medium text-studio-muted">
+              {tr(language, "Profile", "Профиль")}
+              <select
+                value={profiles.some((profile) => profile.id === activeProfileId) ? activeProfileId ?? "" : ""}
+                disabled={!profiles.length}
+                onChange={(event) => {
+                  if (event.target.value) onApplyProfile(event.target.value);
+                }}
+                className="w-full min-w-0 h-9 px-2 rounded border border-studio-border bg-studio-bg text-sm text-studio-text focus-visible:outline focus-visible:outline-studio-focus"
+              >
+                {!profiles.some((profile) => profile.id === activeProfileId) && (
+                  <option value="" disabled>{tr(language, "Choose profile", "Выбрать профиль")}</option>
+                )}
+                {profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id} className="bg-studio-strip">{profile.name}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {!compactMode && <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px]">
+            <button
+              type="button"
+              disabled={!activeInputObj}
+              aria-pressed={inputMuted}
+              aria-label={tr(language, "Mute microphone", "Выключить микрофон")}
+              title={inputTitle}
+              onClick={() => {
+                const next = !inputMuted;
+                playMicCue(next);
+                onInputMute(next);
+              }}
+              className={"inline-flex gap-1.5 items-center px-2 py-1.5 rounded border " + (inputMuted ? "border-studio-danger text-studio-danger" : "border-studio-border text-studio-muted hover:text-studio-text")}
+            >
+              {inputMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              {inputMuted ? tr(language, "Microphone off", "Микрофон выключен") : tr(language, "Microphone", "Микрофон")}
+            </button>
+            <button type="button" onClick={onOpenStudio} className="min-h-7 text-studio-muted hover:text-studio-accent underline underline-offset-2">
+              {tr(language, "More controls in Studio", "Расширенные настройки в Студии")}
+            </button>
+          </div>}
+          {(hfpWarning || activeAutoRuleExe || remotePort != null || sleepRemaining !== null || hudEnabled) && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-studio-muted">
+              {hfpWarning && <button type="button" onClick={onOpenDoctor} title={t(language, "hfpWarningTip")} className="flex items-center gap-1 text-studio-warn underline">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> {t(language, "hfpWarningBadge")}
+              </button>}
+              {activeAutoRuleExe && <span className="min-w-0 break-words">{t(language, "autoPrefix")}: {activeAutoRuleExe}</span>}
+              {remotePort != null && <button type="button" onClick={onOpenSettings} className="text-studio-accent underline">{t(language, "remoteLive")} :{remotePort}</button>}
+              {sleepRemaining !== null && <button type="button" onClick={() => onSetSleepFade(null)} className="text-studio-warn underline">{t(language, "sleepTimer")}: {formatCountdown(sleepRemaining)} · {t(language, "sleepCancel")}</button>}
+              {hudEnabled && <button type="button" onClick={onToggleHud} className="text-studio-accent underline">{tr(language, "Hide HUD", "Скрыть HUD")}</button>}
+            </div>
+          )}
+        </div>
+      ) : (
+      /* Output & Input Routing + Master Bus + Scenes Strip */
+      <div className="px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
           <div
-            title={activeOutputObj ? activeOutputObj.name : activeOutputName}
+            title={outputTitle}
             className="relative group flex items-center gap-1 bg-studio-bg border border-studio-border hover:border-studio-dim rounded px-2 py-1 min-w-[140px] max-w-[190px]"
           >
             <Speaker className="w-3.5 h-3.5 text-studio-accent shrink-0" />
@@ -430,19 +553,19 @@ export function TopMasterBar({
             <select
               value={snapshot?.default_output_id ?? ""}
               onChange={(e) => onSelectDevice(e.target.value, "render")}
-              title={activeOutputObj ? activeOutputObj.name : activeOutputName}
+              title={outputTitle}
               aria-label={tr(language, "Default output device", "Устройство вывода")}
               className="bg-transparent text-xs text-studio-text focus:outline-none w-full truncate cursor-pointer"
             >
               {outputs.length === 0 && <option value="">No outputs</option>}
               {outputs.map((dev) => (
                 <option key={dev.id} value={dev.id} className="bg-studio-strip text-studio-text">
-                  {getDeviceDisplayName(dev, deviceAliases)}
+                  {outputLabels.get(dev.id) ?? getDeviceDisplayName(dev, deviceAliases)}
                 </option>
               ))}
             </select>
-            <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-75 absolute left-0 top-full mt-1 z-40 px-2 py-1 bg-studio-active border border-studio-border rounded text-[11px] text-studio-text whitespace-nowrap">
-              {activeOutputObj ? activeOutputObj.name : activeOutputName}
+            <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-75 absolute left-0 top-full mt-1 z-40 px-2 py-1 bg-studio-active border border-studio-border rounded text-[11px] text-studio-text w-max max-w-full whitespace-normal break-words">
+              {outputTitle}
             </div>
           </div>
 
@@ -462,7 +585,7 @@ export function TopMasterBar({
           {!compactMode && (
             <div className="flex items-center gap-1 min-w-0">
               <div
-                title={activeInputObj ? activeInputObj.name : activeInputName}
+                title={inputTitle}
                 className="relative group flex items-center gap-1 bg-studio-bg border border-studio-border hover:border-studio-dim rounded px-2 py-1 min-w-[120px] max-w-[165px]"
               >
                 <Mic
@@ -476,19 +599,19 @@ export function TopMasterBar({
                 <select
                   value={snapshot?.default_input_id ?? ""}
                   onChange={(e) => onSelectDevice(e.target.value, "capture")}
-                  title={activeInputObj ? activeInputObj.name : activeInputName}
+                  title={inputTitle}
                   aria-label={tr(language, "Default input device", "Устройство ввода")}
                   className="bg-transparent text-xs text-studio-text focus:outline-none w-full truncate cursor-pointer"
                 >
                   {inputs.length === 0 && <option value="">No inputs</option>}
                   {inputs.map((dev) => (
                     <option key={dev.id} value={dev.id} className="bg-studio-strip text-studio-text">
-                      {getDeviceDisplayName(dev, deviceAliases)}
+                      {inputLabels.get(dev.id) ?? getDeviceDisplayName(dev, deviceAliases)}
                     </option>
                   ))}
                 </select>
-                <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-75 absolute left-0 top-full mt-1 z-40 px-2 py-1 bg-studio-active border border-studio-border rounded text-[11px] text-studio-text whitespace-nowrap">
-                  {activeInputObj ? activeInputObj.name : activeInputName}
+                <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-75 absolute left-0 top-full mt-1 z-40 px-2 py-1 bg-studio-active border border-studio-border rounded text-[11px] text-studio-text w-max max-w-full whitespace-normal break-words">
+                  {inputTitle}
                 </div>
               </div>
 
@@ -565,18 +688,19 @@ export function TopMasterBar({
         </div>
 
         {/* Scenes / Profiles Switcher */}
-        <div className="flex items-center gap-1 flex-wrap shrink-0">
+        <div className="flex items-center gap-1 flex-wrap min-w-0 max-w-full">
           <span className="text-[10px] uppercase tracking-wider text-studio-dim mr-0.5 hidden 2xl:inline">
             {t(language, "scenes")}
           </span>
           {profiles.map((p) => {
             const isActive = p.id === activeProfileId;
             return (
-              <div key={p.id} className="flex items-center">
+              <div key={p.id} className="flex items-center min-w-0 max-w-full">
                 <button
                   type="button"
                   onClick={() => onApplyProfile(p.id)}
-                  className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors ${
+                  title={p.name}
+                  className={`px-2.5 py-1 max-w-[12rem] min-w-0 truncate text-xs font-medium rounded border transition-colors ${
                     isActive
                       ? "bg-studio-active border-studio-accent text-studio-accent"
                       : "bg-studio-bg border-studio-border text-studio-muted hover:text-studio-text hover:border-studio-dim"
@@ -584,12 +708,14 @@ export function TopMasterBar({
                 >
                   {p.name}
                 </button>
-                {!p.is_builtin && isActive && !compactMode && (
+                {!p.is_builtin && !compactMode && (
                   <button
                     type="button"
+                    disabled={isActive}
                     onClick={() => onDeleteProfile(p.id)}
-                    title={tr(language, `Delete ${p.name}`, `Удалить ${p.name}`)}
-                    className="ml-0.5 p-1 text-studio-dim hover:text-studio-danger border border-studio-border rounded bg-studio-bg"
+                    title={isActive ? tr(language, "Switch profiles before deleting this one", "Выберите другой профиль перед удалением") : tr(language, `Delete ${p.name}`, `Удалить ${p.name}`)}
+                    aria-label={isActive ? tr(language, "Cannot delete the active profile; switch profiles first", "Активный профиль нельзя удалить; выберите другой") : tr(language, `Delete ${p.name}`, `Удалить ${p.name}`)}
+                    className="ml-0.5 p-1 text-studio-dim hover:text-studio-danger border border-studio-border rounded bg-studio-bg disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -656,6 +782,7 @@ export function TopMasterBar({
           )}
         </div>
       </div>
+      )}
     </header>
   );
 }

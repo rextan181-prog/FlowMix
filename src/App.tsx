@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { RecoveryJournalReadOnly } from "./components/recovery/RecoveryJournalReadOnly";
+import { buildReadOnlyRecoveryView } from "./components/recovery/recoveryReviewView";
+import type { RecoveryActionApi } from "./components/recovery/recoveryActionFlow";
 import type {
   AppConfig,
   AppLanguage,
-  AudioMirrorConfig,
   AudioMirrorStatus,
   AudioProfile,
   AudioSnapshot,
@@ -30,13 +32,20 @@ import type {
   RemoteServerConfig,
   RemoteStatus,
   ScheduleConfig,
-  SidetoneConfig,
   SidetoneStatus,
   ToggleDevicesConfig,
 } from "./types/audio";
 import { isApplicationTrigger, meterStore, prepareGenericDuckingConfig } from "./lib/meterStore";
+import { DuckingParameterWriter, parameterContext, parameterContextKey, type DuckingParameterPatch } from "./lib/duckingParameters";
+import { ConfigRevisionGate } from "./lib/configRevision";
+import { AudioSnapshotRevisionGate } from "./lib/audioSnapshotRevision";
+import { AudioExtraPatchWriter } from "./lib/audioExtraSettings";
+import { MomentaryDuckHoldWriter } from "./lib/momentaryDuckHold";
 import { playMicCue } from "./lib/audioCue";
+import { mergeOutputEqConfig, useOutputEq } from "./lib/outputEq";
 import { normalizeLang, t } from "./lib/i18n";
+import { mergeHideSystemReply, runServiceFilterToggle } from "./lib/serviceFilter";
+import { createMixerDataReporter } from "./lib/webviewStartup";
 import {
   commitAppearance,
   readStoredAppearance,
@@ -47,18 +56,19 @@ import {
 } from "./lib/appearance";
 import { gameStatusIsCurrent, gameStatusConfirmedActive, canDismissGame } from "./components/AutoScenesPanel";
 import { headphoneApplyReady, headphoneCompareReady, headphoneErrorText } from "./components/HeadphoneCorrectionPanel";
-import { TopMasterBar } from "./components/TopMasterBar";
-import { MixerGrid } from "./components/MixerGrid";
-import { StudioDock } from "./components/StudioDock";
+import { TopMasterBar as ClassicTopMasterBar } from "./components/TopMasterBar";
+import { TopMasterBar as FusionTopMasterBar } from "./components/FusionTopMasterBar";
+import { MixerGrid as ClassicMixerGrid } from "./components/MixerGrid";
+import { MixerGrid as FusionMixerGrid } from "./components/FusionMixerGrid";
+import { StudioDock as ClassicStudioDock } from "./components/StudioDock";
+import { StudioDock as FusionStudioDock } from "./components/FusionStudioDock";
 import { SettingsModal } from "./components/SettingsModal";
 import { CommandPaletteModal } from "./components/CommandPaletteModal";
-import {
-  EAR_GUARD_CEILING,
-  OnboardingModal,
-  isKnobBinding,
-  knobBindings,
-  type OnboardingResult,
-} from "./components/OnboardingModal";
+import { OnboardingModal } from "./components/OnboardingModal";
+import { applySoundChoices, type OnboardingResult } from "./lib/onboardingApply";
+import { commitReducedMotion } from "./lib/onboardingMotion";
+import { pauseSetup } from "./lib/onboardingPause";
+import { setMascotPreference } from "./lib/mascotPreference";
 import { OsdOverlay } from "./components/OsdOverlay";
 import { TrayFlyout } from "./components/TrayFlyout";
 import { TrayMenu } from "./components/TrayMenu";
@@ -73,8 +83,8 @@ type UndoEntry =
   | { kind: "app_volume"; appKey: string; value: number }
   | { kind: "app_mute"; appKey: string; value: boolean }
   | { kind: "app_balance"; appKey: string; value: number }
-  | { kind: "master_volume"; value: number }
-  | { kind: "master_mute"; value: boolean };
+  | { kind: "master_volume"; outputId: string; value: number }
+  | { kind: "master_mute"; outputId: string; value: boolean };
 
 /** Problem keys Audio Doctor already announced with the banner; the badge still counts them. */
 const DOCTOR_SEEN_KEY = "flowmix.doctor.seen";
@@ -126,15 +136,75 @@ export function eqStatusForOutput(
 function MainMixerApp() {
   const [snapshot, setRawSnapshot] = useState<AudioSnapshot | null>(null);
   const [config, setRawConfig] = useState<AppConfig | null>(null);
+  const latestConfigRef=useRef(config);
+  const configRevision=useRef(new ConfigRevisionGate());
+  const audioSnapshotRevision=useRef(new AudioSnapshotRevisionGate());
+  const prevMicMutedRef = useRef<boolean | null>(null);
+  const parameterWriterRef=useRef<DuckingParameterWriter|null>(null);
+  const mirrorWriterRef=useRef<AudioExtraPatchWriter<"mirror">|null>(null);
+  const sidetoneWriterRef=useRef<AudioExtraPatchWriter<"sidetone">|null>(null);
   const setConfig = useCallback((next: SetStateAction<AppConfig | null>) => {
-    // All full backend config replies/events carry the authoritative meter epoch.
-    // Reject obsolete full contexts before React can batch A→B→A into one render.
-    if (typeof next !== "function" && next &&
-        !meterStore.acceptAppMeterConfigGeneration(next.app_meter_config_generation)) return;
-    setRawConfig(next);
+    // Order full snapshots even when the ducking/meter context is unchanged.
+    // Reject obsolete revisions BEFORE the meter gate has any side effect.
+    const current=latestConfigRef.current;
+    const value=typeof next === "function" ? next(current) : next;
+    if ((typeof next !== "function" || current === null) && value &&
+        (!configRevision.current.accept(value.runtime_config_revision) ||
+         !meterStore.acceptAppMeterConfigGeneration(value.app_meter_config_generation))) return;
+    // The ref is updated synchronously: React can batch A→B→A and a delayed
+    // render must not revive the initial context or its slider draft.
+    latestConfigRef.current=value;
+    parameterWriterRef.current?.observe(value);
+    mirrorWriterRef.current?.observe(value);
+    sidetoneWriterRef.current?.observe(value);
+    setRawConfig(value);
   }, []);
+  const [reportMixerData] = useState(() => createMixerDataReporter(() => {
+    if (isTauri()) void invoke("report_main_mixer_data_ready").catch(() => undefined);
+  }));
+  const hasInitialConfig = config !== null;
+  const hasInitialSnapshot = snapshot !== null;
+  useEffect(() => {
+    reportMixerData(hasInitialConfig, hasInitialSnapshot);
+  }, [reportMixerData, hasInitialConfig, hasInitialSnapshot]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  if(!parameterWriterRef.current)parameterWriterRef.current=new DuckingParameterWriter(
+    (expected,patch)=>invoke<AppConfig>("set_ducking_parameters",{expected,patch}),
+    cfg=>setConfig(cfg),
+    error=>{
+      setErrorMsg(t(normalizeLang(latestConfigRef.current?.language),"duckSaveError")+" "+String(error));
+      // A failure may follow a concurrent config publication or rollback;
+      // reconcile through the same revision gate, never fabricate a commit.
+      void invoke<AppConfig>("get_app_config").then(setConfig).catch(()=>undefined);
+    },
+  );
+  const parameterWriter=parameterWriterRef.current;
+  if (!mirrorWriterRef.current) mirrorWriterRef.current = new AudioExtraPatchWriter("mirror",
+    (context, patch) => invoke<[AppConfig, AudioMirrorStatus]>("patch_mirror_config", { patch, expectedGeneration: context.generation, expectedProfileId: context.profileId }),
+    cfg => setConfig(cfg),
+  );
+  if (!sidetoneWriterRef.current) sidetoneWriterRef.current = new AudioExtraPatchWriter("sidetone",
+    (context, patch) => invoke<[AppConfig, SidetoneStatus]>("patch_sidetone_config", { patch, expectedGeneration: context.generation, expectedProfileId: context.profileId }),
+    cfg => setConfig(cfg),
+  );
+  const mirrorWriter = mirrorWriterRef.current;
+  const sidetoneWriter = sidetoneWriterRef.current;
+
+  useEffect(()=>{
+    const flush=()=>{void parameterWriter.flush(); void mirrorWriter.flush(); void sidetoneWriter.flush();};
+    document.addEventListener("visibilitychange",flush);
+    window.addEventListener("pagehide",flush);
+    return()=>{document.removeEventListener("visibilitychange",flush);window.removeEventListener("pagehide",flush);flush()};
+  },[parameterWriter,mirrorWriter,sidetoneWriter]);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [recoveryRaw,setRecoveryRaw]=useState<unknown>(undefined);
+  const [recoveryFreshness,setRecoveryFreshness]=useState<"ready"|"loading"|"stale">("loading");
+  const recoveryRefreshRef=useRef<(explicit?:boolean)=>void>(()=>{});
+  const [recoveryProofExpiresAt,setRecoveryProofExpiresAt]=useState(0);
+  const [recoveryOpen,setRecoveryOpen]=useState(false);
+  const [recoveryVisited,setRecoveryVisited]=useState(false);
+  const [hideSystemPending, setHideSystemPending] = useState(false);
+  const hideSystemBusy = useRef(false);
   const initErrorRef = useRef(false);
   const [outputFilter, setOutputFilter] = useState<"all" | "default">("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -146,6 +216,10 @@ function MainMixerApp() {
   // Merely opening the wizard/preview does not persist the draft.
   const appearance = resolveAppearance(storedAppearance, config?.onboarding_completed);
   const simpleMode = appearance.viewMode === "simple";
+  const fusion = appearance.design === "fusion";
+  const TopMasterBar = fusion ? FusionTopMasterBar : ClassicTopMasterBar;
+  const StudioDock = fusion ? FusionStudioDock : ClassicStudioDock;
+  const MixerGrid = fusion ? FusionMixerGrid : ClassicMixerGrid;
   const acceptAppearance = useCallback((next: StoredAppearance) => {
     latestAppearance.current = next;
     setStoredAppearance(next);
@@ -264,6 +338,7 @@ function MainMixerApp() {
   const eqPendingRef = useRef(0);
   const [eqPending, setEqPending] = useState(0);
   const configEvents = useRef(0);
+  const sessionEvents = useRef(0);
   const duckingWriteSequence = useRef(0);
   const duckingWrites = useRef(new Set<Promise<AppConfig>>());
   const duckingSourceBusy = useRef(false);
@@ -272,6 +347,9 @@ function MainMixerApp() {
     // Track every received output transition, even if React batches A→B→A events
     // into one render. Functional local updates only change volume/mute/group metadata.
     if (typeof next !== "function") {
+      // Reject stale events and delayed command replies before any target or state side effect.
+      if (next && !audioSnapshotRevision.current.accept(next.runtime_audio_revision)) return;
+      if (next && prevMicMutedRef.current === null) prevMicMutedRef.current = next.default_input_muted;
       const id = next?.default_output_id ?? null;
       eqOutput.current = advanceEqTarget(eqOutput.current, id, latestEqStatus.current?.revision ?? 0);
       const profileId = next?.active_profile_id ?? null;
@@ -291,7 +369,8 @@ function MainMixerApp() {
   const [headphoneSuggestion, setHeadphoneSuggestion] = useState<{ generation: number; model: HeadphoneModel } | null>(null);
   const [showHeadphoneBanner, setShowHeadphoneBanner] = useState(false);
   const announcedHeadphones = useRef(new Set<string>());
-  const currentSuggestion = !currentCorrection && !suggestionDismissed &&
+  const independentEq = config?.eq_scope === "per_output";
+  const currentSuggestion = !independentEq && !currentCorrection && !suggestionDismissed &&
     headphoneSuggestion?.generation === eqOutputGeneration ? headphoneSuggestion.model : null;
 
   const acceptEqStatus = useCallback((status: EqApoStatus): boolean => {
@@ -331,12 +410,28 @@ function MainMixerApp() {
     }
   }, [acceptEqStatus, beginEq, endEq]);
 
+  const outputEqEpoch = useCallback(() => configEvents.current, []);
+  const outputEqOtherBusy = useCallback(() => eqPendingRef.current > 0, []);
+  const publishOutputEqReply = useCallback((reply: AppConfig, seen: number) => {
+    if (configEvents.current === seen) setConfig((prev) => prev ? mergeOutputEqConfig(prev, reply) : reply);
+  }, [setConfig]);
+  const outputEq = useOutputEq({
+    config,
+    profileId: config?.active_profile_id ?? snapshot?.active_profile_id ?? null,
+    outputs: snapshot?.outputs ?? [],
+    getConfigEpoch: outputEqEpoch,
+    publishReply: publishOutputEqReply,
+    otherBusy: outputEqOtherBusy,
+    begin: beginEq,
+    end: endEq,
+  });
+
   useEffect(() => {
     let cancelled = false;
     const generation = eqOutputGeneration;
     setHeadphoneSuggestion(null);
     setShowHeadphoneBanner(false);
-    if (!defaultOutputId || !defaultOutputName || !config || currentCorrection || suggestionDismissed) return;
+    if (independentEq || !defaultOutputId || !defaultOutputName || !config || currentCorrection || suggestionDismissed) return;
     void invoke<HeadphoneModel | null>("autoeq_suggest", { deviceName: defaultOutputName })
       .then((model) => {
         if (cancelled || !model?.presets.length || eqOutput.current.generation !== generation) return;
@@ -348,9 +443,8 @@ function MainMixerApp() {
       })
       .catch(() => undefined); // Always-visible manual search remains available.
     return () => { cancelled = true; };
-  }, [defaultOutputId, defaultOutputName, eqOutputGeneration, Boolean(config), Boolean(currentCorrection), suggestionDismissed]);
+  }, [independentEq, defaultOutputId, defaultOutputName, eqOutputGeneration, Boolean(config), Boolean(currentCorrection), suggestionDismissed]);
   const [undoDepth, setUndoDepth] = useState(0);
-  const prevMicMutedRef = useRef<boolean | null>(null);
   const snapshotRef = useRef<AudioSnapshot | null>(null);
   const undoStackRef = useRef<UndoEntry[]>([]);
   const lastUndoBurstRef = useRef<{ sig: string; at: number } | null>(null);
@@ -382,7 +476,6 @@ function MainMixerApp() {
         invoke<AudioSnapshot>("get_audio_snapshot"),
         invoke<AppConfig>("get_app_config"),
       ]);
-      prevMicMutedRef.current = snap.default_input_muted;
       setSnapshot(snap);
       setConfig(cfg);
       if (cfg.onboarding_completed === false && !onboardingHandledThisSession.current) {
@@ -414,9 +507,7 @@ function MainMixerApp() {
       meterStore.update(e.payload);
     });
     const unlistenSessions = listen<AudioSnapshot>("audio://sessions", (e) => {
-      if (prevMicMutedRef.current === null) {
-        prevMicMutedRef.current = e.payload.default_input_muted;
-      }
+      sessionEvents.current++;
       setSnapshot(e.payload);
       // Only auto-clear the "backend not ready" startup error; real action errors stay until dismissed.
       if (initErrorRef.current) {
@@ -428,6 +519,8 @@ function MainMixerApp() {
       configEvents.current++;
       setConfig(e.payload);
     });
+    const unlistenDuckingError=listen<string>("ducking://save_error",e=>
+      setErrorMsg(t(normalizeLang(latestConfigRef.current?.language),"duckSaveError")+" "+e.payload));
     const unlistenEq = listen<EqApoStatus>("eq://status", (e) => { acceptEqStatus(e.payload); });
     let gameListenerAlive = true;
     const unlistenGame = listen<GameModeStatus>("game://status", (e) => {
@@ -452,7 +545,7 @@ function MainMixerApp() {
       setDoctorReport(e.payload);
     });
     const unlistenDoctorOpen = listen("doctor://open", () => setDoctorOpen(true));
-    const unlistenUpdate = listen<UpdateInfo>("update://available", (e) => setUpdateInfo(e.payload));
+    const unlistenUpdate = listen<UpdateInfo | null>("update://available", (e) => setUpdateInfo(e.payload));
     void invoke<DoctorReport>("run_audio_doctor")
       .then(setDoctorReport)
       .catch(() => {});
@@ -461,9 +554,7 @@ function MainMixerApp() {
         playMicCue(e.payload);
       }
       prevMicMutedRef.current = e.payload;
-      setSnapshot((prev) =>
-        prev ? { ...prev, default_input_muted: e.payload } : prev
-      );
+      // This legacy boolean event is cue-only. Full revisioned snapshots carry mic state.
     });
 
     return () => {
@@ -471,6 +562,7 @@ function MainMixerApp() {
       void unlistenMeters.then((u) => u());
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
+      void unlistenDuckingError.then(u=>u());
       void unlistenEq.then((u) => u());
       gameListenerAlive = false;
       routeRequest.current++;
@@ -518,35 +610,45 @@ function MainMixerApp() {
     } finally { endRouteMutation(); }
   };
 
-  const applyMasterVolumeDirect = (volume: number) => {
-    setSnapshot((prev) => (prev ? { ...prev, master_volume: volume } : prev));
-    void invoke("set_master_volume", { volume });
+  // Master UI adjustments and their undo belong to the endpoint the user
+  // actually saw. Resolve the exact ID even if the default changes before IPC.
+  const applyMasterVolumeDirect = (volume: number, outputId: string) => {
+    setSnapshot((prev) => (prev?.default_output_id === outputId ? { ...prev, master_volume: volume } : prev));
+    void invoke("set_device_volume", { deviceId: outputId, flow: "render", volume }).catch(error => {
+      setErrorMsg(String(error));
+      void invoke<AudioSnapshot>("get_audio_snapshot").then(setSnapshot).catch(() => undefined);
+    });
   };
 
   const handleMasterVolume = (volume: number) => {
-    if (snapshotRef.current) {
-      recordUndo("master_vol", {
-        kind: "master_volume",
-        value: snapshotRef.current.master_volume,
-      });
-    }
-    applyMasterVolumeDirect(volume);
+    const outputId = snapshot?.default_output_id;
+    if (!snapshot || !outputId) return;
+    recordUndo(`master_vol:${outputId}`, {
+      kind: "master_volume",
+      outputId,
+      value: snapshot.master_volume,
+    });
+    applyMasterVolumeDirect(volume, outputId);
   };
 
-  const applyMasterMuteDirect = (muted: boolean) => {
-    setSnapshot((prev) => (prev ? { ...prev, master_muted: muted } : prev));
-    void invoke("set_master_mute", { muted });
+  const applyMasterMuteDirect = (muted: boolean, outputId: string) => {
+    setSnapshot((prev) => (prev?.default_output_id === outputId ? { ...prev, master_muted: muted } : prev));
+    void invoke<AudioSnapshot>("set_device_mute", { deviceId: outputId, flow: "render", muted })
+      .then(setSnapshot).catch(error => {
+        setErrorMsg(String(error));
+        void invoke<AudioSnapshot>("get_audio_snapshot").then(setSnapshot).catch(() => undefined);
+      });
   };
 
   const handleMasterMute = (muted: boolean) => {
-    if (snapshotRef.current) {
-      recordUndo(
-        `master_mute:${Date.now()}`,
-        { kind: "master_mute", value: snapshotRef.current.master_muted },
-        false
-      );
-    }
-    applyMasterMuteDirect(muted);
+    const outputId = snapshot?.default_output_id;
+    if (!snapshot || !outputId) return;
+    recordUndo(
+      `master_mute:${outputId}:${Date.now()}`,
+      { kind: "master_mute", outputId, value: snapshot.master_muted },
+      false
+    );
+    applyMasterMuteDirect(muted, outputId);
   };
 
   const handleToggleOutputPair = async () => {
@@ -703,17 +805,25 @@ function MainMixerApp() {
         applyAppBalanceDirect(item.appKey, item.value);
         break;
       case "master_volume":
-        applyMasterVolumeDirect(item.value);
+      case "master_mute": {
+        // The latest accepted capture may be newer than the rendered state.
+        // Never undo a master level/mute on another or unknown output.
+        if (eqOutput.current.id !== item.outputId) {
+          setNoticeMsg(normalizeLang(latestConfigRef.current?.language) === "ru"
+            ? "Выход изменился — отмена настройки громкости пропущена."
+            : "Output changed. Master audio undo was skipped.");
+          break;
+        }
+        if (item.kind === "master_volume") applyMasterVolumeDirect(item.value, item.outputId);
+        else applyMasterMuteDirect(item.value, item.outputId);
         break;
-      case "master_mute":
-        applyMasterMuteDirect(item.value);
-        break;
+      }
     }
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const blockingDialog = wizardOpen || settingsOpen || doctorOpen || share !== null;
       const anyDialog = blockingDialog || paletteOpen || help !== null;
       if (e.key === "F1") {
@@ -770,6 +880,7 @@ function MainMixerApp() {
   }, [readEqStatus, beginEq, endEq]);
 
   useEffect(() => {
+    if (independentEq) return;
     let cancelled = false;
     let timer: number | undefined;
     const requestedGeneration = eqOutputGeneration;
@@ -782,16 +893,17 @@ function MainMixerApp() {
     };
     void probe(0);
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [defaultOutputId, eqOutputGeneration, readEqStatus]);
+  }, [independentEq, defaultOutputId, eqOutputGeneration, readEqStatus]);
 
   useEffect(() => {
+    if (independentEq) return;
     const needsSetup = !currentEqStatus?.installed || !currentEqStatus?.writable ||
       currentEqStatus.active_device_apo_enabled !== true || Boolean(currentEqStatus.error);
     if (!needsSetup) return;
     const onFocus = () => { void readEqStatus(false).catch(() => undefined); };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [currentEqStatus?.installed, currentEqStatus?.writable,
+  }, [independentEq, currentEqStatus?.installed, currentEqStatus?.writable,
       currentEqStatus?.active_device_apo_enabled, currentEqStatus?.error, readEqStatus]);
 
   const handleSessionMute = (sessionId: string, muted: boolean) => {
@@ -857,11 +969,19 @@ function MainMixerApp() {
   };
 
   const handleToggleHideSystem = async (hide: boolean) => {
-    const [snap, cfg] = await invoke<[AudioSnapshot, AppConfig]>("set_hide_system_apps", {
-      hide,
-    });
-    setSnapshot(snap);
-    setConfig(cfg);
+    const seenConfigEvents = configEvents.current;
+    const seenSessionEvents = sessionEvents.current;
+    await runServiceFilterToggle(hide, hideSystemBusy,
+      (next) => invoke<[AudioSnapshot, AppConfig]>("set_hide_system_apps", { hide: next }),
+      setHideSystemPending,
+      ([snap, cfg]) => {
+        if (snap.runtime_audio_revision != null || sessionEvents.current === seenSessionEvents) setSnapshot(snap);
+        setConfig((prev) => mergeHideSystemReply(prev, cfg, seenConfigEvents, configEvents.current));
+      },
+      (error) => setErrorMsg((normalizeLang(config?.language) === "ru"
+        ? "Не удалось применить фильтр служб"
+        : "Could not apply the service filter") + ": " + String(error)),
+    );
   };
 
   const handleHideApp = async (appKey: string, appName: string) => {
@@ -936,40 +1056,35 @@ function MainMixerApp() {
     return status;
   };
 
+  // Confirm only the latest local request for a field. Full backend snapshots
+  // must pass the shared publication-revision gate, even if a newer direct
+  // numeric ducking ACK arrived without an intervening config event.
+  const settingsWrites = useRef<Record<string, number>>({});
+  const beginSettingsWrite = (key: string) => {
+    const seq = (settingsWrites.current[key] ?? 0) + 1;
+    settingsWrites.current[key] = seq;
+    return seq;
+  };
+  const commitSettingsWrite = (key: keyof AppConfig, reply: AppConfig, seq: number) => {
+    if (settingsWrites.current[key] !== seq) return;
+    setConfig(reply);
+  };
   const handleSetCheckUpdates = async (enabled: boolean) => {
-    setConfig((prev) => (prev ? { ...prev, check_updates: enabled } : prev));
+    const seen = beginSettingsWrite("check_updates");
     const cfg = await invoke<AppConfig>("set_check_updates", { enabled });
-    setConfig(cfg);
+    commitSettingsWrite("check_updates", cfg, seen);
   };
 
   const handleSaveAutoRestore = async (enabled: boolean) => {
-    setConfig((prev) => (prev ? { ...prev, auto_restore_output: enabled } : prev));
+    const seen = beginSettingsWrite("auto_restore_output");
     const cfg = await invoke<AppConfig>("set_auto_restore_output", { enabled });
-    setConfig(cfg);
-  };
-
-  const handleSaveMirrorConfig = async (mirror: AudioMirrorConfig) => {
-    setConfig((prev) => (prev ? { ...prev, mirror } : prev));
-    const [cfg, status] = await invoke<[AppConfig, AudioMirrorStatus]>("set_mirror_config", {
-      mirror,
-    });
-    setConfig(cfg);
-    return status;
-  };
-
-  const handleSaveSidetoneConfig = async (sidetone: SidetoneConfig) => {
-    setConfig((prev) => (prev ? { ...prev, sidetone } : prev));
-    const [cfg, status] = await invoke<[AppConfig, SidetoneStatus]>("set_sidetone_config", {
-      sidetone,
-    });
-    setConfig(cfg);
-    return status;
+    commitSettingsWrite("auto_restore_output", cfg, seen);
   };
 
   const handleSaveHudConfig = async (hud: HudConfig) => {
-    setConfig((prev) => (prev ? { ...prev, hud } : prev));
+    const seen = beginSettingsWrite("hud");
     const cfg = await invoke<AppConfig>("set_hud_config", { hud });
-    setConfig(cfg);
+    commitSettingsWrite("hud", cfg, seen);
   };
 
   const handleToggleHud = async () => {
@@ -1067,96 +1182,64 @@ function MainMixerApp() {
     setConfig(cfg);
   };
 
-  const handleManualHoldDuck = (hold: boolean) => {
-    void invoke("set_manual_duck_hold", { hold });
-  };
+  const manualHoldWriter=useRef<MomentaryDuckHoldWriter|null>(null);
+  if (!manualHoldWriter.current) manualHoldWriter.current=new MomentaryDuckHoldWriter(hold=>invoke("set_manual_duck_hold",{hold}));
+  const handleManualHoldDuck = useCallback((hold: boolean) => {
+    manualHoldWriter.current?.set(hold);
+  }, []);
+  useEffect(()=>()=>manualHoldWriter.current?.set(false),[]);
 
-  const handleScheduleSave = async (schedule: ScheduleConfig) => {
-    setConfig((prev) => (prev ? { ...prev, schedule } : prev));
+  const handleScheduleSave = (schedule: ScheduleConfig) => runSceneMutation(async () => {
+    const generation = configEvents.current;
     const cfg = await invoke<AppConfig>("set_schedule_config", { schedule });
-    setConfig(cfg);
+    if (configEvents.current === generation) {
+      setConfig((prev) => prev ? { ...prev, schedule: cfg.schedule } : cfg);
+    }
+  });
+
+  const finishFirstRun = async () => {
+    if (latestConfigRef.current?.onboarding_completed === false) {
+      const cfg = await invoke<AppConfig>("complete_onboarding", { completed: true });
+      if (cfg.onboarding_completed !== true) throw Error(normalizeLang(cfg.language) === "ru"
+        ? "Завершение настройки не подтверждено." : "Setup completion was not confirmed.");
+      setConfig(cfg);
+    }
+    onboardingHandledThisSession.current = true;
+    pauseSetup(null);
+    setWizardOpen(false);
   };
 
   const handleSkipOnboarding = async () => {
-    // A delayed initial load (including StrictMode's second request) must not
-    // reopen the wizard after a deliberate Skip or Start.
-    onboardingHandledThisSession.current = true;
-    // Skip does not apply the wizard's appearance draft (or its audio choices).
-    // Only pin the fresh-install default if no layout was ever saved; otherwise
-    // preserve both existing preferences. Without this, the next launch would
-    // see onboarding_completed=true and incorrectly resolve unset layout to Studio.
+    // Skip pins only the fresh-install fallback. An unset layout otherwise
+    // resolves to Studio after completing onboarding, and would surprise a new user.
     if (config?.onboarding_completed === false && latestAppearance.current.viewMode === null) {
       const result = commitAppearanceChoice(resolveAppearance(latestAppearance.current, false));
       if (!result.persisted) setNoticeMsg(t(normalizeLang(config.language), "appearanceSaveFailed"));
     }
-    setWizardOpen(false);
-    if (config?.onboarding_completed !== false) return;
-    try {
-      const cfg = await invoke<AppConfig>("complete_onboarding", { completed: true });
-      setConfig(cfg);
-    } catch (error) {
-      setErrorMsg(String(error));
-    }
+    await finishFirstRun();
   };
 
   const handleCompleteOnboarding = async (result: OnboardingResult) => {
-    onboardingHandledThisSession.current = true;
-    setWizardOpen(false);
-    const base = config;
-    const errors: string[] = [];
-    // Only Start commits the appearance draft, independently of audio onboarding.
-    const committed = commitAppearanceChoice(result.appearance);
-    if (!committed.persisted) errors.push(t(normalizeLang(base?.language), "appearanceSaveFailed"));
-    // Each choice is applied on its own: one failure must not drop the rest.
-    const attempt = async (step: () => Promise<unknown>) => {
-      try {
-        await step();
-      } catch (err) {
-        errors.push(String(err));
+    const base = latestConfigRef.current;
+    if (!base) return;
+    const touched = result.ducking || result.toggleDevices || result.earGuard ||
+      result.knobHotkeys !== null || result.defaults.length > 0;
+    if (touched) {
+      if (result.ducking) {
+        await parameterWriter.flush();
+        await Promise.allSettled([...duckingWrites.current]);
       }
-    };
-
-    if (result.toggleDevices) {
-      const devices = result.toggleDevices;
-      await attempt(() => invoke<AppConfig>("set_toggle_devices", { devices }));
+      const fresh = await invoke<AppConfig>("get_app_config");
+      setConfig(fresh);
+      await applySoundChoices(result, latestConfigRef.current ?? fresh, invoke, setConfig, setSnapshot);
     }
-    await attempt(() => invoke<AppConfig>("set_ducking_config", { config: result.ducking }));
-
-    if (result.earGuard.enabled) {
-      const ceiling = base?.safe_new_app_ceiling ?? EAR_GUARD_CEILING;
-      await attempt(() => invoke<AppConfig>("set_safe_new_app_ceiling", { ceiling }));
-      const current = base?.peak_guard;
-      const appKeys = Array.from(new Set([...(current?.app_keys ?? []), ...result.earGuard.appKeys]));
-      await attempt(() =>
-        invoke("set_peak_guard_config", {
-          peakGuard: { enabled: true, ceiling: current?.ceiling ?? 0.82, app_keys: appKeys },
-        })
-      );
-    } else if (base?.safe_new_app_ceiling != null) {
-      await attempt(() => invoke<AppConfig>("set_safe_new_app_ceiling", { ceiling: null }));
+    const savedAppearance = result.appearance === null || commitAppearanceChoice(result.appearance).persisted;
+    const savedMotion = result.reducedMotion === null || commitReducedMotion(result.reducedMotion);
+    const savedMascot = result.mascot === null || setMascotPreference(result.mascot);
+    if (!(savedAppearance && savedMotion && savedMascot)) {
+      throw Error(t(normalizeLang(base.language), "appearanceSaveFailed"));
     }
-
-    const existingHotkeys = base?.hotkeys ?? [];
-    const hasKnob = existingHotkeys.some(isKnobBinding);
-    if (result.knobHotkeys && !hasKnob) {
-      const taken = (vk: number, modifiers: number) =>
-        existingHotkeys.some((b) => b.vk === vk && b.modifiers === modifiers);
-      const additions = knobBindings().filter((b) => !taken(b.vk, b.modifiers));
-      if (additions.length > 0) {
-        const bindings = [...existingHotkeys, ...additions];
-        await attempt(() => invoke<AppConfig>("set_hotkeys", { bindings }));
-      }
-    } else if (!result.knobHotkeys && hasKnob) {
-      const bindings = existingHotkeys.filter((b) => !isKnobBinding(b));
-      await attempt(() => invoke<AppConfig>("set_hotkeys", { bindings }));
-    }
-
-    await attempt(async () => {
-      const cfg = await invoke<AppConfig>("complete_onboarding", { completed: true });
-      setConfig(cfg);
-    });
-    await attempt(async () => setSnapshot(await invoke<AudioSnapshot>("get_audio_snapshot")));
-    if (errors.length > 0) setErrorMsg(errors.join("; "));
+    await finishFirstRun();
   };
 
   const handleApplyProfile = async (profileId: string) => {
@@ -1183,51 +1266,50 @@ function MainMixerApp() {
   };
 
   const handleDeleteProfile = async (profileId: string) => {
-    const cfg = await invoke<AppConfig>("delete_profile", { profileId });
-    setConfig(cfg);
+    try {
+      const cfg = await invoke<AppConfig>("delete_profile", { profileId });
+      setConfig(cfg);
+    } catch (error) {
+      setErrorMsg(String(error));
+    }
+  };
+
+  const handleDuckingParameters = (patch:DuckingParameterPatch, contextKey?:string) => {
+    const current=latestConfigRef.current;
+    if(current&&!duckingSourceBusy.current&&contextKey===parameterContextKey(current))parameterWriter.edit(current,patch);
   };
 
   const handleDuckingChange = async (next: DuckingConfig) => {
     if (!config || duckingSourceBusy.current) return;
-    const previous = config.ducking;
-    const sourceChanged = next.trigger_app_key !== previous.trigger_app_key;
-    // Generic writers never grant measurement permission; only the dedicated checkbox command does.
-    const requested = prepareGenericDuckingConfig(previous, next);
-    const guardedWrite = sourceChanged || requested.isolated_app_meter !== (previous.isolated_app_meter === true) ||
-      (requested.enabled !== previous.enabled && isApplicationTrigger(requested.trigger_app_key));
-    const sequence = ++duckingWriteSequence.current;
-    if (guardedWrite) {
-      // Do not display a newly granted consent/source until the backend confirms it.
-      // Let earlier slider writes finish first so their old configs cannot revive a source.
-      duckingSourceBusy.current = true;
-      setDuckingSourcePending(true);
-      meterStore.invalidateAppMeter();
-      await Promise.allSettled([...duckingWrites.current]);
-    }
-    const generation = configEvents.current;
-    if (!guardedWrite) setConfig((prev) => prev ? { ...prev, ducking: requested } : prev);
-    let operation: Promise<AppConfig> | null = null;
+    const expected=parameterContextKey(config);
+    const sequence=++duckingWriteSequence.current;
+    duckingSourceBusy.current=true;
+    setDuckingSourcePending(true);
+    meterStore.invalidateAppMeter();
+    let operation: Promise<AppConfig>|null=null;
     try {
-      operation = invoke<AppConfig>("set_ducking_config", { config: requested });
+      // All nonnumeric edits wait for the newest numeric draft, not just
+      // source/consent changes. Rebase only the nonnumeric fields.
+      await parameterWriter.flush();
+      await Promise.allSettled([...duckingWrites.current]);
+      const fresh=await invoke<AppConfig>("get_app_config");
+      if(parameterContextKey(fresh)!==expected)throw Error("Ducking context changed; reselect and try again");
+      const requested=prepareGenericDuckingConfig(fresh.ducking,{
+        ...fresh.ducking,enabled:next.enabled,trigger_app_key:next.trigger_app_key,
+        isolated_app_meter:next.isolated_app_meter,duck_mode:next.duck_mode,
+        target_app_keys:next.target_app_keys,whitelist_app_keys:next.whitelist_app_keys,
+      });
+      operation=invoke<AppConfig>("set_ducking_config",{config:requested,expected:parameterContext(fresh)});
       duckingWrites.current.add(operation);
-      const cfg = await operation;
-      if (sequence === duckingWriteSequence.current && configEvents.current === generation &&
-          meterStore.acceptAppMeterConfigGeneration(cfg.app_meter_config_generation)) {
-        setConfig((prev) => prev ? { ...prev, ducking: cfg.ducking,
-          app_meter_config_generation: cfg.app_meter_config_generation } : cfg);
-      }
-    } catch (error) {
-      if (!guardedWrite && sequence === duckingWriteSequence.current && configEvents.current === generation) {
-        setConfig((prev) => prev ? { ...prev, ducking: previous } : prev);
-      }
-      setErrorMsg(t(normalizeLang(config.language), "duckSaveError") + " " + String(error));
+      const cfg=await operation;
+      if(sequence===duckingWriteSequence.current) setConfig(cfg);
+    } catch(error) {
+      setErrorMsg(t(normalizeLang(config.language),"duckSaveError")+" "+String(error));
+      void invoke<AppConfig>("get_app_config").then(setConfig).catch(()=>undefined);
     } finally {
-      if (operation) duckingWrites.current.delete(operation);
-      if (guardedWrite) {
-        meterStore.invalidateAppMeter();
-        duckingSourceBusy.current = false;
-        setDuckingSourcePending(false);
-      }
+      if(operation)duckingWrites.current.delete(operation);
+      meterStore.invalidateAppMeter();
+      duckingSourceBusy.current=false;setDuckingSourcePending(false);
     }
   };
 
@@ -1243,16 +1325,13 @@ function MainMixerApp() {
     setDuckingSourcePending(true);
     meterStore.invalidateAppMeter();
     try {
+      await parameterWriter.flush();
       await Promise.allSettled([...duckingWrites.current]);
-      const generation = configEvents.current;
       const cfg = await invoke<AppConfig>("set_isolated_app_meter", { expectedAppKey, expectedConfigGeneration, enabled });
-      if (sequence === duckingWriteSequence.current && configEvents.current === generation &&
-          meterStore.acceptAppMeterConfigGeneration(cfg.app_meter_config_generation)) {
-        setConfig((prev) => prev ? { ...prev, ducking: cfg.ducking,
-          app_meter_config_generation: cfg.app_meter_config_generation } : cfg);
-      }
+      if (sequence === duckingWriteSequence.current) setConfig(cfg);
     } catch (error) {
       setErrorMsg(t(normalizeLang(config.language), "duckSaveError") + " " + String(error));
+      void invoke<AppConfig>("get_app_config").then(setConfig).catch(()=>undefined);
     } finally {
       meterStore.invalidateAppMeter();
       duckingSourceBusy.current = false;
@@ -1262,12 +1341,12 @@ function MainMixerApp() {
 
   const handleHotkeysSave = async (bindings: HotkeyBinding[]) => {
     const cfg = await invoke<AppConfig>("set_hotkeys", { bindings });
-    setConfig(cfg);
+    setConfig((prev) => prev ? { ...prev, hotkeys: cfg.hotkeys } : cfg);
   };
 
   const handleToggleDevicesSave = async (devices: ToggleDevicesConfig) => {
     const cfg = await invoke<AppConfig>("set_toggle_devices", { devices });
-    setConfig(cfg);
+    setConfig((prev) => prev ? { ...prev, toggle_devices: cfg.toggle_devices } : cfg);
   };
 
   const handleAutoScenesSave = (autoScenes: AutoSceneConfig) => runSceneMutation(async () => {
@@ -1373,6 +1452,35 @@ function MainMixerApp() {
   };
 
   const language = normalizeLang(config?.language);
+  useEffect(() => { document.documentElement.lang = language; }, [language]);
+  useEffect(() => {
+    if (!isTauri()) return;
+    let live=true;
+    let sequence=0;
+    const refresh=(explicit=false)=>{
+      const request=++sequence;
+      const started=performance.now();
+      setRecoveryFreshness("loading");setRecoveryProofExpiresAt(0);
+      void invoke<unknown>(explicit?"refresh_recovery_review":"get_recovery_review").then(raw=>{
+        if(live&&request===sequence){setRecoveryRaw(raw);setRecoveryProofExpiresAt(explicit?started+8000:0);setRecoveryFreshness("ready");}
+      }).catch(()=>{
+        if(live&&request===sequence){setRecoveryFreshness("stale");}
+      });
+    };
+    recoveryRefreshRef.current=refresh;
+    const invalidate=()=>refresh(false);
+    const unlisten=listen("recovery://changed",invalidate);
+    void unlisten.then(invalidate).catch(invalidate);
+    window.addEventListener("focus",invalidate);
+    return()=>{
+      live=false;
+      window.removeEventListener("focus",invalidate);
+      recoveryRefreshRef.current=()=>{};
+      void unlisten.then(remove=>remove()).catch(()=>{});
+    };
+  },[]);
+  // A successful null reply explicitly means the native recovery feature is disabled.
+  const recoveryView=isTauri()&&recoveryRaw!==null?buildReadOnlyRecoveryView(recoveryRaw,language,recoveryFreshness):null;
   const deviceAliases = config?.device_aliases ?? {};
   const doctorProblemFindings = (doctorReport?.findings ?? []).filter((f) => f.severity === "problem");
   const doctorBannerFinding = doctorProblemFindings.find((f) => !doctorSeen.includes(f.key)) ?? null;
@@ -1408,7 +1516,7 @@ function MainMixerApp() {
         ? gameStatus?.process?.exe_name ?? null : null);
 
   return (
-    <div className="h-screen w-screen bg-studio-bg text-studio-text flex flex-col overflow-x-hidden overflow-y-auto">
+    <div data-design={appearance.design} className={(fusion ? "fusion-app " : "") + "h-screen w-screen bg-studio-bg text-studio-text flex flex-col overflow-x-hidden overflow-y-auto"} data-view={simpleMode ? "simple" : "studio"} lang={language}>
       <TopMasterBar
         language={language}
         deviceAliases={deviceAliases}
@@ -1419,6 +1527,8 @@ function MainMixerApp() {
         remotePort={config?.remote?.enabled ? (config.remote.port || 7420) : null}
         hudEnabled={Boolean(config?.hud?.enabled)}
         compactMode={compactMode}
+        simpleMode={simpleMode}
+        onOpenStudio={toggleSimpleMode}
         canUndo={undoDepth > 0}
         onUndo={handleUndo}
         onSelectDevice={handleSelectDevice}
@@ -1440,7 +1550,7 @@ function MainMixerApp() {
         onOpenHelp={() => setHelp({ article: null })}
       />
 
-      {updateInfo && <UpdateBanner language={language} info={updateInfo} onDismiss={() => setUpdateInfo(null)} />}
+      {updateInfo && <UpdateBanner key={updateInfo.version} language={language} info={updateInfo} onDismiss={() => setUpdateInfo(null)} />}
 
       {doctorBannerFinding && !doctorOpen && (
         <div className="shrink-0 bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
@@ -1481,8 +1591,18 @@ function MainMixerApp() {
         </div>
       )}
 
+      {recoveryView&&(recoveryView.warning||recoveryVisited) && (
+        <details className="shrink-0 border-b border-studio-warn bg-studio-warn/10 px-3 py-1 text-[11px] text-studio-warn" onToggle={e=>{const open=e.currentTarget.open;setRecoveryOpen(open);if(open)setRecoveryVisited(true);}}>
+          <summary className="cursor-pointer" role="status">{language==="ru"?"Проверка восстановления звука":"Audio recovery review"}</summary>
+          <div className="max-h-60 overflow-auto py-2">
+            <p className="mb-2">{language==="ru"?"Если приложение осталось тихим или без звука, проверьте его в микшере Windows и вручную измените именно нужный регулятор. Старые значения могут быть неактуальны; не применяйте их вслепую. Для точных записей сначала обновите журнал и проверьте конкретную сессию.":"If an application remains quiet or muted, check it in Windows Mixer and manually adjust only the intended control. Historic hints may be stale; do not apply them blindly. For exact records, refresh the journal and review the specific session first."}</p>
+            <RecoveryJournalReadOnly raw={recoveryRaw} lang={language} freshness={recoveryFreshness} onRefresh={()=>recoveryRefreshRef.current(true)} actions={recoveryActions} proofExpiresAt={recoveryProofExpiresAt} active={recoveryOpen}/>
+          </div>
+        </details>
+      )}
+
       {noticeMsg && (
-        <div className="shrink-0 bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
+        <div role="status" className="shrink-0 bg-studio-warn/15 border-b border-studio-warn px-3 py-1 text-[11px] text-studio-warn flex items-center justify-between gap-3">
           <span className="min-w-0 break-words">{noticeMsg}</span>
           <button type="button" onClick={() => setNoticeMsg(null)} className="underline shrink-0">
             {language === "ru" ? "Скрыть" : "Dismiss"}
@@ -1491,7 +1611,7 @@ function MainMixerApp() {
       )}
 
       {errorMsg && (
-        <div className="shrink-0 bg-studio-danger/15 border-b border-studio-danger px-3 py-1 text-[11px] mono-num text-studio-danger flex items-center justify-between gap-3">
+        <div role="alert" className="shrink-0 bg-studio-danger/15 border-b border-studio-danger px-3 py-1 text-[11px] mono-num text-studio-danger flex items-center justify-between gap-3">
           <span className="min-w-0 break-words">{errorMsg}</span>
           <button type="button" onClick={() => setErrorMsg(null)} className="underline shrink-0">
             {language === "ru" ? "Скрыть" : "Dismiss"}
@@ -1499,7 +1619,9 @@ function MainMixerApp() {
         </div>
       )}
 
+      <div className={fusion ? "fusion-workspace" : "contents"}>
       <MixerGrid
+        profileId={snapshot?.active_profile_id ?? null}
         language={language}
         deviceAliases={deviceAliases}
         groups={snapshot?.groups ?? []}
@@ -1512,6 +1634,7 @@ function MainMixerApp() {
         simpleMode={simpleMode === true}
         showBuses={showBuses}
         hideSystemApps={config?.hide_system_apps ?? true}
+        hideSystemPending={hideSystemPending}
         hiddenApps={config?.hidden_apps ?? []}
         duckingTargetKeys={config?.ducking?.target_app_keys ?? []}
         duckingTriggerKey={config?.ducking?.trigger_app_key ?? "__mic__"}
@@ -1572,6 +1695,9 @@ function MainMixerApp() {
           groups={snapshot?.groups ?? []}
           profiles={config.profiles}
           activeProfileId={config.active_profile_id ?? snapshot?.active_profile_id ?? null}
+          eqConfig={config}
+          outputEq={outputEq}
+          eqAnyPending={eqPending > 0}
           eqApoEnabled={Boolean(config.eq_apo_enabled)}
           eqApoStatus={currentEqStatus}
           eqMutationPending={eqPending > 0 || !currentEqStatus}
@@ -1585,6 +1711,9 @@ function MainMixerApp() {
           compactMode={compactMode}
           simpleMode={simpleMode === true}
           onDuckingChange={handleDuckingChange}
+          onDuckingParameters={handleDuckingParameters}
+          duckingParameterWriter={parameterWriter}
+          duckingParameterContextKey={parameterContextKey(config)}
           onSetIsolatedAppMeter={handleSetIsolatedAppMeter}
           onHoldDuckSave={handleHoldDuckSave}
           onManualHoldDuck={handleManualHoldDuck}
@@ -1604,6 +1733,8 @@ function MainMixerApp() {
           onHelp={(tab) => setHelp({ article: DOCK_TAB_ARTICLE[tab] })}
         />
       )}
+
+      </div>
 
       <AudioDoctorPanel
         open={doctorOpen}
@@ -1645,6 +1776,11 @@ function MainMixerApp() {
         deviceAliases={deviceAliases}
         peakGuard={config?.peak_guard ?? { enabled: true, ceiling: 0.82, app_keys: [] }}
         remoteConfig={config?.remote ?? { enabled: false, port: 7420, pin: "" }}
+        mirrorGeneration={config?.mirror_config_generation ?? null}
+        sidetoneGeneration={config?.sidetone_config_generation ?? null}
+        mirrorWriter={mirrorWriter}
+        sidetoneWriter={sidetoneWriter}
+        extraProfileId={config?.active_profile_id ?? null}
         mirrorConfig={config?.mirror ?? { enabled: false, source_device_id: null, target_device_id: null, gain: 1.0 }}
         sidetoneConfig={
           config?.sidetone ?? {
@@ -1664,6 +1800,12 @@ function MainMixerApp() {
             click_through: false,
           }
         }
+        independentEq={independentEq}
+        onOpenOutputEq={() => {
+          setSettingsOpen(false);
+          if (compactMode) void handleToggleCompact();
+          setDockFocus((prev) => ({ tab: "eq", seq: (prev?.seq ?? 0) + 1 }));
+        }}
         eqApoEnabled={Boolean(config?.eq_apo_enabled)}
         eqApoStatus={currentEqStatus}
         eqMutationPending={eqPending > 0 || !currentEqStatus}
@@ -1682,8 +1824,6 @@ function MainMixerApp() {
         onSaveAutoRestore={handleSaveAutoRestore}
         onSavePeakGuard={handleSavePeakGuard}
         onSaveRemoteConfig={handleSaveRemoteConfig}
-        onSaveMirrorConfig={handleSaveMirrorConfig}
-        onSaveSidetoneConfig={handleSaveSidetoneConfig}
         onSaveHudConfig={handleSaveHudConfig}
         onSetEqApoEnabled={handleSetEqApoEnabled}
         onSetProfileEqPreset={handleSetProfileEqPreset}
@@ -1697,7 +1837,6 @@ function MainMixerApp() {
         }}
         checkUpdates={config?.check_updates ?? true}
         onSetCheckUpdates={handleSetCheckUpdates}
-        onUpdateFound={setUpdateInfo}
       />
 
       <CommandPaletteModal
@@ -1732,24 +1871,36 @@ function MainMixerApp() {
           firstRun={config.onboarding_completed === false}
           language={language}
           appearance={appearance}
-          deviceAliases={deviceAliases}
-          outputs={snapshot?.outputs ?? []}
-          groups={snapshot?.groups ?? []}
-          toggleDevices={config.toggle_devices}
-          ducking={config.ducking}
-          earGuardActive={config.safe_new_app_ceiling != null}
-          knobActive={config.hotkeys.some(isKnobBinding)}
-          onLanguageChange={(lang) =>
-            void handleSavePreferences(lang, config.start_minimized ?? false, config.device_aliases ?? {})
-          }
-          onSkip={() => void handleSkipOnboarding()}
-          onCancel={() => setWizardOpen(false)}
-          onComplete={(result) => void handleCompleteOnboarding(result)}
+          config={config}
+          snapshot={snapshot}
+          onLanguageChange={async (lang) => {
+            // The preference command also accepts aliases/startup. Preserve both
+            // and do not show an unconfirmed language after a failed write.
+            const current = latestConfigRef.current ?? config;
+            const next = await invoke<AppConfig>("set_preferences", {
+              language: lang, startMinimized: current.start_minimized ?? false,
+              deviceAliases: current.device_aliases ?? {},
+            });
+            setConfig(next);
+            if (next.language !== lang) throw Error(lang === "ru"
+              ? "Не удалось сохранить язык." : "Could not save the language.");
+          }}
+          onSkip={handleSkipOnboarding}
+          onCancel={() => {
+            onboardingHandledThisSession.current = true;
+            setWizardOpen(false);
+          }}
+          onComplete={handleCompleteOnboarding}
         />
       )}
     </div>
   );
 }
+
+const recoveryActions:RecoveryActionApi={
+  prepare:args=>invoke<unknown>("prepare_recovery_review",args),
+  confirm:args=>invoke<unknown>("confirm_recovery_review",args),
+};
 
 export default function App() {
   const mode = new URLSearchParams(window.location.search).get("window");

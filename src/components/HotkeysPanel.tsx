@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { AlertTriangle, Check, Plus, Trash2, Eye } from "lucide-react";
 import type {
   AppChannelGroup,
@@ -10,9 +12,26 @@ import type {
   ToggleDevicesConfig,
 } from "../types/audio";
 import { captureKeyboardEvent } from "../lib/hotkeys";
-import { getDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, t, tr } from "../lib/i18n";
+
+export const REGISTRATION_PENDING = "Registration pending";
+
+/** Ignore transient status/label text when matching actual registered bindings. */
+export function hotkeyRegistrationSignature(bindings: HotkeyBinding[]): string {
+  return JSON.stringify(bindings.map(({id, modifiers, vk, enabled, action}) => ({
+    id, modifiers, vk, enabled, action,
+  })));
+}
+
+/** The status may refer to a superseded config. Do not mark the current row
+ * active from missing, stale or not-yet-confirmed readback. */
+export function matchingRegistrationErrors(bindings: HotkeyBinding[], signature: string): Map<string, string | null> | null {
+  if (hotkeyRegistrationSignature(bindings) !== signature) return null;
+  return new Map(bindings.map((b) => [b.id, b.registration_error === undefined ? REGISTRATION_PENDING : b.registration_error]));
+}
 
 interface HotkeysPanelProps {
+  active?: boolean;
   language: AppLanguage;
   deviceAliases: Record<string, string>;
   bindings: HotkeyBinding[];
@@ -20,12 +39,13 @@ interface HotkeysPanelProps {
   outputs: AudioDevice[];
   groups: AppChannelGroup[];
   profiles: AudioProfile[];
-  onSaveBindings: (next: HotkeyBinding[]) => void;
-  onSaveToggleDevices: (next: ToggleDevicesConfig) => void;
+  onSaveBindings: (next: HotkeyBinding[]) => Promise<void>;
+  onSaveToggleDevices: (next: ToggleDevicesConfig) => Promise<void>;
   onTestOsd: () => void;
 }
 
 export function HotkeysPanel({
+  active = true,
   language,
   deviceAliases,
   bindings,
@@ -38,10 +58,73 @@ export function HotkeysPanel({
   onTestOsd,
 }: HotkeysPanelProps) {
   const [recordingId, setRecordingId] = useState<string | null>(null);
+  const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
+  const registrationSignature = hotkeyRegistrationSignature(bindings);
+  const [registrationReadback, setRegistrationReadback] = useState<{
+    signature: string;
+    errors: Map<string, string | null>;
+  } | null>(null);
+
+  // The worker is asynchronous. Status is read back only while this panel is
+  // mounted and visible, with finite retries for late acknowledgement.
+  useEffect(() => {
+    if (!active) { setRecordingId(null); return; }
+    let disposed = false;
+    let request = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => { if (timer !== null) clearTimeout(timer); timer = null; };
+    const refresh = async (remaining: number) => {
+      clearTimer();
+      const seq = ++request;
+      if (disposed || document.hidden) return;
+      try {
+        const readback = await invoke<HotkeyBinding[]>("get_hotkey_registration");
+        if (disposed || seq !== request) return;
+        const errors = matchingRegistrationErrors(readback, registrationSignature);
+        if (errors) {
+          setRegistrationReadback({ signature: registrationSignature, errors });
+          if (![...errors.values()].includes(REGISTRATION_PENDING)) return;
+        }
+      } catch {
+        // Keep pending when status cannot be verified.
+      }
+      if (!disposed && seq === request && remaining > 0) timer = setTimeout(() => void refresh(remaining - 1), 250);
+    };
+    const onChanged = () => {
+      setRegistrationReadback(null);
+      void refresh(5);
+    };
+    const unlisten = listen("hotkeys://registered", () => { if (!disposed) onChanged(); });
+    void unlisten.catch(() => undefined);
+    document.addEventListener("visibilitychange", onChanged);
+    onChanged();
+    return () => {
+      disposed = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onChanged);
+      void unlisten.then((fn) => fn()).catch(() => undefined);
+    };
+  }, [active, registrationSignature]);
+  const saveBusy = useRef(false);
+  const [savePending, setSavePending] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const saveChanges = useCallback(async (action: () => Promise<void>) => {
+    if (saveBusy.current) return false;
+    saveBusy.current = true;
+    setSavePending(true);
+    setSaveError(null);
+    try { await action(); return true; }
+    catch (error) { setSaveError(String(error)); return false; }
+    finally { saveBusy.current = false; setSavePending(false); }
+  }, []);
+  const saveBindings = useCallback((next: HotkeyBinding[]) =>
+    saveChanges(() => onSaveBindings(next)), [saveChanges, onSaveBindings]);
+  const saveToggle = (next: ToggleDevicesConfig) => saveChanges(() => onSaveToggleDevices(next));
 
   useEffect(() => {
-    if (!recordingId) return;
+    if (!active || !recordingId || !bindings.some((b) => b.id === recordingId)) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || document.querySelector('[aria-modal="true"]') || saveBusy.current) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.code === "Escape") {
@@ -62,13 +145,13 @@ export function HotkeysPanel({
           : b
       );
       setRecordingId(null);
-      onSaveBindings(next);
+      void saveBindings(next);
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingId, bindings, onSaveBindings]);
+  }, [active, recordingId, bindings, saveBindings]);
 
-  const addBinding = (partial?: Partial<HotkeyBinding>) => {
+  const addBinding = async (partial?: Partial<HotkeyBinding>) => {
     const id = `hk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const next: HotkeyBinding = {
       id,
@@ -78,8 +161,8 @@ export function HotkeysPanel({
       action: partial?.action ?? { type: "active_window_mute" },
       enabled: partial?.vk ? true : false,
     };
-    onSaveBindings([...bindings, next]);
-    if (!partial?.vk) {
+    const saved = await saveBindings([...bindings, next]);
+    if (saved && !partial?.vk) {
       setRecordingId(id);
     }
   };
@@ -111,15 +194,15 @@ export function HotkeysPanel({
         break;
     }
 
-    onSaveBindings(bindings.map((b) => (b.id === id ? { ...b, action } : b)));
+    void saveBindings(bindings.map((b) => (b.id === id ? { ...b, action } : b)));
   };
 
   const updateBinding = (id: string, patch: Partial<HotkeyBinding>) => {
-    onSaveBindings(bindings.map((b) => (b.id === id ? { ...b, ...patch } : b)));
+    void saveBindings(bindings.map((b) => (b.id === id ? { ...b, ...patch } : b)));
   };
 
   const removeBinding = (id: string) => {
-    onSaveBindings(bindings.filter((b) => b.id !== id));
+    void saveBindings(bindings.filter((b) => b.id !== id));
   };
 
   const knownApps = new Map<string, string>();
@@ -136,17 +219,19 @@ export function HotkeysPanel({
   }
 
   return (
-    <div className="flex flex-col gap-2.5 text-xs">
+    <div className="fp-hotkeys flex flex-col gap-2.5 text-xs" aria-busy={savePending}>
+      {saveError && <p role="alert" className="text-[11px] text-studio-warn break-words">{saveError}</p>}
       {/* Top Row: Toggle Output Pair + Quick Presets + Add */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-studio-bg border border-studio-border rounded px-2.5 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="fp-hotkeys-toolbar flex flex-wrap items-center justify-between gap-2 bg-studio-bg border border-studio-border rounded px-2.5 py-2">
+        <div className="fp-output-pair flex flex-wrap items-center gap-2">
           <span className="text-[10px] uppercase tracking-wider text-studio-muted">
             {t(language, "hkPairLabel")}
           </span>
           <select
+            disabled={savePending}
             value={toggleDevices.device_a_id ?? ""}
             onChange={(e) =>
-              onSaveToggleDevices({
+              void saveToggle({
                 ...toggleDevices,
                 device_a_id: e.target.value || null,
               })
@@ -156,15 +241,16 @@ export function HotkeysPanel({
             <option value="">{t(language, "hkDevA")}</option>
             {outputs.map((d) => (
               <option key={d.id} value={d.id}>
-                {getDeviceDisplayName(d, deviceAliases)}
+                {outputLabels.get(d.id)}
               </option>
             ))}
           </select>
           <span className="mono-num text-studio-dim">↔</span>
           <select
+            disabled={savePending}
             value={toggleDevices.device_b_id ?? ""}
             onChange={(e) =>
-              onSaveToggleDevices({
+              void saveToggle({
                 ...toggleDevices,
                 device_b_id: e.target.value || null,
               })
@@ -174,7 +260,7 @@ export function HotkeysPanel({
             <option value="">{t(language, "hkDevB")}</option>
             {outputs.map((d) => (
               <option key={d.id} value={d.id}>
-                {getDeviceDisplayName(d, deviceAliases)}
+                {outputLabels.get(d.id)}
               </option>
             ))}
           </select>
@@ -182,6 +268,7 @@ export function HotkeysPanel({
 
         <div className="flex flex-wrap items-center gap-1.5">
           <button
+            disabled={savePending}
             type="button"
             onClick={onTestOsd}
             className="flex items-center gap-1 px-2 py-1 bg-studio-strip border border-studio-border rounded text-[11px] text-studio-muted hover:text-studio-text hover:border-studio-accent"
@@ -190,6 +277,7 @@ export function HotkeysPanel({
             <span>{t(language, "hkPreviewOsd")}</span>
           </button>
           <button
+            disabled={savePending}
             type="button"
             onClick={() =>
               addBinding({
@@ -204,6 +292,7 @@ export function HotkeysPanel({
             + Alt+M Active Mute
           </button>
           <button
+            disabled={savePending}
             type="button"
             onClick={() =>
               addBinding({
@@ -218,6 +307,7 @@ export function HotkeysPanel({
             + Alt+Shift+M Mic Mute
           </button>
           <button
+            disabled={savePending}
             type="button"
             onClick={() => addBinding()}
             className="flex items-center gap-1 px-2.5 py-1 bg-studio-accent text-on-accent font-semibold rounded text-[11px]"
@@ -229,7 +319,7 @@ export function HotkeysPanel({
       </div>
 
       {/* Bindings Table */}
-      <div className="bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
+      <div className="fp-bindings fp-shortcuts bg-studio-bg border border-studio-border rounded overflow-x-auto max-h-36 overflow-y-auto">
         {bindings.length === 0 ? (
           <div className="px-3 py-4 text-center text-studio-dim text-[11px]">
             {t(language, "hkNoBindings")}
@@ -249,18 +339,24 @@ export function HotkeysPanel({
             <tbody>
               {bindings.map((b) => {
                 const isRec = recordingId === b.id;
+                const registrationError = registrationReadback?.signature === registrationSignature &&
+                  registrationReadback.errors.has(b.id)
+                    ? registrationReadback.errors.get(b.id)
+                    : REGISTRATION_PENDING;
                 return (
                   <tr key={b.id} className="border-b border-studio-border/60 last:border-b-0">
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColOn")} className="py-1.5 px-2.5">
                       <input
+                        disabled={savePending}
                         type="checkbox"
                         checked={b.enabled}
                         onChange={(e) => updateBinding(b.id, { enabled: e.target.checked })}
                         className="accent-studio-accent cursor-pointer"
                       />
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColShortcut")} className="py-1.5 px-2.5">
                       <button
+                        disabled={savePending}
                         type="button"
                         onClick={() => setRecordingId(isRec ? null : b.id)}
                         className={`w-full text-left px-2 py-1 rounded border mono-num text-[11px] transition-colors ${
@@ -272,8 +368,9 @@ export function HotkeysPanel({
                         {isRec ? t(language, "hkPressCombo") : b.shortcut_label}
                       </button>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColAction")} className="py-1.5 px-2.5">
                       <select
+                        disabled={savePending}
                         value={b.action.type}
                         onChange={(e) =>
                           updateActionType(b.id, e.target.value as HotkeyAction["type"])
@@ -290,9 +387,10 @@ export function HotkeysPanel({
                         <option value="apply_profile">{t(language, "hkActProfile")}</option>
                       </select>
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColTarget")} className="py-1.5 px-2.5">
                       {b.action.type === "mute_app" && (
                         <select
+                          disabled={savePending}
                           value={b.action.app_key}
                           onChange={(e) => {
                             const key = e.target.value;
@@ -316,6 +414,7 @@ export function HotkeysPanel({
                       )}
                       {b.action.type === "active_window_volume_delta" && (
                         <select
+                          disabled={savePending}
                           value={b.action.delta}
                           onChange={(e) =>
                             updateBinding(b.id, {
@@ -335,6 +434,7 @@ export function HotkeysPanel({
                       )}
                       {b.action.type === "apply_profile" && (
                         <select
+                          disabled={savePending}
                           value={b.action.profile_id}
                           onChange={(e) =>
                             updateBinding(b.id, {
@@ -362,14 +462,18 @@ export function HotkeysPanel({
                         </span>
                       )}
                     </td>
-                    <td className="py-1.5 px-2.5">
+                    <td data-col={t(language, "hkColStatus")} className="py-1.5 px-2.5">
                       {!b.enabled || b.vk === 0 ? (
                         <span className="text-[10px] mono-num text-studio-dim">
                           {t(language, "hkStatusDisabled")}
                         </span>
-                      ) : b.registration_error ? (
+                      ) : registrationError === REGISTRATION_PENDING ? (
+                        <span className="text-[10px] mono-num text-studio-dim">
+                          {tr(language, "PENDING", "\u041e\u0416\u0418\u0414\u0410\u041d\u0418\u0415")}
+                        </span>
+                      ) : registrationError ? (
                         <span
-                          title={b.registration_error}
+                          title={registrationError}
                           className="inline-flex items-center gap-1 text-[10px] mono-num text-studio-danger"
                         >
                           <AlertTriangle className="w-3 h-3" />
@@ -384,6 +488,7 @@ export function HotkeysPanel({
                     </td>
                     <td className="py-1.5 px-2.5 text-right">
                       <button
+                        disabled={savePending}
                         type="button"
                         onClick={() => removeBinding(b.id)}
                         className="p-1 text-studio-dim hover:text-studio-danger"

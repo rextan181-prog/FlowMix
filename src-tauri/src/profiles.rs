@@ -15,8 +15,8 @@ pub struct ProfileStore {
     pub config: AppConfig,
     /// One-shot, user-facing message about config recovery (shown as a banner by the UI).
     pub notice: Option<String>,
-    /// Set when `config.json` exists but could not be read: saving is disabled for this session
-    /// so the user's file is never overwritten with defaults.
+    /// Set when config.json could not be read or safely recovered: saving is disabled
+    /// for this session to preserve the original and the last usable backup.
     persist_disabled: bool,
 }
 
@@ -114,8 +114,74 @@ fn preserve_config_copy(path: &Path, move_file: bool) -> Option<PathBuf> {
     }
 }
 
+/// A profile name may be reused, but a new profile must not inherit another
+/// profile's automation. Include disabled bindings and unresolved recovery
+/// references: both can become active again without creating a new rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileReference { Recovery, Game, Executable, Schedule, Hotkey, Midi }
+
+impl ProfileReference {
+    fn find(cfg: &AppConfig, id: &str) -> Option<Self> {
+        if cfg.temporary_profile_recovery.as_ref().is_some_and(|r|
+            r.owned_profile_id == id || r.previous_profile_id == id
+        ) { return Some(Self::Recovery); }
+        if cfg.auto_scenes.game_mode.profile_id.as_deref() == Some(id) { return Some(Self::Game); }
+        if cfg.auto_scenes.rules.iter().any(|r| r.profile_id == id) { return Some(Self::Executable); }
+        if cfg.schedule.rules.iter().any(|r| r.profile_id == id) { return Some(Self::Schedule); }
+        if cfg.hotkeys.iter().any(|k| matches!(&k.action, HotkeyAction::ApplyProfile { profile_id } if profile_id == id)) {
+            return Some(Self::Hotkey);
+        }
+        if cfg.midi.bindings.iter().any(|m| matches!(&m.action, MidiAction::ApplyProfile { profile_id } if profile_id == id)) {
+            return Some(Self::Midi);
+        }
+        None
+    }
+
+    fn deletion_message(self, language: &str) -> String {
+        if self == Self::Recovery {
+            return if language == "ru" {
+                "Профиль нужен для восстановления временной сцены. Завершите её или вручную выберите постоянный профиль, затем повторите удаление."
+            } else {
+                "This profile is needed to restore a temporary scene. End the scene or manually select a permanent profile, then retry deletion."
+            }.to_owned();
+        }
+        let (en, ru) = match self {
+            Self::Game => ("Game mode", "Игровой режим"),
+            Self::Executable => ("Auto-scenes", "Авто-сцены"),
+            Self::Schedule => ("Scene schedule", "Расписание сцен"),
+            Self::Hotkey => ("Hotkeys", "Горячие клавиши"),
+            Self::Midi => ("MIDI", "MIDI"),
+            Self::Recovery => unreachable!(),
+        };
+        if language == "ru" {
+            format!("Профиль используется в разделе «{ru}». Сначала уберите привязку или выберите другой профиль в этом разделе.")
+        } else {
+            format!("This profile is used in {en}. Remove its assignment or choose a different profile there before deleting it.")
+        }
+    }
+}
+
+/// Also reserve orphaned references from older installs/backups. Creating a
+/// new scene or importing a shared one must not silently reactivate them.
+fn available_profile_id(cfg: &AppConfig, base: &str) -> String {
+    let mut id = base.to_owned();
+    let mut suffix = 2usize;
+    while cfg.profiles.iter().any(|p| p.id == id) || ProfileReference::find(cfg, &id).is_some() {
+        id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    id
+}
+
 impl ProfileStore {
     pub fn load_or_default(app_data_dir: PathBuf) -> Self {
+        Self::load_or_default_with_preserve(app_data_dir, preserve_config_copy)
+    }
+
+    fn load_or_default_with_preserve(
+        app_data_dir: PathBuf,
+        preserve: impl Fn(&Path, bool) -> Option<PathBuf>,
+    ) -> Self {
         let path = app_data_dir.join("config.json");
         let bak_path = path.with_extension("json.bak");
 
@@ -142,7 +208,7 @@ impl ProfileStore {
                 Ok((config, dropped)) => {
                     let mut notice = None;
                     if dropped > 0 {
-                        let copy = preserve_config_copy(&path, false);
+                        let copy = preserve(&path, false);
                         tracing::warn!("config: skipped {dropped} malformed entries");
                         notice = Some(format!(
                             "Some settings in config.json were invalid and were skipped ({dropped}). Original file saved as {}",
@@ -159,31 +225,45 @@ impl ProfileStore {
                 }
                 Err(err) => {
                     tracing::error!("config: {} is corrupted: {err}", path.display());
-                    let copy = preserve_config_copy(&path, true);
-                    let copy_label = copy
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "(copy failed)".to_string());
-                    let (config, notice) = match try_backup("config.json was corrupted") {
-                        Some(cfg) => (
-                            cfg,
-                            format!(
-                                "config.json was damaged and has been restored from the last backup. Damaged file saved as {copy_label}"
-                            ),
-                        ),
-                        None => (
-                            AppConfig::default(),
-                            format!(
-                                "config.json was damaged and no backup was usable, so default settings were loaded. Damaged file saved as {copy_label}"
-                            ),
-                        ),
+                    let copy = preserve(&path, true);
+                    let (config, recovered_from) = match try_backup("config.json was corrupted") {
+                        Some(cfg) => (cfg, "the last backup"),
+                        None => (AppConfig::default(), "defaults (no usable backup)"),
                     };
-                    let store = Self {
+                    // Do not run save() if the corrupted primary is still in place:
+                    // save() rotates an existing primary into .bak before committing.
+                    // Otherwise even a readable, valid backup could be overwritten
+                    // by the unreadable/corrupt primary on a later successful write.
+                    let Some(copy) = copy else {
+                        return Self {
+                            path,
+                            config,
+                            notice: Some(format!(
+                                "config.json was damaged and could not be preserved. Settings from {recovered_from} are used only for this session; changes will NOT be saved, so the existing files remain untouched. Restart FlowMix after ensuring the configuration can be safely moved."
+                            )),
+                            persist_disabled: true,
+                        };
+                    };
+                    let mut store = Self {
                         path,
                         config,
-                        notice: Some(notice),
+                        notice: Some(format!(
+                            "config.json was damaged; settings restored from {recovered_from}. Damaged file saved as {}",
+                            copy.display()
+                        )),
                         persist_disabled: false,
                     };
-                    let _ = store.save();
+                    // The damaged primary was moved aside, so no corrupt source
+                    // can replace the good backup during save(). If a new
+                    // primary cannot be written, keep recovery read-only.
+                    if let Err(err) = store.save() {
+                        tracing::error!("config: failed to persist recovered settings: {err}");
+                        store.notice = Some(format!(
+                            "config.json was damaged; preserved as {}. Settings from {recovered_from} could not be saved ({err}); changes will NOT be saved this session. Restart FlowMix to retry.",
+                            copy.display()
+                        ));
+                        store.persist_disabled = true;
+                    }
                     store
                 }
             },
@@ -236,7 +316,7 @@ impl ProfileStore {
 
     pub fn save(&self) -> Result<(), String> {
         if self.persist_disabled {
-            return Err("Settings are not saved this session because config.json could not be read".to_string());
+            return Err("Settings are not saved this session because config.json could not be read or safely recovered".to_string());
         }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)
@@ -278,16 +358,8 @@ impl ProfileStore {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let mut id = slug.trim_matches('-').to_string();
-        if id.is_empty() {
-            id = "custom".to_string();
-        }
-        let base_id = id.clone();
-        let mut suffix = 2usize;
-        while self.config.profiles.iter().any(|p| p.id == id) {
-            id = format!("{base_id}-{suffix}");
-            suffix += 1;
-        }
+        let base = slug.trim_matches('-');
+        let id = available_profile_id(&self.config, if base.is_empty() { "custom" } else { base });
 
         let profile = AudioProfile {
             id: id.clone(),
@@ -316,6 +388,7 @@ impl ProfileStore {
             eq_apo_preset: None,
             eq_bands: Vec::new(),
             eq_auto_preamp: true,
+            output_eq: Default::default(),
         };
 
         let previous_active = self.config.active_profile_id.replace(id);
@@ -375,28 +448,31 @@ impl ProfileStore {
         Ok(updated)
     }
 
-    pub fn delete_profile(&mut self, profile_id: &str) -> Result<(), String> {
+    pub fn delete_profile(&mut self, profile_id: &str, live_profile_id: Option<&str>) -> Result<(), String> {
         let Some(pos) = self.config.profiles.iter().position(|p| p.id == profile_id) else {
             return Err("Profile not found".to_string());
         };
         if self.config.profiles[pos].is_builtin {
             return Err("Built-in profiles cannot be deleted".to_string());
         }
-        let previous_active = self.config.active_profile_id.clone();
-        let previous_scenes = self.config.auto_scenes.clone();
+        // A trash click must not silently switch profiles or relabel the
+        // live audio state. Protect both identities in case an earlier
+        // profile operation could not fully synchronize them.
+        if self.config.active_profile_id.as_deref() == Some(profile_id)
+            || live_profile_id == Some(profile_id)
+        {
+            return Err(if self.config.language == "ru" {
+                "Сначала переключитесь на другой профиль, затем удалите этот."
+            } else {
+                "Switch to another profile before deleting this one."
+            }.to_owned());
+        }
+        if let Some(reference) = ProfileReference::find(&self.config, profile_id) {
+            return Err(reference.deletion_message(&self.config.language));
+        }
         let removed = self.config.profiles.remove(pos);
-        if self.config.auto_scenes.game_mode.profile_id.as_deref() == Some(profile_id) {
-            self.config.auto_scenes.game_mode.enabled = false;
-            self.config.auto_scenes.game_mode.profile_id = None;
-        }
-        if self.config.active_profile_id.as_deref() == Some(profile_id) {
-            self.config.active_profile_id = self.config.profiles.first().map(|p| p.id.clone());
-            self.config.auto_scenes.active_rule_id = None;
-        }
         if let Err(e) = self.save() {
             self.config.profiles.insert(pos, removed);
-            self.config.active_profile_id = previous_active;
-            self.config.auto_scenes = previous_scenes;
             return Err(e);
         }
         Ok(())
@@ -425,13 +501,21 @@ impl ProfileStore {
     }
 
     pub fn set_hotkeys(&mut self, hotkeys: Vec<HotkeyBinding>) -> Result<(), String> {
-        self.config.hotkeys = hotkeys;
-        self.save()
+        let previous = std::mem::replace(&mut self.config.hotkeys, hotkeys);
+        if let Err(err) = self.save() {
+            self.config.hotkeys = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn set_toggle_devices(&mut self, devices: ToggleDevicesConfig) -> Result<(), String> {
-        self.config.toggle_devices = devices;
-        self.save()
+        let previous = std::mem::replace(&mut self.config.toggle_devices, devices);
+        if let Err(err) = self.save() {
+            self.config.toggle_devices = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn set_auto_scenes(&mut self, mut auto_scenes: AutoSceneConfig) -> Result<(), String> {
@@ -441,6 +525,12 @@ impl ProfileStore {
             .is_some_and(|id| self.config.profiles.iter().any(|p| &p.id == id))
         {
             return Err("Choose an existing game profile first".into());
+        }
+        // Keep legacy dangling rules editable/removable, but reject creating or
+        // retargeting a rule to a profile that was deleted while the editor was open.
+        if auto_scenes.rules.iter().any(|rule| !self.config.profiles.iter().any(|p| p.id == rule.profile_id)
+            && !self.config.auto_scenes.rules.iter().any(|old| old.id == rule.id && old.profile_id == rule.profile_id)) {
+            return Err("Choose an existing scene profile first".into());
         }
         normalize_game_exclusions(&mut auto_scenes);
         let previous = std::mem::replace(&mut self.config.auto_scenes, auto_scenes);
@@ -494,8 +584,13 @@ impl ProfileStore {
     }
 
     pub fn set_hide_system_apps(&mut self, hide: bool) -> Result<(), String> {
+        let previous = self.config.hide_system_apps;
         self.config.hide_system_apps = hide;
-        self.save()
+        if let Err(error) = self.save() {
+            self.config.hide_system_apps = previous;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn set_hidden_apps(&mut self, hidden: Vec<HiddenAppConfig>) -> Result<(), String> {
@@ -571,8 +666,10 @@ impl ProfileStore {
     }
 
     pub fn set_mirror(&mut self, mirror: AudioMirrorConfig) -> Result<(), String> {
-        self.config.mirror = mirror;
-        self.save()
+        if self.config.mirror==mirror { return Ok(()); }
+        let previous=std::mem::replace(&mut self.config.mirror,mirror);
+        if let Err(e)=self.save() { self.config.mirror=previous; return Err(e); }
+        Ok(())
     }
 
     pub fn set_hold_duck(&mut self, hold_duck: HoldDuckShortcut) -> Result<(), String> {
@@ -581,8 +678,16 @@ impl ProfileStore {
     }
 
     pub fn set_schedule(&mut self, schedule: ScheduleConfig) -> Result<(), String> {
-        self.config.schedule = schedule;
-        self.save()
+        if schedule.rules.iter().any(|rule| !self.config.profiles.iter().any(|p| p.id == rule.profile_id)
+            && !self.config.schedule.rules.iter().any(|old| old.id == rule.id && old.profile_id == rule.profile_id)) {
+            return Err("Choose an existing schedule profile first".into());
+        }
+        let previous = std::mem::replace(&mut self.config.schedule, schedule);
+        if let Err(err) = self.save() {
+            self.config.schedule = previous;
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn set_onboarding_completed(&mut self, completed: bool) -> Result<(), String> {
@@ -591,8 +696,10 @@ impl ProfileStore {
     }
 
     pub fn set_sidetone(&mut self, sidetone: SidetoneConfig) -> Result<(), String> {
-        self.config.sidetone = sidetone;
-        self.save()
+        if self.config.sidetone==sidetone { return Ok(()); }
+        let previous=std::mem::replace(&mut self.config.sidetone,sidetone);
+        if let Err(e)=self.save() { self.config.sidetone=previous; return Err(e); }
+        Ok(())
     }
 
     pub fn set_check_updates(&mut self, enabled: bool) -> Result<(), String> {
@@ -691,6 +798,7 @@ impl ProfileStore {
             eq_apo_preset: None,
             eq_bands: p.eq_bands,
             eq_auto_preamp: p.eq_auto_preamp,
+            output_eq: Default::default(),
         };
         serde_json::to_string_pretty(&portable)
             .map_err(|e| format!("Failed to serialize scene: {e}"))
@@ -709,6 +817,7 @@ impl ProfileStore {
         parsed.output_device_id = None;
         parsed.fallback_output_device_id = None;
         parsed.app_output_routes.clear();
+        parsed.output_eq.clear();
         parsed.input_device_id = None;
         parsed.eq_apo_preset = None;
         parsed.master_volume = parsed.master_volume.clamp(0.0, 1.0);
@@ -729,19 +838,8 @@ impl ProfileStore {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let base_id = slug.trim_matches('-').to_string();
-        let base_id = if base_id.is_empty() {
-            "imported".to_string()
-        } else {
-            base_id
-        };
-        let mut id = base_id.clone();
-        let mut n = 2usize;
-        while self.config.profiles.iter().any(|p| p.id == id) {
-            id = format!("{base_id}-{n}");
-            n += 1;
-        }
-        parsed.id = id;
+        let base = slug.trim_matches('-');
+        parsed.id = available_profile_id(&self.config, if base.is_empty() { "imported" } else { base });
         parsed.name = trimmed;
         parsed.is_builtin = false;
         parsed.app_settings = portable_app_settings(parsed.app_settings);
@@ -772,7 +870,10 @@ impl ProfileStore {
             .map_err(|e| format!("Failed to export FlowMix config: {e}"))
     }
 
-    pub fn import_json(&mut self, raw_json: &str) -> Result<(), String> {
+    /// Prepare a full settings restore without changing the live config or disk.
+    /// The caller can validate and apply the resulting candidate transactionally.
+    /// Use the same parser and local-only consent/recovery rules as direct import.
+    pub(crate) fn prepare_import_json(&self, raw_json: &str) -> Result<AppConfig, String> {
         let (mut parsed, dropped) =
             parse_config(raw_json).map_err(|e| format!("Invalid FlowMix config JSON: {e}"))?;
         // Never import a recovery marker from a backup. A local unresolved
@@ -784,6 +885,14 @@ impl ProfileStore {
         if dropped > 0 {
             tracing::warn!("config import: skipped {dropped} malformed entries");
         }
+        Ok(parsed)
+    }
+
+    // Disk-only helper for hermetic store tests. Production imports must
+    // use the EQ-aware transaction around prepare_import_json.
+    #[cfg(test)]
+    pub fn import_json(&mut self, raw_json: &str) -> Result<(), String> {
+        let parsed = self.prepare_import_json(raw_json)?;
         let previous = std::mem::replace(&mut self.config, parsed);
         if let Err(err) = self.save() {
             self.config = previous;
@@ -943,6 +1052,7 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             eq_apo_preset: None,
             eq_bands: Vec::new(),
             eq_auto_preamp: true,
+            output_eq: Default::default(),
         },
         AudioProfile {
             id: "focus".to_string(),
@@ -959,6 +1069,7 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             eq_apo_preset: None,
             eq_bands: Vec::new(),
             eq_auto_preamp: true,
+            output_eq: Default::default(),
         },
         AudioProfile {
             id: "media".to_string(),
@@ -975,6 +1086,7 @@ pub fn default_profiles() -> Vec<AudioProfile> {
             eq_apo_preset: None,
             eq_bands: Vec::new(),
             eq_auto_preamp: true,
+            output_eq: Default::default(),
         },
     ]
 }
@@ -1050,20 +1162,9 @@ mod tests {
         assert_eq!(language_for_tags(&[]), "en");
     }
 
-    #[test]
-    fn profile_store_roundtrip_and_creation() {
-        let tmp = std::env::temp_dir().join(format!(
-            "flowmix-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut store = ProfileStore::load_or_default(tmp.clone());
-        assert_eq!(store.config.profiles.len(), 3);
-        assert_eq!(store.config.profiles[0].name, "Gaming");
-
-        let snap = AudioSnapshot {
+    fn profile_test_snapshot() -> AudioSnapshot {
+        AudioSnapshot {
+            runtime_audio_revision: None,
             outputs: Vec::new(),
             inputs: Vec::new(),
             default_output_id: Some("out-1".to_string()),
@@ -1077,7 +1178,166 @@ mod tests {
             per_app_routing_supported: true,
             com_apartment: "MTA".to_string(),
             sleep_fade_remaining_sec: None,
-        };
+        }
+    }
+
+    fn lifecycle_test_store(dir: &Path) -> ProfileStore {
+        // Construct the store directly: these tests never touch live audio,
+        // registry settings, user data or first-run environment detection.
+        ProfileStore { path: dir.join("config.json"), config: AppConfig::default(),
+            notice: None, persist_disabled: false }
+    }
+
+    fn add_profile_reference(cfg: &mut AppConfig, target: &str, kind: &str) {
+        use crate::models::{AutoSceneRule, MidiBinding, MidiKind, ScheduleRule, TemporaryProfileRecovery};
+        match kind {
+            "game" => cfg.auto_scenes.game_mode.profile_id = Some(target.into()),
+            "exe" => cfg.auto_scenes.rules.push(AutoSceneRule {
+                id: "exe-test".into(), exe_name: "test.exe".into(), profile_id: target.into(), enabled: false,
+            }),
+            "time" => cfg.schedule.rules.push(ScheduleRule {
+                id: "time-test".into(), time_hhmm: "12:00".into(), profile_id: target.into(), enabled: true,
+            }),
+            "key" => cfg.hotkeys.push(HotkeyBinding {
+                id: "key-test".into(), modifiers: 2, vk: 65, shortcut_label: "Ctrl+A".into(),
+                action: HotkeyAction::ApplyProfile { profile_id: target.into() }, enabled: false, registration_error: None,
+            }),
+            "midi" => cfg.midi.bindings.push(MidiBinding {
+                id: "midi-test".into(), device_name: None, channel: 0, kind: MidiKind::Cc, number: 1,
+                action: MidiAction::ApplyProfile { profile_id: target.into() }, enabled: true,
+            }),
+            "previous" | "owned" => cfg.temporary_profile_recovery = Some(TemporaryProfileRecovery {
+                previous_profile_id: if kind == "previous" { target } else { "focus" }.into(),
+                owned_profile_id: if kind == "owned" { target } else { "gaming" }.into(),
+            }),
+            _ => panic!("unknown test fixture"),
+        }
+    }
+
+    #[test]
+    fn profile_lifecycle_refuses_each_reference_without_changing_config_or_disk() {
+        let dir = temp_dir("linked-delete");
+        for (kind, section) in [("game", "Game mode"), ("exe", "Auto-scenes"), ("time", "Scene schedule"),
+            ("key", "Hotkeys"), ("midi", "MIDI"), ("previous", "temporary scene"), ("owned", "temporary scene")] {
+            let mut store = lifecycle_test_store(&dir);
+            let custom = store.create_profile_from_snapshot("Work".into(), &profile_test_snapshot()).unwrap();
+            store.config.active_profile_id = Some("gaming".into());
+            add_profile_reference(&mut store.config, &custom.id, kind);
+            store.save().unwrap();
+            let before = serde_json::to_value(&store.config).unwrap();
+            let file = fs::read(&store.path).unwrap();
+            assert!(store.delete_profile(&custom.id, Some("gaming")).unwrap_err().contains(section), "{kind}");
+            assert_eq!(serde_json::to_value(&store.config).unwrap(), before, "{kind}");
+            assert_eq!(fs::read(&store.path).unwrap(), file, "{kind}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_lifecycle_delete_recreate_is_atomic_and_keeps_unrelated_bindings() {
+        let dir = temp_dir("delete-recreate");
+        let mut store = lifecycle_test_store(&dir);
+        let snap = profile_test_snapshot();
+        let custom = store.create_profile_from_snapshot("Work".into(), &snap).unwrap();
+        store.config.active_profile_id = Some("gaming".into());
+        for kind in ["game", "exe", "time", "key", "midi"] {
+            add_profile_reference(&mut store.config, "focus", kind);
+        }
+        // Revoke stays revoked; rollback must not reconstruct an old grant.
+        store.config.ducking.isolated_app_meter = false;
+        store.save().unwrap();
+        let before = serde_json::to_value(&store.config).unwrap();
+        let file = fs::read(&store.path).unwrap();
+        store.persist_disabled = true;
+        assert!(store.delete_profile(&custom.id, Some("gaming")).is_err());
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        assert_eq!(fs::read(&store.path).unwrap(), file);
+        store.persist_disabled = false;
+        store.delete_profile(&custom.id, Some("gaming")).unwrap();
+        let new_profile = store.create_profile_from_snapshot("Work".into(), &snap).unwrap();
+        assert_eq!(new_profile.id, custom.id, "unreferenced names can be reused");
+        let after = serde_json::to_value(&store.config).unwrap();
+        for field in ["auto_scenes", "schedule", "midi", "hotkeys", "ducking"] {
+            assert_eq!(before[field], after[field], "{field}");
+        }
+        assert!(ProfileReference::find(&store.config, &new_profile.id).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_lifecycle_active_deletion_requires_switch_in_both_store_and_engine() {
+        let dir = temp_dir("active-delete");
+        let mut store = lifecycle_test_store(&dir);
+        let snap = profile_test_snapshot();
+        let custom = store.create_profile_from_snapshot("Work".into(), &snap).unwrap();
+
+        // Exercise both identities independently and an acknowledged
+        // selection of the same profile. No engine/device is opened.
+        for (stored, live) in [(custom.id.as_str(), Some(custom.id.as_str())),
+            (custom.id.as_str(), Some("gaming")), ("gaming", Some(custom.id.as_str())),
+            (custom.id.as_str(), None)] {
+            store.config.active_profile_id = Some(stored.into());
+            store.save().unwrap();
+            let before = serde_json::to_value(&store.config).unwrap();
+            let file = fs::read(&store.path).unwrap();
+            assert!(store.delete_profile(&custom.id, live).unwrap_err().contains("Switch to another profile"));
+            assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+            assert_eq!(fs::read(&store.path).unwrap(), file);
+        }
+
+        // Simulate an explicit successful profile switch, then verify the
+        // delete changes only the profile collection, not selected values.
+        store.config.active_profile_id = Some("focus".into());
+        store.save().unwrap();
+        let mut expected = serde_json::to_value(&store.config).unwrap();
+        expected["profiles"].as_array_mut().unwrap().retain(|p| p["id"].as_str() != Some(custom.id.as_str()));
+        // Compare persisted JSON against the pre-delete persisted JSON.
+        // Direct to_value(f32) widens to f64, while the file writer emits
+        // shortest round-trip f32 decimals. Compare each representation
+        // independently so every unrelated field must remain unchanged.
+        let mut expected_file: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        expected_file["profiles"].as_array_mut().unwrap().retain(|p| p["id"].as_str() != Some(custom.id.as_str()));
+        store.delete_profile(&custom.id, Some("focus")).unwrap();
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), expected);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+        assert_eq!(saved, expected_file);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_lifecycle_legacy_orphans_cannot_claim_created_or_imported_profile() {
+        let dir = temp_dir("orphan-refs");
+        let snap = profile_test_snapshot();
+        for kind in ["game", "exe", "time", "key", "midi", "previous", "owned"] {
+            let mut store = lifecycle_test_store(&dir);
+            add_profile_reference(&mut store.config, "work", kind);
+            // 2.3 files may already contain an orphan. Neither creation path
+            // should silently rebind it, even when the binding is disabled.
+            let new_profile = store.create_profile_from_snapshot("Work".into(), &snap).unwrap();
+            assert_eq!(new_profile.id, "work-2", "{kind}");
+            let raw = store.export_single_profile(&new_profile.id).unwrap();
+            let imported = store.import_single_profile(&raw).unwrap();
+            assert_eq!(imported.id, "work-3", "{kind}");
+            assert!(ProfileReference::find(&store.config, &new_profile.id).is_none());
+            assert!(ProfileReference::find(&store.config, &imported.id).is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn profile_store_roundtrip_and_creation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "flowmix-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = ProfileStore::load_or_default(tmp.clone());
+        assert_eq!(store.config.profiles.len(), 3);
+        assert_eq!(store.config.profiles[0].name, "Gaming");
+
+        let snap = profile_test_snapshot();
 
         let created = store
             .create_profile_from_snapshot("Stream Night".to_string(), &snap)
@@ -1104,6 +1364,25 @@ mod tests {
         assert!(imported.output_device_id.is_none());
 
         let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn mirror_and_sidetone_failed_persistence_roll_back_only_affected_state() {
+        let mut store=ProfileStore{path:PathBuf::new(),config:AppConfig::default(),notice:None,persist_disabled:true};
+        let a=store.config.mirror.clone();let b=store.config.sidetone.clone();
+        let mut mirror=a.clone();mirror.gain=0.25;
+        let mut sidetone=b.clone();sidetone.gain=0.25;
+        assert!(store.set_mirror(mirror).is_err());assert!(store.set_sidetone(sidetone).is_err());
+        assert_eq!(store.config.mirror,a);assert_eq!(store.config.sidetone,b);
+        assert!(store.set_mirror(a).is_ok());assert!(store.set_sidetone(b).is_ok());
+    }
+
+    #[test]
+    fn audio_feature_generations_are_runtime_only() {
+        let raw=r#"{"mirror_config_generation":"999","sidetone_config_generation":"999"}"#;
+        let cfg:AppConfig=serde_json::from_str(raw).unwrap();
+        assert!(cfg.mirror_config_generation.is_none());assert!(cfg.sidetone_config_generation.is_none());
+        let json=serde_json::to_value(&cfg).unwrap();assert!(json.get("mirror_config_generation").is_none());assert!(json.get("sidetone_config_generation").is_none());
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1152,6 +1431,79 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_primary_preservation_failure_blocks_writes_and_keeps_good_backup() {
+        let dir = temp_dir("corrupt-preserve-failure");
+        let primary = dir.join("config.json");
+        let backup = dir.join("config.json.bak");
+        let corrupt = b"{broken json";
+        let cfg = AppConfig { language: "ru".into(), ..Default::default() };
+        let good = serde_json::to_vec(&cfg).unwrap();
+        fs::write(&primary, corrupt).unwrap();
+        fs::write(&backup, &good).unwrap();
+
+        // Deterministic failure injection: no permissions/ACL changes required.
+        let mut store = ProfileStore::load_or_default_with_preserve(dir.clone(), |path, move_file| {
+            assert_eq!(path, primary);
+            assert!(move_file);
+            None
+        });
+        assert_eq!(store.config.language, "ru");
+        assert!(store.persist_disabled);
+        assert!(store.notice.as_deref().unwrap_or("").contains("could not be preserved"));
+        assert!(store.notice.as_deref().unwrap_or("").contains("will NOT be saved"));
+        store.config.language = "en".into();
+        assert!(store.save().is_err());
+        assert_eq!(fs::read(&primary).unwrap(), corrupt);
+        assert_eq!(fs::read(&backup).unwrap(), good);
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_primary_preservation_failure_without_backup_is_read_only() {
+        let dir = temp_dir("corrupt-preserve-no-backup");
+        let primary = dir.join("config.json");
+        let corrupt = b"{broken json";
+        fs::write(&primary, corrupt).unwrap();
+        let store = ProfileStore::load_or_default_with_preserve(dir.clone(), |_, _| None);
+        assert!(store.persist_disabled);
+        assert!(store.save().is_err());
+        assert!(store.notice.as_deref().unwrap_or("").contains("defaults"));
+        assert_eq!(fs::read(&primary).unwrap(), corrupt);
+        assert!(!dir.join("config.json.bak").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovered_primary_write_failure_keeps_original_and_last_good_backup() {
+        let dir = temp_dir("corrupt-commit-failure");
+        let primary = dir.join("config.json");
+        let backup = dir.join("config.json.bak");
+        let archived = dir.join("config.corrupt-injected.json");
+        let corrupt = b"{broken json";
+        let cfg = AppConfig { language: "ru".into(), ..Default::default() };
+        let good = serde_json::to_vec(&cfg).unwrap();
+        fs::write(&primary, corrupt).unwrap();
+        fs::write(&backup, &good).unwrap();
+        // A directory at the temporary-file path reliably prevents File::create.
+        fs::create_dir(dir.join("config.json.tmp")).unwrap();
+
+        let store = ProfileStore::load_or_default_with_preserve(dir.clone(), |path, move_file| {
+            assert!(move_file);
+            fs::rename(path, &archived).unwrap();
+            Some(archived.clone())
+        });
+        assert_eq!(store.config.language, "ru");
+        assert!(store.persist_disabled);
+        assert!(store.save().is_err());
+        assert!(store.notice.as_deref().unwrap_or("").contains("could not be saved"));
+        assert!(!primary.exists());
+        assert_eq!(fs::read(&archived).unwrap(), corrupt);
+        assert_eq!(fs::read(&backup).unwrap(), good);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn backup_recovery_never_regrants_local_app_meter_consent() {
         for corrupt_primary in [false, true] {
             let dir = temp_dir(if corrupt_primary { "consent-corrupt" } else { "consent-missing" });
@@ -1191,6 +1543,90 @@ mod tests {
         let store = ProfileStore::load_or_default(dir.clone());
         assert!(store.config.ducking.isolated_app_meter);
         assert!(store.notice.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_schedule_hotkeys_and_device_pair_save_do_not_mutate_store() {
+        let dir = temp_dir("transactional-extra-settings");
+        let mut store = lifecycle_test_store(&dir);
+        store.persist_disabled = true;
+        let before = serde_json::to_value(&store.config).unwrap();
+        let mut wanted = store.config.clone();
+        let profile_id = wanted.profiles[0].id.clone();
+        add_profile_reference(&mut wanted, &profile_id, "time");
+        add_profile_reference(&mut wanted, &profile_id, "key");
+        wanted.schedule.enabled = true;
+        wanted.toggle_devices.device_a_id = Some("fixture-A".into());
+        assert!(store.set_schedule(wanted.schedule).is_err());
+        assert!(store.set_hotkeys(wanted.hotkeys).is_err());
+        assert!(store.set_toggle_devices(wanted.toggle_devices).is_err());
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        assert!(!store.path.exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reject_new_dangling_scene_references_but_allow_legacy_cleanup() {
+        let dir = temp_dir("stale-scene-profile");
+        let mut store = lifecycle_test_store(&dir);
+        let mut wanted = store.config.clone();
+        add_profile_reference(&mut wanted, "deleted-fixture", "exe");
+        add_profile_reference(&mut wanted, "deleted-fixture", "time");
+        assert!(store.set_auto_scenes(wanted.auto_scenes.clone()).is_err());
+        assert!(store.set_schedule(wanted.schedule.clone()).is_err());
+        assert!(!store.path.exists());
+        // A pre-existing broken reference may still be removed instead of
+        // permanently locking a migrated configuration.
+        store.config.auto_scenes = wanted.auto_scenes;
+        store.config.schedule = wanted.schedule;
+        let mut scene = store.config.auto_scenes.clone();
+        scene.rules.clear();
+        store.set_auto_scenes(scene).unwrap();
+        let mut schedule = store.config.schedule.clone();
+        schedule.rules.clear();
+        store.set_schedule(schedule).unwrap();
+        assert!(store.config.auto_scenes.rules.is_empty());
+        assert!(store.config.schedule.rules.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hide_services_save_failure_restores_only_previous_preference() {
+        let dir = temp_dir("hide-services-save-failure");
+        for previous in [true, false] {
+            let cfg = AppConfig {
+                hide_system_apps: previous,
+                ..Default::default()
+            };
+            let mut store = ProfileStore {
+                path: dir.join("config.json"),
+                config: cfg,
+                notice: None,
+                persist_disabled: true,
+            };
+            assert!(store.set_hide_system_apps(!previous).is_err());
+            assert_eq!(store.config.hide_system_apps, previous);
+        }
+        assert!(!dir.join("config.json").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hide_services_preference_persists_both_directions() {
+        let dir = temp_dir("hide-services-save-success");
+        let mut store = ProfileStore {
+            path: dir.join("config.json"),
+            config: AppConfig::default(),
+            notice: None,
+            persist_disabled: false,
+        };
+        for state in [false, true] {
+            store.set_hide_system_apps(state).unwrap();
+            let saved: AppConfig =
+                serde_json::from_str(&fs::read_to_string(&store.path).unwrap()).unwrap();
+            assert_eq!(saved.hide_system_apps, state);
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1337,12 +1773,27 @@ mod tests {
         let incoming = r#"{"profiles":[{"id":"a","name":"A","ducking":{"isolated_app_meter":true}}],"active_profile_id":"a",
             "ducking":{"isolated_app_meter":true},
             "temporary_profile_recovery":{"previous_profile_id":"foreign","owned_profile_id":"a"}}"#;
+        store.save().unwrap();
         let before = serde_json::to_value(&store.config).unwrap();
+        let before_file = fs::read(&store.path).unwrap();
+        let prepared = store.prepare_import_json(incoming).unwrap();
+        assert_eq!(prepared.active_profile_id.as_deref(), Some("a"));
+        assert!(!prepared.ducking.isolated_app_meter);
+        assert!(prepared.profiles.iter().all(|p| !p.ducking.isolated_app_meter));
+        assert_eq!(prepared.temporary_profile_recovery, store.config.temporary_profile_recovery);
+        assert!(prepared.auto_scenes.active_rule_id.is_none());
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        assert_eq!(fs::read(&store.path).unwrap(), before_file);
+        assert!(store.prepare_import_json("{").is_err());
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        assert_eq!(fs::read(&store.path).unwrap(), before_file);
         store.persist_disabled = true;
         assert!(store.import_json(incoming).is_err());
         assert_eq!(serde_json::to_value(&store.config).unwrap(), before);
+        assert_eq!(fs::read(&store.path).unwrap(), before_file);
         store.persist_disabled = false;
         store.import_json(incoming).unwrap();
+        assert_eq!(serde_json::to_value(&store.config).unwrap(), serde_json::to_value(&prepared).unwrap());
         assert_eq!(store.config.active_profile_id.as_deref(), Some("a"));
         assert!(!store.config.ducking.isolated_app_meter);
         assert!(store.config.profiles.iter().all(|p| !p.ducking.isolated_app_meter));

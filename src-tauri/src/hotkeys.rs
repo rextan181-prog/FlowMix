@@ -157,14 +157,52 @@ const WM_APP_RELOAD_HOTKEYS: u32 = WM_APP + 1;
 const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 pub const WM_APP_SHOW_MAIN: u32 = WM_APP + 3;
 
+// Distinguish an unconfirmed registration from an OS rejection. The error
+// field is already used by the UI and remains backward-compatible.
+pub const REGISTRATION_PENDING: &str = "Registration pending";
+
+type RegistrationErrors = HashMap<String, Option<String>>;
+
+#[derive(Default)]
+struct RegistrationReport {
+    generation: u64,
+    bindings: Vec<HotkeyBinding>,
+    errors: RegistrationErrors,
+}
+
+fn same_registration(a: &HotkeyBinding, b: &HotkeyBinding) -> bool {
+    a.id == b.id && a.modifiers == b.modifiers && a.vk == b.vk &&
+        a.enabled == b.enabled && a.action == b.action
+}
+
+impl RegistrationReport {
+    fn errors_for(&self, generation: u64, bindings: &[HotkeyBinding]) -> RegistrationErrors {
+        let confirmed = self.generation == generation &&
+            self.bindings.len() == bindings.len() &&
+            self.bindings.iter().zip(bindings).all(|(a, b)| same_registration(a, b));
+        bindings.iter().map(|binding| {
+            let error = if !binding.enabled || binding.vk == 0 {
+                None
+            } else if confirmed {
+                self.errors.get(&binding.id).cloned().unwrap_or_else(|| Some(REGISTRATION_PENDING.to_string()))
+            } else {
+                Some(REGISTRATION_PENDING.to_string())
+            };
+            (binding.id.clone(), error)
+        }).collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct HotkeyHandle {
     hwnd_raw: Arc<AtomicIsize>,
-    statuses: Arc<Mutex<HashMap<String, Option<String>>>>,
+    requested_generation: Arc<AtomicU64>,
+    statuses: Arc<Mutex<RegistrationReport>>,
 }
 
 impl HotkeyHandle {
-    pub fn reload(&self) {
+    pub fn reload(&self) -> u64 {
+        let generation = self.requested_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let raw = self.hwnd_raw.load(Ordering::Acquire);
         if raw != 0 {
             unsafe {
@@ -176,10 +214,21 @@ impl HotkeyHandle {
                 );
             }
         }
+        generation
     }
 
-    pub fn get_registration_errors(&self) -> HashMap<String, Option<String>> {
-        self.statuses.lock().clone()
+    pub fn get_registration_errors(&self, bindings: &[HotkeyBinding]) -> HashMap<String, Option<String>> {
+        let generation = self.requested_generation.load(Ordering::Acquire);
+        self.statuses.lock().errors_for(generation, bindings)
+    }
+
+    // Only wait briefly for real worker acknowledgement, never assume that a
+    // fixed delay implies that RegisterHotKey succeeded.
+    pub async fn wait_for_registration(&self, generation: u64) {
+        for _ in 0..20 {
+            if self.statuses.lock().generation >= generation { return; }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub fn shutdown(&self) {
@@ -204,11 +253,13 @@ pub fn spawn_hotkey_manager(
     shared_config: Arc<Mutex<AppConfig>>,
 ) -> Result<HotkeyHandle, String> {
     let hwnd_raw = Arc::new(AtomicIsize::new(0));
-    let statuses = Arc::new(Mutex::new(HashMap::new()));
+    let requested_generation = Arc::new(AtomicU64::new(0));
+    let statuses = Arc::new(Mutex::new(RegistrationReport::default()));
     let osd_seq = Arc::new(AtomicU64::new(0));
 
     let hwnd_thread = Arc::clone(&hwnd_raw);
     let statuses_thread = Arc::clone(&statuses);
+    let generation_thread = Arc::clone(&requested_generation);
     let cfg_thread = Arc::clone(&shared_config);
     let store_thread = Arc::clone(&store);
     let _ = HOLD_AUDIO.set(audio.clone());
@@ -260,7 +311,7 @@ pub fn spawn_hotkey_manager(
             let mut hold_hook: Option<HHOOK> = None;
             {
                 let guard = cfg_thread.lock();
-                register_all(hwnd, &guard.hotkeys, &mut active_ids, &statuses_thread);
+                register_all(hwnd, &guard.hotkeys, &mut active_ids, &statuses_thread, 0);
                 sync_hold_hook(&mut hold_hook, &guard.hold_duck);
             }
             let _ = ready_tx.send(Ok(()));
@@ -269,12 +320,14 @@ pub fn spawn_hotkey_manager(
             while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 match msg.message {
                     WM_APP_RELOAD_HOTKEYS => {
+                        let generation = generation_thread.load(Ordering::Acquire);
                         let (bindings, hold_spec) = {
                             let guard = cfg_thread.lock();
                             (guard.hotkeys.clone(), guard.hold_duck.clone())
                         };
-                        register_all(hwnd, &bindings, &mut active_ids, &statuses_thread);
+                        register_all(hwnd, &bindings, &mut active_ids, &statuses_thread, generation);
                         sync_hold_hook(&mut hold_hook, &hold_spec);
+                        let _ = app.emit("hotkeys://registered", ());
                     }
                     WM_APP_SHOW_MAIN => {
                         let app_handle = app.clone();
@@ -326,6 +379,9 @@ pub fn spawn_hotkey_manager(
 
             sync_hold_hook(&mut hold_hook, &HoldDuckShortcut::default());
             unregister_all(hwnd, &mut active_ids);
+            hwnd_thread.store(0, Ordering::Release);
+            *statuses_thread.lock() = RegistrationReport::default();
+            let _ = app.emit("hotkeys://registered", ());
         })
         .map_err(|e| format!("Failed to spawn hotkey thread: {e}"))?;
 
@@ -335,6 +391,7 @@ pub fn spawn_hotkey_manager(
 
     Ok(HotkeyHandle {
         hwnd_raw,
+        requested_generation,
         statuses,
     })
 }
@@ -425,7 +482,8 @@ fn register_all(
     hwnd: HWND,
     bindings: &[HotkeyBinding],
     active_ids: &mut HashMap<i32, HotkeyBinding>,
-    statuses: &Mutex<HashMap<String, Option<String>>>,
+    statuses: &Mutex<RegistrationReport>,
+    generation: u64,
 ) {
     unregister_all(hwnd, active_ids);
     let mut err_map = HashMap::new();
@@ -453,7 +511,7 @@ fn register_all(
         }
     }
 
-    *statuses.lock() = err_map;
+    *statuses.lock() = RegistrationReport { generation, bindings: bindings.to_vec(), errors: err_map };
 }
 
 pub fn build_win32_modifiers(mask: u32, no_repeat: bool) -> HOT_KEY_MODIFIERS {
@@ -584,6 +642,45 @@ pub async fn show_osd_overlay(app: &AppHandle, osd_seq: &Arc<AtomicU64>, payload
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_binding() -> HotkeyBinding {
+        HotkeyBinding {
+            id: "synthetic".into(), modifiers: 1, vk: 65, shortcut_label: "Alt+A".into(),
+            action: HotkeyAction::ToggleMicMute, enabled: true, registration_error: None,
+        }
+    }
+
+    #[test]
+    fn registration_requires_matching_generation_and_definition() {
+        let binding = synthetic_binding();
+        let report = RegistrationReport {
+            generation: 4, bindings: vec![binding.clone()],
+            errors: HashMap::from([(binding.id.clone(), None)]),
+        };
+        let pending = Some(REGISTRATION_PENDING.to_string());
+        assert_eq!(report.errors_for(5, std::slice::from_ref(&binding))[&binding.id], pending);
+        let mut edited = binding.clone();
+        edited.vk += 1;
+        assert_eq!(report.errors_for(4, &[edited])[&binding.id], pending);
+        let mut changed_action = binding.clone();
+        changed_action.action = HotkeyAction::ActiveWindowMute;
+        assert_eq!(report.errors_for(4, &[changed_action])[&binding.id], pending);
+        assert_eq!(report.errors_for(4, std::slice::from_ref(&binding))[&binding.id], None);
+    }
+
+    #[test]
+    fn missing_ack_is_pending_but_actual_os_rejection_is_preserved() {
+        let binding = synthetic_binding();
+        let mut report = RegistrationReport {
+            generation: 2, bindings: vec![binding.clone()], errors: HashMap::new(),
+        };
+        assert_eq!(report.errors_for(2, std::slice::from_ref(&binding))[&binding.id], Some(REGISTRATION_PENDING.to_string()));
+        report.errors.insert(binding.id.clone(), Some("OS rejection".into()));
+        assert_eq!(report.errors_for(2, std::slice::from_ref(&binding))[&binding.id].as_deref(), Some("OS rejection"));
+        let mut disabled = binding;
+        disabled.enabled = false;
+        assert_eq!(report.errors_for(3, std::slice::from_ref(&disabled))[&disabled.id], None);
+    }
 
     #[test]
     fn win32_modifier_mask_builds_correctly() {

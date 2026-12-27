@@ -214,8 +214,31 @@ export function PeakMeterCanvas({
       rafId = window.requestAnimationFrame(render);
     };
 
-    rafId = window.requestAnimationFrame(render);
+    // Hidden groups, off-screen strips and background windows need no frame callbacks.
+    // Do not infer visibility from source state, a muted channel still has a real meter.
+    let visible = typeof IntersectionObserver === "undefined";
+    const updateVisibility = () => {
+      if (visible && !document.hidden) {
+        if (!rafId) rafId = window.requestAnimationFrame(render);
+      } else if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+        displayLevel = peakHold = peakHoldLinear = holdFrames = 0;
+        lastTextAt = 0;
+        drawnSig = "";
+      }
+    };
+    const io = visible ? null : new IntersectionObserver(entries => {
+      const entry = entries[entries.length - 1];
+      visible = !!entry?.isIntersecting && entry.intersectionRatio > 0;
+      updateVisibility();
+    }, { threshold: [0, 0.001] });
+    io?.observe(canvas);
+    document.addEventListener("visibilitychange", updateVisibility);
+    updateVisibility();
     return () => {
+      io?.disconnect();
+      document.removeEventListener("visibilitychange", updateVisibility);
       window.cancelAnimationFrame(rafId);
       ro.disconnect();
       stopTheme();
@@ -232,6 +255,15 @@ export function PeakMeterCanvas({
     <canvas
       ref={canvasRef}
       onClick={handleResetClip}
+      role={clipped && clipTooltip ? "button" : undefined}
+      tabIndex={clipped && clipTooltip ? 0 : undefined}
+      aria-label={clipped ? clipTooltip : undefined}
+      onKeyDown={e => {
+        if (clipped && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          handleResetClip();
+        }
+      }}
       title={clipped ? clipTooltip : undefined}
       className={`block ${clipped ? "cursor-pointer ring-1 ring-studio-danger/80" : ""} ${className}`}
     />

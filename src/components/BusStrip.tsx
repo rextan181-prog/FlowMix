@@ -10,6 +10,7 @@ import {
   getShortDeviceDisplayName,
   isBluetoothHfpDevice,
   t,
+  tr,
 } from "../lib/i18n";
 
 interface BusStripProps {
@@ -31,6 +32,8 @@ export function BusStrip({
 }: BusStripProps) {
   const [editingVol, setEditingVol] = useState(false);
   const [draftVol, setDraftVol] = useState("");
+  const editingVolRef = useRef(false);
+  const volumeReadoutRef = useRef<HTMLDivElement | null>(null);
   const peakReadoutRef = useRef<HTMLSpanElement | null>(null);
 
   const isCapture = device.flow === "capture";
@@ -44,12 +47,24 @@ export function BusStrip({
     deviceAliases
   );
 
-  const commitDraftVol = () => {
+  const volumeLabel = tr(language, `Volume: ${displayName}`, `\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c: ${displayName}`);
+  const beginVolumeEdit = () => {
+    if (editingVolRef.current) return;
+    editingVolRef.current = true;
+    setDraftVol(String(Math.round(device.volume * 100)));
+    setEditingVol(true);
+  };
+  const finishVolumeEdit = (commit: boolean, returnFocus = false) => {
+    if (!editingVolRef.current) return;
+    editingVolRef.current = false;
     setEditingVol(false);
-    const parsed = Number.parseFloat(draftVol.replace("%", "").trim());
-    if (!Number.isNaN(parsed)) {
-      onVolume(device.id, device.flow, Math.max(0, Math.min(100, parsed)) / 100);
+    if (commit) {
+      const parsed = Number.parseFloat(draftVol.replace("%", "").trim());
+      if (!Number.isNaN(parsed)) {
+        onVolume(device.id, device.flow, Math.max(0, Math.min(100, parsed)) / 100);
+      }
     }
+    if (returnFocus) requestAnimationFrame(() => volumeReadoutRef.current?.focus({ preventScroll: true }));
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
@@ -164,6 +179,7 @@ export function BusStrip({
           muted={device.muted}
           accentColor={accentColor}
           compactHeight
+          ariaLabel={volumeLabel}
           onChange={(v) => onVolume(device.id, device.flow, v)}
         />
         <PeakMeterCanvas
@@ -179,22 +195,34 @@ export function BusStrip({
       {/* Footer */}
       <div className="shrink-0 flex flex-col gap-1">
         <div
-          onClick={() => {
-            setDraftVol(String(Math.round(device.volume * 100)));
-            setEditingVol(true);
+          ref={volumeReadoutRef}
+          role={editingVol ? undefined : "button"}
+          tabIndex={editingVol ? undefined : 0}
+          aria-label={editingVol ? undefined : `${volumeLabel}, ${formatPercent(device.volume)}. ${t(language, "clickToTypeVol")}`}
+          onClick={beginVolumeEdit}
+          onKeyDown={(e) => {
+            if (editingVol || e.ctrlKey || e.altKey || e.metaKey ||
+                (e.key !== "Enter" && e.key !== " ")) return;
+            e.preventDefault();
+            e.stopPropagation();
+            beginVolumeEdit();
           }}
           title={t(language, "clickToTypeVol")}
-          className="text-center leading-tight bg-studio-bg border border-studio-border hover:border-studio-dim rounded-sm py-0.5 cursor-text"
+          className="text-center leading-tight bg-studio-bg border border-studio-border hover:border-studio-dim rounded-sm py-0.5 cursor-text focus-visible:outline focus-visible:outline-1 focus-visible:outline-studio-focus"
         >
           {editingVol ? (
             <input
               type="text"
               value={draftVol}
+              aria-label={volumeLabel}
               onChange={(e) => setDraftVol(e.target.value)}
-              onBlur={commitDraftVol}
+              onBlur={() => finishVolumeEdit(true)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") commitDraftVol();
-                if (e.key === "Escape") setEditingVol(false);
+                if ((e.key === "Enter" || e.key === "Escape") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  finishVolumeEdit(e.key === "Enter", true);
+                }
               }}
               autoFocus
               className="w-12 text-center text-xs mono-num font-semibold bg-studio-strip border border-studio-accent rounded-sm text-studio-text focus:outline-none"

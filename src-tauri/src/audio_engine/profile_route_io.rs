@@ -381,7 +381,10 @@ impl RouteWorker {
         keys
     }
 
-    fn relinquishments(&mut self) {
+    fn reconcile_journals(&mut self) {
+        for restored in self.temporary.take_confirmed_restores() {
+            self.permanent.accept_temporary_restore(&restored);
+        }
         for app in self.temporary.take_relinquished() {
             self.permanent.manual_override(&app);
         }
@@ -456,7 +459,7 @@ impl RouteWorker {
 
         // Restore removed temporary routes before attempting any permanent work.
         let temp_intent=self.temporary.next_intent(&frame.observations,&frame.outputs);
-        self.relinquishments();
+        self.reconcile_journals();
         let (temporary,intent)=if let Some(intent)=temp_intent {(true,Some(intent))}
         else if self.mode!=ProfileRouteMode::Temporary && !shutting_down && !self.quiescing {
             let available:Vec<_>=frame.observations.iter().filter(|o| !self.temporary.blocks_app(&o.identity.app_key)).cloned().collect();
@@ -503,7 +506,7 @@ impl RouteWorker {
             Outcome::Applied|Outcome::Restored => tracing::info!(app_key=%intent.identity.app_key,?outcome,"profile route policy confirmed"),
             _ => tracing::warn!(app_key=%intent.identity.app_key,?outcome,"profile route not confirmed"),
         }
-        self.relinquishments();
+        self.reconcile_journals();
         self.report(after.as_ref(),true);
         true
     }
@@ -669,7 +672,7 @@ mod tests {
         // User changed Windows route while departing the game; skip restore and
         // propagate the same suppression to the paused permanent profile.
         assert!(worker.temporary.next_intent(&[observation(ep(c))],&ids).is_none());
-        worker.relinquishments();
+        worker.reconcile_journals();
         assert_eq!(worker.permanent.status(app),Some(AppStatus::Suppressed));
         assert!(worker.permanent.next_intent(&[observation(ep(c))],&ids).is_none());
         assert!(worker.keys().is_empty());

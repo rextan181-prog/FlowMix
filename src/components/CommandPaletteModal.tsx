@@ -7,8 +7,9 @@ import type {
   AudioProfile,
   DeviceFlow,
 } from "../types/audio";
-import { getDeviceDisplayName, t, tr } from "../lib/i18n";
+import { getDistinctDeviceDisplayLabels, t, tr } from "../lib/i18n";
 import { getGuide } from "../lib/helpGuide";
+import { installDialogFocus } from "../lib/appearance";
 
 interface CommandItem {
   id: string;
@@ -70,23 +71,31 @@ export function CommandPaletteModal({
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const resultRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
     setSelectedIdx(0);
-    const id = window.setTimeout(() => inputRef.current?.focus(), 20);
-    return () => window.clearTimeout(id);
+    if (!dialogRef.current) return;
+    const uninstall = installDialogFocus(dialogRef.current, () => closeRef.current());
+    inputRef.current?.focus({ preventScroll: true });
+    return uninstall;
   }, [open]);
 
   const items = useMemo<CommandItem[]>(() => {
     const out: CommandItem[] = [];
+    const outputLabels = getDistinctDeviceDisplayLabels(outputs, deviceAliases);
+    const inputLabels = getDistinctDeviceDisplayLabels(inputs, deviceAliases);
     for (const p of profiles) {
       out.push({
         id: `scene:${p.id}`,
         group: t(language, "scenes"),
         label: p.name,
-        badge: "SCENE",
+        badge: tr(language, "SCENE", "СЦЕНА"),
         icon: "scene",
         run: () => onApplyProfile(p.id),
       });
@@ -95,7 +104,7 @@ export function CommandPaletteModal({
       out.push({
         id: `out:${d.id}`,
         group: t(language, "out"),
-        label: getDeviceDisplayName(d, deviceAliases),
+        label: outputLabels.get(d.id) ?? d.name,
         badge: d.is_default ? t(language, "busDefault") : t(language, "out"),
         icon: "output",
         run: () => onSelectDevice(d.id, "render"),
@@ -105,7 +114,7 @@ export function CommandPaletteModal({
       out.push({
         id: `in:${d.id}`,
         group: t(language, "in"),
-        label: getDeviceDisplayName(d, deviceAliases),
+        label: inputLabels.get(d.id) ?? d.name,
         badge: d.is_default ? t(language, "busDefault") : t(language, "in"),
         icon: "input",
         run: () => onSelectDevice(d.id, "capture"),
@@ -218,9 +227,19 @@ export function CommandPaletteModal({
       .slice(0, 14);
   }, [items, query]);
 
+  useEffect(() => {
+    if (!open) return;
+    const selected = Math.min(selectedIdx, Math.max(0, filtered.length - 1));
+    if (selected !== selectedIdx) setSelectedIdx(selected);
+    resultRef.current?.querySelector(`[data-result-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [open, selectedIdx, filtered.length]);
+
   if (!open) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // Only search-input navigation may run the highlighted result. Native buttons
+    // own Enter/Space; Tab to Close must NEVER change the audio profile.
+    if (e.target !== inputRef.current || e.defaultPrevented || e.nativeEvent.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Escape") {
       e.preventDefault();
       onClose();
@@ -242,17 +261,23 @@ export function CommandPaletteModal({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-studio-scrim/70 flex items-start justify-center pt-16 p-4"
+      className="fixed inset-0 z-50 bg-studio-scrim/70 flex items-start justify-center p-4 sm:pt-12"
     >
       <div
-        onKeyDown={handleKeyDown}
-        className="w-full max-w-lg bg-studio-strip border border-studio-border rounded overflow-hidden shadow-2xl"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr(language, "Command palette", "Палитра команд")}
+        className="w-full max-w-lg max-h-full bg-studio-strip border border-studio-border rounded overflow-hidden shadow-2xl flex flex-col"
       >
         <div className="px-3 py-2 bg-studio-bg border-b border-studio-border flex items-center gap-2">
           <Search className="w-4 h-4 text-studio-accent shrink-0" />
           <input
             ref={inputRef}
             type="text"
+            aria-label={t(language, "cmdPalettePlaceholder")}
+            onKeyDown={handleKeyDown}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -264,13 +289,14 @@ export function CommandPaletteModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label={tr(language, "Close", "Закрыть")}
             className="p-0.5 text-studio-muted hover:text-studio-text"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        <div className="max-h-72 overflow-y-auto divide-y divide-studio-border/40">
+        <div ref={resultRef} className="min-h-0 max-h-72 overflow-y-auto divide-y divide-studio-border/40">
           {filtered.length === 0 ? (
             <div className="px-3 py-4 text-center text-xs text-studio-dim">
               {t(language, "cmdPaletteEmpty")}
@@ -279,12 +305,14 @@ export function CommandPaletteModal({
             filtered.map((item, idx) => (
               <button
                 key={item.id}
+                data-result-index={idx}
                 type="button"
                 onClick={() => {
                   item.run();
                   onClose();
                 }}
                 onMouseEnter={() => setSelectedIdx(idx)}
+                onFocus={() => setSelectedIdx(idx)}
                 className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs transition-colors ${
                   idx === selectedIdx
                     ? "bg-studio-active text-studio-text"

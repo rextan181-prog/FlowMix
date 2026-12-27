@@ -1,7 +1,6 @@
-import { useId, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
   AudioLines,
-  CalendarDays,
   Gamepad2,
   Globe,
   Headphones,
@@ -9,9 +8,11 @@ import {
   MonitorPlay,
   Music2,
   Settings,
+  Speaker,
   SlidersHorizontal,
 } from "lucide-react";
 import type { AppLanguage } from "../types/audio";
+import "./onboarding.css";
 import { t, tr } from "../lib/i18n";
 import { THEME_IDS, APPEARANCE_THEME_NAMES, type AppearancePreferences, type ThemeId, type ViewMode } from "../lib/appearance";
 
@@ -27,6 +28,9 @@ export interface AppearancePickerProps {
   showFooter?: boolean;
   /** Settings' smaller dialog uses two theme cards per row, regardless of viewport width. */
   compact?: boolean;
+  page?: "layout" | "theme" | "both";
+  reducedMotion?: boolean;
+  onMotionChange?: (next: boolean) => void;
 }
 
 const samples = [
@@ -39,24 +43,6 @@ const extraSamples = [
   { icon: Globe, color: "#2563EB", en: "Browser", ru: "Браузер", level: 60, meterBars: 5 },
   { icon: MonitorPlay, color: "#7C3AED", en: "Stream", ru: "Стрим", level: 53, meterBars: 4 },
 ] as const;
-
-function MiniSidebar({ tiny = false }: { tiny?: boolean }) {
-  const icons = [SlidersHorizontal, Headphones, AudioLines, CalendarDays, Settings];
-  return (
-    <div className={("shrink-0 flex flex-col items-center gap-1 border-r border-studio-border bg-studio-strip p-1 ") +
-      (tiny ? "w-5" : "w-8")}>
-      {icons.map((Icon, index) => (
-        <span key={index} className={
-          (tiny ? "w-3.5 h-3.5" : "w-6 h-6") +
-          " grid place-items-center rounded-sm " +
-          (index === 0 ? "bg-studio-accent/15 text-studio-accent" : "text-studio-muted")
-        }>
-          <Icon className={tiny ? "w-2.5 h-2.5" : "w-3.5 h-3.5"} aria-hidden="true" />
-        </span>
-      ))}
-    </div>
-  );
-}
 
 function MiniIcon({ sample, tiny }: { sample: (typeof samples)[number] | (typeof extraSamples)[number]; tiny?: boolean }) {
   const Icon = sample.icon;
@@ -96,8 +82,19 @@ function SimplePreview({ language, theme, tiny = false }: { language: AppLanguag
   return (
     <div data-theme={theme} aria-hidden="true"
       className={"rounded border border-studio-border bg-studio-bg text-studio-text flex overflow-hidden w-full " + (tiny ? "" : "min-h-[148px]")}>
-      <MiniSidebar tiny={tiny} />
       <div className={"flex-1 min-w-0 flex flex-col justify-center " + (tiny ? "gap-1 p-1" : "gap-1.5 p-2")}>
+        {!tiny && <div className="flex items-center gap-1.5 text-[9px] text-studio-muted min-w-0">
+          <span className="px-1.5 py-1 truncate border border-studio-border rounded-sm">
+            {tr(language, "Headphones", "Наушники")} ▾
+          </span>
+          <div className="flex-1 flex min-w-[22px] items-center gap-1">
+            <span>{tr(language, "Volume", "Громкость")}</span>
+            <MiniFader level={66} tiny />
+          </div>
+          <span className="px-1 py-1 border border-studio-border rounded-sm truncate">
+            {tr(language, "Profile", "Профиль")} ▾
+          </span>
+        </div>}
         {samples.map((sample) => (
           <div key={sample.en} className={
             "rounded-sm border border-studio-border bg-studio-strip flex items-center min-w-0 " +
@@ -110,6 +107,10 @@ function SimplePreview({ language, theme, tiny = false }: { language: AppLanguag
             {!tiny && <span className="border border-studio-border rounded-sm text-[9px] px-1 text-studio-muted">M</span>}
           </div>
         ))}
+        {!tiny && <div className="flex gap-1.5 items-center pt-1 border-t border-studio-border text-[9px] text-studio-muted">
+          <span className="px-1.5 py-0.5 border border-studio-border rounded-sm">Auto-Ducking</span>
+          <span className="px-1.5 py-0.5 border border-studio-border rounded-sm">EQ</span>
+        </div>}
       </div>
     </div>
   );
@@ -128,7 +129,6 @@ function StudioPreview({ language, theme }: { language: AppLanguage; theme: Them
         </span>
       </div>
       <div className="flex flex-1 min-w-0">
-        <MiniSidebar tiny />
         <div className="flex-1 min-w-0 flex gap-1 p-1.5">
           <div className="grid grid-cols-5 gap-1 flex-1 min-w-0">
             {[...samples, ...extraSamples].map((sample) => (
@@ -145,19 +145,20 @@ function StudioPreview({ language, theme }: { language: AppLanguage; theme: Them
               </div>
             ))}
           </div>
-          <div className="w-[28%] shrink-0 border border-studio-border rounded-sm bg-studio-strip p-1 flex flex-col gap-1 justify-center">
-            <div className="text-[8px] truncate text-studio-muted font-semibold">AutoEq</div>
-            {/* A schematic curve, not a measured frequency response. */}
-            <svg viewBox="0 0 70 42" className="w-full flex-1 min-h-0 text-studio-accent" aria-hidden="true">
-              <g className="text-studio-border" stroke="currentColor" strokeWidth="0.7">
-                <path d="M5 8H65M5 21H65M5 34H65M15 5V37M30 5V37M45 5V37M60 5V37" />
-              </g>
-              <path d="M5 23C15 24 20 12 30 16S40 28 48 18S58 14 65 21" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
-            <div className="flex items-center gap-1 text-[8px]">
-              <span className="px-1 rounded-sm border border-studio-accent text-studio-accent">A</span>
-              <span className="px-1 rounded-sm border border-studio-border text-studio-muted">B</span>
-              <span className="ml-auto truncate rounded-sm bg-studio-accent/15 text-studio-text px-1">{tr(language, "Apply", "Прим.")}</span>
+          <div className="w-[28%] shrink-0 border-l border-studio-border pl-1 flex flex-col gap-1">
+            <div className="text-[8px] truncate text-studio-muted font-semibold">{tr(language, "Device buses", "Шины устройств")}</div>
+            <div className="flex-1 flex gap-1 min-w-0">
+              {[Headphones, Speaker].map((Icon, index) => (
+                <div key={index} className="min-w-0 flex-1 rounded-sm border border-studio-border bg-studio-strip flex flex-col gap-1 items-center p-0.5">
+                  <Icon className="w-3 h-3 text-studio-accent" />
+                  <div className="flex items-end gap-1 h-[45px]">
+                    <div className="relative w-1.5 h-full bg-studio-track rounded-sm">
+                      <div className="absolute bottom-0 bg-studio-accent rounded-sm w-full" style={{ height: index ? "40%" : "72%" }} />
+                    </div>
+                    <MiniMeter bars={index ? 4 : 7} vertical />
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -172,6 +173,49 @@ function StudioPreview({ language, theme }: { language: AppLanguage; theme: Them
       </div>
     </div>
   );
+}
+
+/** No audio callbacks. Native range semantics and vertical writing mode keep both
+ * samples operable by mouse, touch, and keyboard without crossing into the mixer. */
+function Demo({ mode, theme, language }: { mode: ViewMode; theme: ThemeId; language: AppLanguage }) {
+  const [levels, setLevels] = useState<number[]>(() => samples.map((s) => s.level));
+  const studio = mode === "studio";
+  return (
+    <div className="ob-demo" data-theme={theme} data-layout={mode}>
+      <div className="ob-demo-title">
+        <Headphones size={14} /> {tr(language, "Headphones", "Наушники")}
+        <span>{tr(language, "Demo", "Пример")}</span>
+      </div>
+      <div className="ob-demo-controls">
+        {samples.map((sample, index) => {
+          const name = sample[language];
+          return <label key={sample.en} className="ob-demo-channel">
+            <MiniIcon sample={sample} tiny={studio} />
+            <span>{name}</span>
+            <input type="range" min={0} max={100} step={1}
+              aria-label={[t(language, studio ? "viewStudio" : "viewSimple"), name, tr(language, "demo volume", "пример громкости")].join(" · ")}
+              aria-valuetext={levels[index] + "%"} value={levels[index]}
+              onChange={(e) => {
+                const value = Number(e.currentTarget.value);
+                setLevels((prev) => prev.map((level, i) => i === index ? value : level));
+              }}/>
+            <strong className="mono-num">{levels[index]}%</strong>
+          </label>;
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function MotionChoice({ language, value, onChange }: {
+  language: AppLanguage; value: boolean; onChange: (next: boolean) => void;
+}) {
+  return <label className="ob-choice">
+    <input type="checkbox" checked={value} onChange={(e) => onChange(e.currentTarget.checked)} />
+    <span>{tr(language, "Reduce motion", "Уменьшить движение")}
+      <small>{tr(language, "Windows motion preferences always apply.", "Если анимация отключена в Windows, она останется выключенной.")}</small>
+    </span>
+  </label>;
 }
 
 function ChoiceLegend({ step, children }: { step: number; children: ReactNode }) {
@@ -215,18 +259,37 @@ const cardStyle = (chosen: boolean) =>
   "min-w-0 rounded border p-2.5 flex flex-col gap-2 cursor-pointer focus-within:ring-2 focus-within:ring-studio-focus " +
   (chosen ? "border-studio-accent bg-studio-active ring-1 ring-studio-accent" : "border-studio-border bg-studio-bg hover:border-studio-accent/50");
 
-export function AppearancePicker({ language, value, onChange, disabled = false, showTitle = true, showFooter = true, compact = false }: AppearancePickerProps) {
+export function AppearancePicker({ language, value, onChange, disabled = false, showTitle = true, showFooter = true, compact = false, page = "both", reducedMotion = false, onMotionChange }: AppearancePickerProps) {
   const scope = useId();
   return (
-    <div className="flex flex-col gap-3 min-w-0">
+    <div className="flex flex-col gap-3 min-w-0" data-ob-reduced={reducedMotion || undefined}>
       {showTitle && <h2 className="text-lg font-semibold text-studio-text">
         {t(language, "appearanceTitle")}
       </h2>}
-      <fieldset disabled={disabled} className="min-w-0 disabled:opacity-70">
-        <ChoiceLegend step={1}>{t(language, "appearanceLayout")}</ChoiceLegend>
+      {page !== "theme" && <fieldset disabled={disabled} className="min-w-0">
+        <legend className="mb-2 text-sm font-semibold">{tr(language, "Interface", "Оформление")}</legend>
+        <div className="ob-skins">
+          {(["classic", "fusion"] as const).map((design) => (
+            <label key={design} data-skin={design} className={cardStyle(design === value.design)}>
+              <ChoiceRadio name={scope + "-design"} checked={value.design === design}
+                onChange={() => onChange({ ...value, design })}>{design === "fusion" ? "Fusion" : "Classic"}</ChoiceRadio>
+              <span className="ob-skin" data-theme={value.theme} data-mode={value.viewMode} aria-hidden="true">
+                <i/><span>{[.8,.4,.6,.35].map(n => <b key={n} style={{ backgroundSize: value.viewMode === "simple" ? n*100+"% 100%" : "100% "+n*100+"%" }}/>)}</span><em/>
+              </span>
+              <span className="text-[11px] text-studio-muted">{design === "fusion"
+                ? tr(language,"Output groups and side inspector","Группы выходов и боковая панель")
+                : tr(language,"Familiar controls and bottom panel","Привычный микшер и панель снизу")}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>}
+      {page !== "theme" && <fieldset disabled={disabled} className="min-w-0 disabled:opacity-70">
+        {page === "both" ? <ChoiceLegend step={1}>{t(language, "appearanceLayout")}</ChoiceLegend>
+          : <legend className="sr-only">{t(language, "appearanceLayout")}</legend>}
         <div className="grid gap-2.5" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))" }}>
           {(["simple", "studio"] as ViewMode[]).map((layout) => (
-            <label key={layout} className={cardStyle(layout === value.viewMode)}>
+            <div key={layout} className={cardStyle(layout === value.viewMode) + " ob-layout"}>
+              <label className="cursor-pointer">
               <ChoiceRadio name={scope + "-layout"} checked={layout === value.viewMode}
                 onChange={() => onChange({ ...value, viewMode: layout })}
                 description={layout === "simple"
@@ -234,23 +297,32 @@ export function AppearancePicker({ language, value, onChange, disabled = false, 
                   : t(language, "appearanceStudioDesc")}>
                 {t(language, layout === "simple" ? "viewSimple" : "viewStudio")}
               </ChoiceRadio>
-              {layout === "simple" ? <SimplePreview language={language} theme={value.theme} /> : <StudioPreview language={language} theme={value.theme} />}
-            </label>
+              </label>
+              {page === "layout" ? <Demo mode={layout} language={language} theme={value.theme} />
+                : <label className="cursor-pointer" onClick={() => !disabled && onChange({ ...value, viewMode: layout })}>
+                    {layout === "simple" ? <SimplePreview language={language} theme={value.theme} /> : <StudioPreview language={language} theme={value.theme} />}
+                  </label>}
+            </div>
           ))}
         </div>
-      </fieldset>
-      <fieldset disabled={disabled} className="min-w-0 disabled:opacity-70">
-        <ChoiceLegend step={2}>{t(language, "appearanceTheme")}</ChoiceLegend>
+      </fieldset>}
+      {page !== "layout" && <fieldset disabled={disabled} className="min-w-0 disabled:opacity-70">
+        {page === "both" ? <ChoiceLegend step={2}>{t(language, "appearanceTheme")}</ChoiceLegend>
+          : <legend className="sr-only">{t(language, "appearanceTheme")}</legend>}
         <div className={"grid grid-cols-1 sm:grid-cols-2 gap-2 " + (compact ? "" : "lg:grid-cols-4")}>
           {THEME_IDS.map((theme) => (
             <label key={theme} className={cardStyle(theme === value.theme)}>
               <ChoiceRadio name={scope + "-theme"} checked={theme === value.theme}
                 onChange={() => onChange({ ...value, theme })}>{APPEARANCE_THEME_NAMES[theme]}</ChoiceRadio>
-              <SimplePreview language={language} theme={theme} tiny />
+              {page === "theme" ? <span aria-hidden="true" data-theme={theme} className="ob-palette">
+                <span/><span/><span/><span/>
+              </span> : <SimplePreview language={language} theme={theme} tiny />}
             </label>
           ))}
         </div>
-      </fieldset>
+      </fieldset>}
+      {page === "theme" && <Demo mode={value.viewMode} language={language} theme={value.theme} />}
+      {onMotionChange && <MotionChoice language={language} value={reducedMotion} onChange={onMotionChange} />}
       {showFooter && <p className="flex items-center gap-2 pt-2 border-t border-studio-border text-[11px] text-studio-muted">
         <Settings className="w-4 h-4 shrink-0" aria-hidden="true" />
         {t(language, "appearanceFooter")}

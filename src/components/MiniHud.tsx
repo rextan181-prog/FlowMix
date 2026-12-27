@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type SetStateAction } from "react";
+import { AudioSnapshotRevisionGate } from "../lib/audioSnapshotRevision";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ConfigRevisionGate } from "../lib/configRevision";
+import { MomentaryDuckHoldWriter } from "../lib/momentaryDuckHold";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   GripVertical,
@@ -18,10 +21,22 @@ import { normalizeLang, t, tr } from "../lib/i18n";
 import { PeakMeterCanvas } from "./PeakMeterCanvas";
 
 export function MiniHud() {
-  const [snapshot, setSnapshot] = useState<AudioSnapshot | null>(null);
+  const [snapshot, setRawSnapshot] = useState<AudioSnapshot | null>(null);
+  const audioSnapshotRevision = useRef(new AudioSnapshotRevisionGate());
+  const setSnapshot = useCallback((next: SetStateAction<AudioSnapshot | null>) => {
+    if (typeof next !== "function" && next && !audioSnapshotRevision.current.accept(next.runtime_audio_revision)) return;
+    setRawSnapshot(next);
+  }, []);
   const [config, setConfig] = useState<AppConfig | null>(null);
+  const configRevision=useRef(new ConfigRevisionGate());
+  const acceptConfig=useCallback((cfg:AppConfig)=>{
+    if(configRevision.current.accept(cfg.runtime_config_revision)) setConfig(cfg);
+  },[]);
   const [holdingDuck, setHoldingDuck] = useState(false);
   const holdingRef = useRef(false);
+  const holdPointer=useRef<number|null>(null);
+  const holdWriter=useRef<MomentaryDuckHoldWriter|null>(null);
+  if(!holdWriter.current) holdWriter.current=new MomentaryDuckHoldWriter(hold=>invoke("set_manual_duck_hold",{hold}));
   const mountedRef = useRef(true);
   // Click-through HUD made clickable while Ctrl is held (see spawn_hud_ctrl_watcher).
   const [ctrlUnlocked, setCtrlUnlocked] = useState(false);
@@ -34,13 +49,13 @@ export function MiniHud() {
       ]);
       if (!mountedRef.current) return;
       setSnapshot(snap);
-      setConfig(cfg);
+      acceptConfig(cfg);
     } catch {
       if (mountedRef.current && attempt < 6) {
         window.setTimeout(() => void loadInitial(attempt + 1), 150);
       }
     }
-  }, []);
+  }, [acceptConfig]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -53,28 +68,28 @@ export function MiniHud() {
       setSnapshot(e.payload);
     });
     const unlistenConfig = listen<AppConfig>("config://updated", (e) => {
-      setConfig(e.payload);
+      acceptConfig(e.payload);
+    });
+    const unlistenDuckingParameters = listen<AppConfig>("ducking://parameters_updated", (e) => {
+      acceptConfig(e.payload);
     });
     const unlistenCtrl = listen<boolean>("hud://ctrl-unlock", (e) => {
       setCtrlUnlocked(e.payload);
     });
-    const unlistenMic = listen<boolean>("audio://mic-mute", (e) => {
-      setSnapshot((prev) =>
-        prev ? { ...prev, default_input_muted: e.payload } : prev
-      );
-    });
+    // Mic state is reconciled by revisioned audio://sessions snapshots.
 
     return () => {
       mountedRef.current = false;
       void unlistenMeters.then((u) => u());
       void unlistenSessions.then((u) => u());
       void unlistenConfig.then((u) => u());
-      void unlistenMic.then((u) => u());
+      void unlistenDuckingParameters.then((u) => u());
       void unlistenCtrl.then((u) => u());
     };
-  }, [loadInitial]);
+  }, [loadInitial,acceptConfig]);
 
   const lang = normalizeLang(config?.language);
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
   const hudCfg = config?.hud ?? {
     enabled: true,
     x: null,
@@ -109,7 +124,7 @@ export function MiniHud() {
         profileId: next.id,
       });
       setSnapshot(snap);
-      setConfig(cfg);
+      acceptConfig(cfg);
     } catch {
       // ignore transient error
     }
@@ -144,22 +159,25 @@ export function MiniHud() {
     if (holdingRef.current === hold) return;
     holdingRef.current = hold;
     setHoldingDuck(hold);
-    void invoke("set_manual_duck_hold", { hold });
+    holdWriter.current?.set(hold);
   }, []);
 
   // A hold must never outlive the gesture: release when the HUD loses focus, is hidden or
   // unmounts (otherwise every target app would stay ducked until the next click).
   useEffect(() => {
     const release = () => {
+      holdPointer.current=null;
       if (holdingRef.current) setHold(false);
     };
     const onVisibility = () => {
       if (document.visibilityState !== "visible") release();
     };
     window.addEventListener("blur", release);
+    window.addEventListener("pagehide", release);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("blur", release);
+      window.removeEventListener("pagehide", release);
       document.removeEventListener("visibilitychange", onVisibility);
       release();
     };
@@ -224,7 +242,8 @@ export function MiniHud() {
       <button
         type="button"
         onPointerDown={(e) => {
-          if (e.button !== 0) return;
+          if (e.button !== 0||holdPointer.current!==null) return;
+          holdPointer.current=e.pointerId;
           try {
             e.currentTarget.setPointerCapture(e.pointerId);
           } catch {
@@ -232,9 +251,10 @@ export function MiniHud() {
           }
           setHold(true);
         }}
-        onPointerUp={() => setHold(false)}
-        onPointerCancel={() => setHold(false)}
-        onLostPointerCapture={() => setHold(false)}
+        onPointerUp={(e) => {if(holdPointer.current===e.pointerId){holdPointer.current=null;setHold(false);}}}
+        onPointerCancel={(e) => {if(holdPointer.current===e.pointerId){holdPointer.current=null;setHold(false);}}}
+        onLostPointerCapture={(e) => {if(holdPointer.current===e.pointerId){holdPointer.current=null;setHold(false);}}}
+        onPointerLeave={(e) => {if(holdPointer.current===e.pointerId&&!e.currentTarget.hasPointerCapture(e.pointerId)){holdPointer.current=null;setHold(false);}}}
         title={t(lang, "holdDuckTestBtn")}
         className={`h-7 px-1.5 rounded-sm border text-[9px] mono-num font-bold tracking-wider shrink-0 transition-colors ${
           duckActive || holdingDuck

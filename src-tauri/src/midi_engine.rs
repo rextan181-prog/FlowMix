@@ -1,3 +1,6 @@
+#[cfg(feature="midi-surface-v2")]
+#[path="midi_surface.rs"]
+pub(crate) mod surface;
 use crate::audio_engine::AudioHandle;
 use crate::hotkeys::show_osd_overlay;
 use crate::models::{
@@ -17,6 +20,8 @@ use windows::Win32::Media::Audio::{
     midiInStop, CALLBACK_FUNCTION, HMIDIIN, MIDIINCAPSW,
 };
 use windows::Win32::Media::MM_MIM_DATA;
+#[cfg(feature="midi-surface-v2")]
+use windows::Win32::Media::MM_MIM_CLOSE;
 
 #[derive(Debug, Clone)]
 pub struct DecodedMidi {
@@ -29,6 +34,8 @@ pub struct DecodedMidi {
 
 #[derive(Debug, Clone)]
 struct RawMidiMsg {
+    #[cfg(feature="midi-surface-v2")]
+    received_at: Instant,
     device_name: String,
     packed: usize,
 }
@@ -109,18 +116,26 @@ pub fn list_midi_input_devices() -> Vec<MidiDeviceInfo> {
 }
 
 struct MidiCallbackCtx {
+    #[cfg(feature="midi-surface-v2")]
+    closed: Arc<AtomicBool>,
     tx: SyncSender<RawMidiMsg>,
     device_name: String,
 }
 
 struct OpenMidiDevice {
+    #[cfg(feature="midi-surface-v2")]
+    closed: Arc<AtomicBool>,
     handle: HMIDIIN,
     ctx_ptr: *mut MidiCallbackCtx,
 }
 
 impl OpenMidiDevice {
     fn open(dev: &MidiDeviceInfo, tx: &SyncSender<RawMidiMsg>) -> Option<Self> {
+        #[cfg(feature="midi-surface-v2")]
+        let closed=Arc::new(AtomicBool::new(false));
         let ctx = Box::new(MidiCallbackCtx {
+            #[cfg(feature="midi-surface-v2")]
+            closed: closed.clone(),
             tx: tx.clone(),
             device_name: dev.name.clone(),
         });
@@ -146,13 +161,16 @@ impl OpenMidiDevice {
         if unsafe { midiInStart(handle) } != 0 {
             unsafe {
                 let _ = midiInReset(handle);
-                let _ = midiInClose(handle);
-                drop(Box::from_raw(ctx_ptr));
+                // A failed close may still own the callback context. Do not free it early.
+                if midiInClose(handle)==0 {drop(Box::from_raw(ctx_ptr));}
             }
             return None;
         }
 
-        Some(Self { handle, ctx_ptr })
+        Some(Self { handle, ctx_ptr,
+            #[cfg(feature="midi-surface-v2")]
+            closed,
+        })
     }
 }
 
@@ -161,8 +179,7 @@ impl Drop for OpenMidiDevice {
         unsafe {
             let _ = midiInStop(self.handle);
             let _ = midiInReset(self.handle);
-            let _ = midiInClose(self.handle);
-            if !self.ctx_ptr.is_null() {
+            if midiInClose(self.handle)==0 && !self.ctx_ptr.is_null() {
                 drop(Box::from_raw(self.ctx_ptr));
             }
         }
@@ -177,11 +194,14 @@ unsafe extern "system" fn midi_in_proc(
     dw_param1: usize,
     _dw_param2: usize,
 ) {
-    if w_msg != MM_MIM_DATA || dw_instance == 0 {
-        return;
-    }
+    if dw_instance==0 {return;}
     let ctx = &*(dw_instance as *const MidiCallbackCtx);
+    #[cfg(feature="midi-surface-v2")]
+    if w_msg==MM_MIM_CLOSE {ctx.closed.store(true,Ordering::Release);return;}
+    if w_msg!=MM_MIM_DATA {return;}
     let _ = ctx.tx.try_send(RawMidiMsg {
+        #[cfg(feature="midi-surface-v2")]
+        received_at: Instant::now(),
         device_name: ctx.device_name.clone(),
         packed: dw_param1,
     });
@@ -189,6 +209,8 @@ unsafe extern "system" fn midi_in_proc(
 
 #[derive(Clone)]
 pub struct MidiHandle {
+    #[cfg(feature="midi-surface-v2")]
+    pub(crate) surface:surface::Control,
     stop_flag: Arc<AtomicBool>,
     learn_active: Arc<AtomicBool>,
     reload_flag: Arc<AtomicBool>,
@@ -215,12 +237,16 @@ impl MidiHandle {
         let d1 = (number.min(127) as usize) << 8;
         let d2 = (value.min(127) as usize) << 16;
         let _ = self.sim_tx.try_send(RawMidiMsg {
+            #[cfg(feature="midi-surface-v2")]
+            received_at: Instant::now(),
             device_name: "Virtual MIDI Controller".to_string(),
             packed: status | d1 | d2,
         });
     }
 
     pub fn shutdown(&self) {
+        #[cfg(feature="midi-surface-v2")]
+        let _=self.surface.configure(None);
         self.stop_flag.store(true, Ordering::Release);
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
@@ -240,6 +266,10 @@ pub fn spawn_midi_engine(
     let reload_flag = Arc::new(AtomicBool::new(true));
     let (raw_tx, raw_rx) = mpsc::sync_channel::<RawMidiMsg>(256);
 
+    #[cfg(feature="midi-surface-v2")]
+    let surface_control=surface::Control::default();
+    #[cfg(feature="midi-surface-v2")]
+    let worker_control=surface_control.clone();
     let handle_tx = raw_tx.clone();
     let stop_clone = Arc::clone(&stop_flag);
     let learn_clone = Arc::clone(&learn_active);
@@ -254,9 +284,22 @@ pub fn spawn_midi_engine(
             let mut button_latches: HashMap<(String, u8, MidiKind, u8), bool> = HashMap::new();
             let mut last_ui_emit = Instant::now() - Duration::from_secs(1);
 
+            #[cfg(feature="midi-surface-v2")]
+            let mut runner=surface::Runner::new(worker_control);
             while !stop_clone.load(Ordering::Acquire) {
                 let midi_enabled = shared_config.lock().midi.enabled;
 
+                #[cfg(feature="midi-surface-v2")]
+                if runner.selected() {
+                    open_devices.clear();last_dev_sig.clear();button_latches.clear();
+                    while raw_rx.try_recv().is_ok() {}
+                    learn_clone.store(false,Ordering::Release);
+                    runner.step(&audio,midi_enabled);
+                    reload_clone.store(true,Ordering::Release);
+                    continue;
+                } else if runner.release() {
+                    while raw_rx.try_recv().is_ok() {}
+                }
                 if !midi_enabled {
                     if !open_devices.is_empty() {
                         open_devices.clear();
@@ -270,6 +313,7 @@ pub fn spawn_midi_engine(
                     let sig: String = list.iter().map(|d| format!("{}:{}|", d.id, d.name)).collect();
                     if sig != last_dev_sig {
                         open_devices.clear();
+                        button_latches.clear();
                         for dev in &list {
                             if let Some(opened) = OpenMidiDevice::open(dev, &raw_tx) {
                                 open_devices.push(opened);
@@ -324,7 +368,11 @@ pub fn spawn_midi_engine(
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
 
+                let mut learned_in_this_batch=false;
                 for ev in ordered_events {
+                    if learned_in_this_batch {continue;}
+                    #[cfg(feature="midi-surface-v2")]
+                    if runner.selected() { break; }
                     let activity = MidiActivityEvent {
                         device_name: ev.device_name.clone(),
                         channel: ev.channel,
@@ -341,8 +389,13 @@ pub fn spawn_midi_engine(
                         };
                         if should_capture {
                             learn_clone.store(false, Ordering::Release);
+                            learned_in_this_batch=true;
+                            // Repeated Note On while a learned pad is held is not a new press.
+                            if ev.kind==MidiKind::Note && ev.value>0 {button_latches.insert((ev.device_name.clone(),ev.channel,ev.kind,ev.number),true);}
                             let _ = app.emit("midi://learned", &activity);
                         }
+                        // Learn is a capture operation, never an action on an existing binding.
+                        continue;
                     }
 
                     if ev.kind == MidiKind::Note || last_ui_emit.elapsed() >= Duration::from_millis(28) {
@@ -388,6 +441,8 @@ pub fn spawn_midi_engine(
         .map_err(|e| format!("Failed to spawn MIDI thread: {e}"))?;
 
     Ok(MidiHandle {
+        #[cfg(feature="midi-surface-v2")]
+        surface:surface_control,
         stop_flag,
         learn_active,
         reload_flag,
@@ -409,7 +464,7 @@ fn dispatch_midi_binding(
 ) {
     let unit_vol = midi_cc_to_unit_volume(ev.value);
     let latch_key = (ev.device_name.clone(), ev.channel, ev.kind, ev.number);
-    let is_pressed = ev.value >= 64;
+    let is_pressed = match ev.kind {MidiKind::Note=>ev.value>0,MidiKind::Cc=>ev.value>=64};
     let was_pressed = latches.get(&latch_key).copied().unwrap_or(false);
 
     match action {

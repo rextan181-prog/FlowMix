@@ -43,6 +43,18 @@ const PRIMARY =
 /** Stable errors from the import parser and endpoint transaction; other failures keep their details. */
 export function headphoneErrorText(language: AppLanguage, error: unknown): string {
   const raw = String(error);
+  const scopeErrors: Record<string, [string, string]> = {
+    eq_revision_changed: ["EQ changed since this action. Review the current settings and try again.", "EQ изменился после начала действия. Проверьте текущие настройки и повторите."],
+    eq_profile_changed: ["The active profile changed. Review the new profile before editing.", "Активный профиль изменился. Проверьте новый профиль перед редактированием."],
+    eq_profile_pending: ["Wait for the profile change to finish.", "Дождитесь завершения смены профиля."],
+    output_unavailable: ["The selected output is disconnected or unavailable.", "Выбранный выход отключён или недоступен."],
+    eq_output_attachment_unconfirmed: ["Confirm Equalizer APO for the selected output first.", "Сначала подтвердите подключение Equalizer APO для выбранного выхода."],
+    eq_scope_changed: ["The EQ mode changed. Review the current mode.", "Режим EQ изменился. Проверьте текущий режим."],
+    independent_eq_requires_device: ["Independent EQ edits require an explicit output.", "Для отдельного EQ необходимо явно выбрать выход."],
+  };
+  const errorKey = raw.split(":")[0];
+  const scopeMessage = Object.prototype.hasOwnProperty.call(scopeErrors, errorKey) ? scopeErrors[errorKey] : undefined;
+  if (scopeMessage) return tr(language, scopeMessage[0], scopeMessage[1]);
   const match = /(?:^|:\s*)([a-z_]+):(\d+)$/.exec(raw);
   if (!match) return raw;
   const messages: Record<string, [string, string]> = {
@@ -78,7 +90,7 @@ export function headphoneErrorText(language: AppLanguage, error: unknown): strin
     ],
     eq_superseded: ["A newer EQ status arrived. Review the current state before retrying.", "Получен более новый статус EQ. Перед повтором проверьте текущее состояние."],
   };
-  const entry = messages[match[1]];
+  const entry = Object.prototype.hasOwnProperty.call(messages, match[1]) ? messages[match[1]] : undefined;
   if (!entry) return raw;
   const message = tr(language, entry[0], entry[1]);
   return match[2] === "0" ? message : t(language, "aeLine").replace("{n}", match[2]) + ": " + message;
@@ -121,11 +133,12 @@ export function onlineAutoEqErrorText(language: AppLanguage, error: unknown): st
     online_preset_too_large: "aeOnlinePresetTooLarge",
     online_preset_invalid: "aeOnlinePresetInvalid",
   };
-  const key = messages[code] ?? "aeOnlinePresetUnavailable";
+  const key = Object.prototype.hasOwnProperty.call(messages, code) ? messages[code] : "aeOnlineRequestFailed";
   const detail = details.join(":").trim();
-  // Only surface known static parser codes; never print an arbitrary remote body or URL.
-  const parserDetail = key === "aeOnlinePresetInvalid" && /^[a-z_]+:\d+$/.test(detail)
+  // Only surface translated static parser codes; never print an unknown IPC error, remote body or URL.
+  const translated = key === "aeOnlinePresetInvalid" && /^[a-z_]+:\d+$/.test(detail)
     ? headphoneErrorText(language, detail) : "";
+  const parserDetail = translated === detail ? "" : translated;
   return t(language, key) + (parserDetail ? " " + parserDetail : "");
 }
 
@@ -135,6 +148,8 @@ function isOnlineCorrection(correction: HeadphoneCorrection): boolean {
 
 export interface HeadphoneCorrectionPanelProps {
   language: AppLanguage;
+  independent?: boolean;
+  readOnly?: boolean;
   deviceId: string | null;
   deviceName: string | null;
   correction: HeadphoneCorrection | null;
@@ -150,6 +165,8 @@ export interface HeadphoneCorrectionPanelProps {
 
 export function HeadphoneCorrectionPanel({
   language,
+  independent = false,
+  readOnly = false,
   deviceId,
   deviceName,
   correction,
@@ -194,8 +211,8 @@ export function HeadphoneCorrectionPanel({
   const statusMatchesOutput = Boolean(deviceId) && status?.output_id === deviceId;
   const currentStatus = statusMatchesOutput ? status : null;
   const busy = localBusy || mutationPending;
-  const canAct = statusMatchesOutput && !busy;
-  const applyBlocked = !deviceId ? t(language, "aeNoOutput") :
+  const canAct = statusMatchesOutput && !busy && !readOnly;
+  const applyBlocked = readOnly ? tr(language, "Selected output not ready for changes", "Выбранный выход пока недоступен для изменений") : !deviceId ? t(language, "aeNoOutput") :
     !currentStatus ? t(language, "aeChecking") :
     !currentStatus.installed ? t(language, "eqErrNotInstalled") :
     currentStatus.error ? t(language, "eqErrWrite") + ": " + currentStatus.error :
@@ -515,8 +532,8 @@ export function HeadphoneCorrectionPanel({
   const savedActive = Boolean(correction?.enabled && correctionWriteConfirmed(deviceId, currentStatus, eqApoEnabled));
 
   return (
-    <section className="rounded border border-studio-border bg-studio-strip/50 p-2.5 flex flex-col gap-2 text-xs">
-      <div className="flex items-start justify-between gap-2 flex-wrap">
+    <section className="fp-correction rounded border border-studio-border bg-studio-strip/50 p-2.5 flex flex-col gap-2 text-xs">
+      <div className="fp-correction-head flex items-start justify-between gap-2 flex-wrap">
         <div className="min-w-0 flex-1">
           <h3 className="flex items-center gap-1.5 font-semibold text-studio-text">
             <Headphones className="w-4 h-4 text-studio-accent shrink-0" aria-hidden="true" />
@@ -525,9 +542,9 @@ export function HeadphoneCorrectionPanel({
           <div className="mt-1 text-[11px] text-studio-muted break-words">
             {deviceName || t(language, "aeNoOutput")}
           </div>
-          <p className="text-[10px] text-studio-dim mt-0.5">{t(language, "aeOnlyHere")}</p>
+          <p className="text-[10px] text-studio-dim mt-0.5">{independent ? tr(language, "Correction is saved for this device across profiles. Manual EQ is stored separately per output and profile.", "Коррекция хранится для этого устройства во всех профилях. Ручной EQ хранится отдельно для выхода и профиля.") : t(language, "aeOnlyHere")}</p>
         </div>
-        <div className="flex gap-2 items-center flex-wrap">
+        <div className="fp-opra flex gap-2 items-center flex-wrap">
           <button type="button" className="rounded bg-white px-1 py-0.5" onClick={() => void openLink(OPRA_URL)}
             aria-label={tr(language, "Open OPRA project website", "Открыть сайт проекта OPRA")}>
             <img src={opraLogo} alt="OPRA by Roon" className="h-[18px] w-auto max-w-[108px] object-contain" />
@@ -720,10 +737,10 @@ export function HeadphoneCorrectionPanel({
                 onClick={() => void runAction({ kind: "enable", enabled: !correction.enabled })}>
                 {correction.enabled ? t(language, "aeDisable") : t(language, "aeEnable")}
               </button>
-              <button type="button" className={BUTTON} disabled={!canAct}
+              {!independent && <button type="button" className={BUTTON} disabled={!canAct}
                 onClick={() => void runAction({ kind: "forget" })}>
                 {tr(language, "Forget", "Удалить коррекцию")}
-              </button>
+              </button>}
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap">

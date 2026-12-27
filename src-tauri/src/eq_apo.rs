@@ -359,6 +359,11 @@ fn managed_levels(raw: &str, output: Option<&str>) -> (Option<f32>, bool) {
     let body = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let Ok(range) = managed_range(body) else { return (None, false) };
     if range.is_empty() { return (None, false) }
+    if body[range.clone()].lines().any(|s| s == INDEPENDENT_MARKER) {
+        // A per-device manual layer also has a Device selector. Only an exact
+        // independent receipt can establish that a correction was written.
+        return (None, false);
+    }
     let target = output.and_then(endpoint_guid);
     let (mut selected, mut correction, mut db) = (true, false, 0.0_f32);
     for line in body[range].lines() {
@@ -400,6 +405,7 @@ pub fn written_band(band: &EqBandConfig) -> Option<EqBandConfig> {
 /// Evaluates exact RBJ Audio EQ Cookbook magnitude gain (dB) of a single band at frequency `f_hz`
 /// (`fs = 48000 Hz`), matching Equalizer APO `PK` / `LSC` / `HSC` biquads. Callers pass bands
 /// normalized by [`written_band`].
+#[cfg(test)]
 pub fn eval_band_db_at(band: &EqBandConfig, f_hz: f64, fs: f64) -> f64 {
     if !band.enabled || band.gain_db.abs() < 0.01 {
         return 0.0;
@@ -464,47 +470,11 @@ pub fn eval_band_db_at(band: &EqBandConfig, f_hz: f64, fs: f64) -> f64 {
     10.0 * mag_sq.log10()
 }
 
-/// Computes compensating Preamp (dB, <= 0.0) from the actual peak of the summed EQ magnitude curve
-/// across `20 Hz .. 20 kHz`, accurately accounting for adjacent band overlap.
+/// Automatic attenuation for the exact rounded manual filters written to APO.
+/// The backend uses a rate-independent upper bound, not a 48 kHz-only preview.
 pub fn compute_summed_auto_preamp_db(bands: &[EqBandConfig]) -> f32 {
-    const BINS: usize = 160;
-    const FS: f64 = 48000.0;
-    /// Safety margin so rounding in Equalizer APO never leaves a fraction of a dB of clipping.
-    const MARGIN_DB: f64 = 0.1;
-    let f_min = 20.0_f64;
-    let f_max = 20000.0_f64;
-    let written: Vec<EqBandConfig> = bands.iter().filter_map(written_band).collect();
-    if written.is_empty() {
-        return 0.0;
-    }
-    let sum_at = |f: f64| -> f64 { written.iter().map(|b| eval_band_db_at(b, f, FS)).sum() };
-
-    // Coarse log grid plus every band centre (narrow peaks can sit between grid points).
-    let mut candidates: Vec<f64> = (0..BINS)
-        .map(|i| f_min * (f_max / f_min).powf((i as f64) / ((BINS - 1) as f64)))
-        .collect();
-    candidates.extend(written.iter().map(|b| b.freq_hz as f64));
-    let (mut best_f, mut best_db) = (f_min, f64::MIN);
-    for f in candidates {
-        let db = sum_at(f);
-        if db > best_db {
-            best_db = db;
-            best_f = f;
-        }
-    }
-    // Refine around the best point (± one grid step) for overlapping bands.
-    let step = (f_max / f_min).powf(1.0 / ((BINS - 1) as f64));
-    let (lo, hi) = ((best_f / step).max(f_min), (best_f * step).min(f_max));
-    for i in 0..=64 {
-        let f = lo * (hi / lo).powf(i as f64 / 64.0);
-        best_db = best_db.max(sum_at(f));
-    }
-
-    if best_db <= 0.05 {
-        0.0
-    } else {
-        -((best_db + MARGIN_DB) as f32).min(24.0)
-    }
+    let written: Vec<_> = bands.iter().filter_map(written_band).collect();
+    rate_robust_auto_preamp_db(&written)
 }
 
 /// RBJ magnitude in bilinear-transform coordinates. Sampling log(tan(pi*f/fs))
@@ -531,9 +501,13 @@ impl Response {
     }
 
     fn db(&self, t: f64) -> f64 {
-        let a = self.a;
         // A high shelf is a low shelf with inverted frequency ratio.
         let x = if self.shelf == 1 { self.center / t } else { t / self.center };
+        self.db_ratio(x)
+    }
+
+    fn db_ratio(&self, x: f64) -> f64 {
+        let a = self.a;
         if x.is_infinite() {
             return 0.0;
         }
@@ -598,6 +572,99 @@ pub fn correction_preamp_db(bands: &[EqBandConfig]) -> f32 {
     } else {
         -((peak + 0.1) as f32)
     }
+}
+
+/// Rate-independent conservative upper bound for a cascade of valid RBJ filters.
+/// The filter centres must be below Nyquist (otherwise actual APO behavior is
+/// unverified). For 0 < f < Fc, tan(pi*f/fs)/tan(pi*Fc/fs) lies in [0,f/Fc];
+/// for f > Fc it lies in [f/Fc,infinity]. These inequalities follow from the
+/// monotone tan(x)/x on (0,pi/2). Tighten the other endpoint with the minimum
+/// valid Nyquist (highest active centre): tan(a*x)/tan(b*x) is monotonic on
+/// their common valid interval because y/sin(y) increases on (0,pi).
+/// Bound each response on those intervals rather
+/// than silently assuming one sample rate. Include all band centres and bound
+/// whole log-frequency bins, not just samples, so narrow between-bin peaks
+/// cannot escape. A negative PK contributes at most zero; shelves can overshoot
+/// in either direction, so their analytic stationary points must be included.
+/// Exactly reciprocal pairs cancel at every valid sample rate; remove these
+/// only from the headroom calculation, never from the written filter list.
+/// Independently bounded overlapping filters can produce extra attenuation,
+/// especially when an unrelated cut would mask a boost at only some rates.
+/// The verified written gain, not the graph's 48 kHz preview, is authoritative.
+pub fn rate_robust_auto_preamp_db(bands: &[EqBandConfig]) -> f32 {
+    let active: Vec<_> = bands.iter().filter(|b| b.enabled && b.gain_db != 0.0).collect();
+    let mut cancelled = vec![false; active.len()];
+    for (i, b) in active.iter().enumerate() {
+        if cancelled[i] { continue; }
+        if let Some(j) = ((i + 1)..active.len()).find(|&j| {
+            !cancelled[j] && b.kind == active[j].kind && b.freq_hz == active[j].freq_hz
+                && b.q == active[j].q && b.gain_db == -active[j].gain_db
+        }) {
+            cancelled[i] = true;
+            cancelled[j] = true;
+        }
+    }
+    let curves: Vec<_> = active.iter().enumerate().filter(|(i, _)| !cancelled[*i])
+        .map(|(_, b)| (b.freq_hz as f64, Response::new(b))).collect();
+    if curves.is_empty() { return 0.0; }
+
+    // For positive PKs and shelf filters, bound a ratio interval analytically.
+    // Squared ratio y=x^2: the shelf derivative is proportional to
+    // b*y^2 + 2*(1+a^2)*y + b, where b=a*(1/q^2-2).
+    fn interval_peak(curve: &Response, lo: f64, hi: f64) -> f64 {
+        let mut peak = curve.db_ratio(lo).max(curve.db_ratio(hi));
+        if curve.shelf == 0 {
+            if lo <= 1.0 && hi >= 1.0 { peak = peak.max(curve.db_ratio(1.0)); }
+        } else {
+            let a = curve.a;
+            let b = a * (1.0 / (curve.q * curve.q) - 2.0);
+            let s = 1.0 + a * a;
+            let disc = s * s - b * b;
+            if b < 0.0 && disc >= 0.0 {
+                // Stable small root; the other root is its reciprocal.
+                let small = -b / (s + disc.sqrt());
+                for x in [small.sqrt(), 1.0 / small.sqrt()] {
+                    if lo <= x && x <= hi { peak = peak.max(curve.db_ratio(x)); }
+                }
+            }
+        }
+        peak
+    }
+
+    let mut frequencies: Vec<f64> = (0..=512).map(|i| (1.0e5_f64).powf(i as f64 / 512.0)).collect();
+    frequencies.extend(curves.iter().map(|(fc, _)| *fc));
+    frequencies.push(0.0);
+    frequencies.push(f64::INFINITY);
+    frequencies.sort_unstable_by(f64::total_cmp);
+    frequencies.dedup();
+    let min_nyquist = curves.iter().map(|(fc, _)| *fc).fold(0.0_f64, f64::max);
+    let mut peak = 0.0_f64;
+    for pair in frequencies.windows(2) {
+        let mut total = 0.0;
+        for (fc, curve) in &curves {
+            let (mut lo, mut hi) = if pair[1] <= *fc {
+                let lower = if *fc < min_nyquist {
+                    (PI * pair[0] / (2.0 * min_nyquist)).tan()
+                        / (PI * fc / (2.0 * min_nyquist)).tan()
+                } else { 0.0 };
+                (lower, pair[1] / fc)
+            } else if pair[0] >= *fc {
+                let upper = if pair[1] < min_nyquist {
+                    (PI * pair[1] / (2.0 * min_nyquist)).tan()
+                        / (PI * fc / (2.0 * min_nyquist)).tan()
+                } else { f64::INFINITY };
+                (pair[0] / fc, upper)
+            } else {
+                (0.0, f64::INFINITY)
+            };
+            if curve.shelf == 1 {
+                (lo, hi) = (1.0 / hi, 1.0 / lo);
+            }
+            total += interval_peak(curve, lo, hi);
+        }
+        peak = peak.max(total);
+    }
+    if peak <= 1e-8 { 0.0 } else { -((peak + 0.1) as f32) }
 }
 
 fn global_preamp_cents(bands: &[EqBandConfig], auto_preamp: bool) -> i32 {
@@ -750,17 +817,11 @@ fn correction_lines(
     if auto_preamp {
         let mut combined: Vec<_> = bands.iter().filter_map(written_band).collect();
         combined.extend(correction.bands.iter().filter(|b| b.enabled).cloned());
-        total = total.min(correction_preamp_db(&combined));
+        total = total.min(rate_robust_auto_preamp_db(&combined));
     }
     // APO adds preamps. Only compensate attenuation actually written above.
     // Treat f32 noise around an exact hundredth as that hundredth.
-    let cents = total.min(0.0) * 100.0;
-    let total_cents = if (cents - cents.round()).abs() < 0.0005 {
-        cents.round()
-    } else {
-        cents.floor()
-    };
-    let delta = total_cents as i32 - global_cents;
+    let delta = rounded_attenuation_cents(total) - global_cents;
     let mut lines = vec![format!("Device: {guid}"), "Channel: all".into()];
     if delta != 0 {
         lines.push(format!("Preamp: {:.2} dB", delta as f64 / 100.0));
@@ -779,6 +840,231 @@ fn correction_lines(
     Ok(lines)
 }
 
+// An independent block is recognizable without guessing from a Device: line
+// (which may be either a manual layer or a headphone correction).
+const INDEPENDENT_MARKER: &str = "# FlowMix independent output EQ v1";
+const CORRECTION_MARKER: &str = "# FlowMix headphone correction";
+
+/// A receipt describes exact config.txt read-back, not device presence, APO
+/// attachment, or proof that Windows is currently rendering sound through it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct IndependentWriteReceipt {
+    pub outputs: std::collections::BTreeMap<String, IndependentWrittenOutput>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct IndependentWrittenOutput {
+    pub manual_written: bool,
+    pub correction_written: bool,
+    pub preamp_db: f32,
+}
+
+/// All new-scope writes and transitions share this rule, including clearing
+/// the block entirely. A following user directive might inherit selectors.
+fn strict_managed_tail(existing: &str) -> Result<(&str, std::ops::Range<usize>), String> {
+    let body = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let range = managed_range(body)?;
+    if range.end != body.len() {
+        return Err("The FlowMix-managed EQ block must be last in config.txt. Review the rules below it in Equalizer APO and preserve their device/channel scope before retrying; no changes made".into());
+    }
+    // A CR-only file may hide APO lines from our LF-oriented marker scanner.
+    if body.as_bytes().iter().enumerate().any(|(i, b)| {
+        *b == b'\r' && body.as_bytes().get(i + 1) != Some(&b'\n')
+    }) || body.contains('\0') {
+        return Err("Unsupported Equalizer APO config.txt encoding or line endings".into());
+    }
+    Ok((body, range))
+}
+
+fn independent_config(
+    existing: &str,
+    plan: &crate::output_eq::IndependentOutputPlan,
+) -> Result<(String, IndependentWriteReceipt), String> {
+    use crate::output_eq::{canonical_output_id, MAX_OUTPUT_EQ};
+
+    let (body, range) = strict_managed_tail(existing)?;
+    // Per-map limits: the union can have one set of manual-only devices and
+    // another of correction-only devices. The planner already bounded each.
+    if plan.outputs.len() > MAX_OUTPUT_EQ * 2 || plan.unresolved_corrections.len() > MAX_OUTPUT_EQ {
+        return Err("too_many_output_eq_entries".into());
+    }
+    if plan.unresolved_corrections.iter().any(|id| canonical_output_id(id).as_ref() != Some(id)) {
+        return Err("invalid_output_eq".into());
+    }
+
+    let mut receipt = IndependentWriteReceipt::default();
+    let mut lines = Vec::new();
+    for (id, layer) in &plan.outputs {
+        if canonical_output_id(id).as_ref() != Some(id) {
+            return Err("invalid_output_eq".into());
+        }
+        let guid = endpoint_guid(id).ok_or("invalid_output_eq")?;
+        if !crate::output_eq::valid_manual_bands(&layer.bands) {
+            return Err("invalid_output_eq".into());
+        }
+        let correction = layer.correction.as_ref();
+        if correction.is_some_and(|c| !c.enabled || !c.is_valid())
+            || (correction.is_some() && (layer.before || plan.unresolved_corrections.contains(id)))
+        {
+            return Err("invalid_output_correction".into());
+        }
+        let manual: Vec<_> = layer.bands.iter().filter(|_| layer.manual_enabled)
+            .filter_map(written_band).collect();
+        if manual.is_empty() && correction.is_none() {
+            continue;
+        }
+        let mut filters = manual.clone();
+        let imported_db = correction.map_or(0.0, |c| c.preamp_db);
+        if let Some(c) = correction {
+            filters.extend(c.bands.iter().cloned());
+        }
+        // Compensate the combined transfer function of THIS device, once.
+        // Do not cap an overlapping set of boosts at the legacy -24 dB limit.
+        let db = if layer.auto_preamp {
+            imported_db.min(rate_robust_auto_preamp_db(&filters))
+        } else {
+            imported_db
+        };
+        let cents = rounded_attenuation_cents(db);
+        if lines.is_empty() {
+            lines.push(INDEPENDENT_MARKER.to_owned());
+        }
+        lines.push(format!("Device: {guid}"));
+        lines.push("Channel: all".into());
+        if cents != 0 {
+            lines.push(format!("Preamp: {:.2} dB", f64::from(cents) / 100.0));
+        }
+        lines.extend(manual_lines(&manual, 0));
+        if let Some(c) = correction {
+            lines.push(CORRECTION_MARKER.into());
+            for b in &c.bands {
+                // is_valid accepts only our three numeric filter kinds, never
+                // a raw APO directive, device name, Include, or model label.
+                lines.push(format!(
+                    "Filter: ON {} Fc {} Hz Gain {:+} dB Q {}",
+                    b.kind, b.freq_hz, b.gain_db, b.q
+                ));
+            }
+        }
+        receipt.outputs.insert(id.clone(), IndependentWrittenOutput {
+            manual_written: !manual.is_empty(),
+            correction_written: correction.is_some(),
+            preamp_db: cents as f32 / 100.0,
+        });
+    }
+    Ok((replace_managed_lines(existing, body, range, lines), receipt))
+}
+
+fn rounded_attenuation_cents(db: f32) -> i32 {
+    let cents = db.min(0.0) * 100.0;
+    (if (cents - cents.round()).abs() < 0.0005 {
+        cents.round()
+    } else {
+        cents.floor()
+    }) as i32
+}
+
+fn independent_read(file: &Path) -> Result<String, String> {
+    fs::read_to_string(file).map_err(|e| format!("Cannot read Equalizer APO config.txt: {e}"))
+}
+
+/// Nonmutating status, including after restart. Never report planned values
+/// as written if even one byte of our generated block differs.
+pub(crate) fn verify_independent_plan(
+    config_dir: &Path,
+    plan: &crate::output_eq::IndependentOutputPlan,
+) -> Result<IndependentWriteReceipt, String> {
+    let _guard = EQ_WRITE_LOCK.lock();
+    let existing = independent_read(&config_dir.join("config.txt"))?;
+    verify_independent_snapshot(&existing, plan)
+}
+
+fn verify_independent_snapshot(
+    existing: &str,
+    plan: &crate::output_eq::IndependentOutputPlan,
+) -> Result<IndependentWriteReceipt, String> {
+    let (expected, receipt) = independent_config(existing, plan)?;
+    if expected != existing {
+        return Err("Equalizer APO independent output EQ is not confirmed on disk".into());
+    }
+    Ok(receipt)
+}
+
+/// The caller verifies current Windows endpoint/attachment for newly audible
+/// edits and compares its settings revision in save_settings. Never acquire
+/// this lock while holding a store lock needed by that callback.
+pub(crate) fn apply_independent_transaction(
+    generation: u64,
+    config_dir: &Path,
+    plan: &crate::output_eq::IndependentOutputPlan,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<IndependentWriteReceipt, String> {
+    let _guard = EQ_WRITE_LOCK.lock();
+    ensure_current_generation(generation)?;
+    let file = config_dir.join("config.txt");
+    let existing = independent_read(&file)?;
+    let (next, receipt) = independent_config(&existing, plan)?;
+    commit_strict_transaction(generation, &file, &existing, &next, || Ok(receipt), save_settings)
+}
+
+pub(crate) fn ensure_current_generation(generation: u64) -> Result<(), String> {
+    if generation != EQ_WRITE_REQUESTED.load(Ordering::Acquire) {
+        Err("Equalizer APO update superseded; retry".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Caller holds EQ_WRITE_LOCK. The same bytes checked for trailing rules are
+/// the compare-before-write/rollback bytes, never a fresh unchecked snapshot.
+fn commit_strict_transaction<T>(
+    generation: u64,
+    file: &Path,
+    existing: &str,
+    next: &str,
+    prepare_result: impl FnOnce() -> Result<T, String>,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<T, String> {
+    ensure_current_generation(generation)?;
+    commit_eq_file_with_policy(
+        existing, next, false,
+        || independent_read(file),
+        |data| {
+            let expected = if data == next { existing } else { next };
+            // Rollback still restores our own write even if a newer generation
+            // was reserved while committing settings.
+            if data == next { ensure_current_generation(generation)?; }
+            write_independent_if_unchanged(file, expected, data)
+        },
+        || {
+            let receipt = prepare_result()?;
+            // Prevent in-place editing or atomic replacement between exact
+            // read-back and the settings save. Windows sharing denial is a
+            // conflict (rollback), not permission to force a write.
+            let (_file_guard, confirmed) = read_without_writers(file, false)?;
+            if confirmed != next.as_bytes() {
+                return Err("Equalizer APO config changed before settings save; retry".into());
+            }
+            ensure_current_generation(generation)?;
+            save_settings()?;
+            Ok(receipt)
+        },
+    )
+}
+
+/// Lock a snapshot against writers. For a displaced backup only, allow
+/// renaming/deleting it while we verify and dispose of our own copy.
+fn read_without_writers(file: &Path, allow_delete: bool) -> Result<(fs::File, Vec<u8>), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let share = FILE_SHARE_READ.0 | if allow_delete { FILE_SHARE_DELETE.0 } else { 0 };
+    let mut f = fs::OpenOptions::new().read(true).share_mode(share).open(file)
+        .map_err(|e| format!("Cannot lock Equalizer APO file for verification: {e}"))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(|e| format!("Cannot verify Equalizer APO file: {e}"))?;
+    Ok((f, bytes))
+}
+
 fn updated_config(
     existing: &str,
     preset_rel: Option<&str>,
@@ -789,7 +1075,9 @@ fn updated_config(
 ) -> Result<String, String> {
     let body = existing.strip_prefix('\u{feff}').unwrap_or(existing);
     let range = managed_range(body)?;
-    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    if range.end != body.len() && body[range.clone()].lines().any(|s| s == INDEPENDENT_MARKER) {
+        strict_managed_tail(existing)?;
+    }
     let preset = checked_preset(preset_rel)?;
     let global = global_preamp_cents(bands, auto_preamp);
     let manual = manual_lines(bands, global);
@@ -809,6 +1097,16 @@ fn updated_config(
     if let Some(c) = correction.filter(|c| c.enabled) {
         lines.extend(correction_lines(c, active_output_id, bands, auto_preamp, global)?);
     }
+    Ok(replace_managed_lines(existing, body, range, lines))
+}
+
+fn replace_managed_lines(
+    existing: &str,
+    body: &str,
+    range: std::ops::Range<usize>,
+    mut lines: Vec<String>,
+) -> String {
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
     let mut result = existing[..existing.len() - body.len() + range.start].to_owned();
     let added_eol = body[range.clone()].lines().nth(1) == Some(ADDED_EOL);
     if !lines.is_empty() {
@@ -832,7 +1130,7 @@ fn updated_config(
         }
     }
     result.push_str(&body[range.end..]);
-    Ok(result)
+    result
 }
 
 #[cfg(test)]
@@ -918,20 +1216,45 @@ fn proposed_config(
 fn commit_eq_file<T>(
     existing: &str,
     next: &str,
+    read: impl FnMut() -> Result<String, String>,
+    write: impl FnMut(&str) -> Result<(), String>,
+    commit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    commit_eq_file_with_policy(existing, next, true, read, write, commit)
+}
+
+// A failed rename/restore is not proof of the old audible state. This
+// explicit suffix also covers an unverified strict write that returned Err.
+pub(crate) const EQ_STATE_UNCONFIRMED: &str =
+    "Equalizer APO file/audio state is unconfirmed; new filters may be active even though FlowMix did not commit the requested settings.";
+
+fn unconfirmed_eq_error(detail: String) -> String {
+    if detail.contains(EQ_STATE_UNCONFIRMED) {
+        detail
+    } else {
+        format!("{detail}; {EQ_STATE_UNCONFIRMED}")
+    }
+}
+
+fn commit_eq_file_with_policy<T>(
+    existing: &str,
+    next: &str,
+    rollback_on_write_error: bool,
     mut read: impl FnMut() -> Result<String, String>,
     mut write: impl FnMut(&str) -> Result<(), String>,
     commit: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     if read()? != existing { return Err("Equalizer APO config changed; retry".into()); }
     let changed = next != existing;
+    let mut wrote = false;
     let result = (|| {
-        if changed { write(next)?; }
+        if changed { write(next)?; wrote = true; }
         if read()? != next { return Err("Equalizer APO write could not be verified".into()); }
         commit()
     })();
     match result {
         Ok(value) => Ok(value),
-        Err(error) if changed => {
+        Err(error) if changed && (wrote || rollback_on_write_error) => {
             let rollback = (|| {
                 let actual = read()?;
                 if actual == existing { return Ok(()); }
@@ -944,9 +1267,15 @@ fn commit_eq_file<T>(
             })();
             match rollback {
                 Ok(()) => Err(error),
-                Err(rollback) => Err(format!("{error}; Equalizer APO rollback not confirmed: {rollback}")),
+                Err(rollback) => {
+                    let detail = format!("{error}; Equalizer APO rollback not confirmed: {rollback}");
+                    Err(if rollback_on_write_error { detail } else { unconfirmed_eq_error(detail) })
+                }
             }
         }
+        // The strict writer tags ambiguous *post-swap* outcomes itself.
+        // An ordinary CAS refusal before replacing the file must not carry
+        // that sticky marker, even when an external editor changed the bytes.
         Err(error) => Err(error),
     }
 }
@@ -996,6 +1325,178 @@ pub(crate) fn apply_correction_transaction(
             Ok(status)
         },
     )
+}
+
+/// Explicit return from per-output mode. Unlike ordinary legacy edits, also
+/// enforce a final managed block and an atomic, conditional replacement.
+pub(crate) fn apply_legacy_transition(
+    request: CorrectionTransaction<'_>,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<EqApoStatus, String> {
+    apply_legacy_verified(request, true, save_settings)
+}
+
+/// Restore legacy A/B with exact readback and conditional atomic replacement.
+/// Legacy mode historically permits user rules below its managed block. A reset
+/// does not migrate the scope or impose independent-mode layout restrictions.
+pub(crate) fn apply_legacy_reset(request: CorrectionTransaction<'_>) -> Result<EqApoStatus, String> {
+    apply_legacy_verified(request, false, || Ok(()))
+}
+
+fn apply_legacy_verified(
+    request: CorrectionTransaction<'_>,
+    require_tail: bool,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<EqApoStatus, String> {
+    let _guard = EQ_WRITE_LOCK.lock();
+    let CorrectionTransaction { generation, config_dir, preset_rel, bands, auto_preamp,
+        active_output_id, correction, require_attached } = request;
+    ensure_current_generation(generation)?;
+    let file = config_dir.join("config.txt");
+    let (existing, next) = proposed_config(config_dir, preset_rel, bands, auto_preamp,
+        active_output_id, correction)?;
+    if require_tail { strict_managed_tail(&existing)?; }
+    if require_attached && check_equalizer_apo_device_enabled(active_output_id) != Some(true) {
+        return Err("Equalizer APO attachment to this output is not confirmed".into());
+    }
+    commit_strict_transaction(generation, &file, &existing, &next, || {
+        let status = probe_eq_apo_dir_for_device(config_dir, active_output_id);
+        if let Some(error) = &status.error { return Err(error.clone()); }
+        if !status.installed || status.correction_written != correction.is_some_and(|c| c.enabled) {
+            return Err("Equalizer APO legacy correction write was not confirmed".into());
+        }
+        if require_attached && status.active_device_apo_enabled != Some(true) {
+            return Err("Equalizer APO attachment to this output is not confirmed".into());
+        }
+        Ok(status)
+    }, save_settings)
+}
+
+/// Also keep the bytes displaced by the *actual* Windows replace. The normal
+/// two reads catch cooperative editors; the backup closes the smaller race
+/// with an editor that atomically renames a new config between read and swap.
+/// If multiple external editors contend, preserve their recovery copy and
+/// report the conflict rather than repeatedly overwriting the live file.
+fn write_independent_if_unchanged(
+    file: &Path,
+    expected: &str,
+    contents: &str,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, ReplaceFileW, MOVEFILE_WRITE_THROUGH};
+
+    let disputed = std::cell::Cell::new(false);
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = file.parent().ok_or("Missing Equalizer APO config folder")?;
+    // Only operate on fresh files we created. Never truncate someone's
+    // existing .tmp or backup; do not recursively remove a shared directory.
+    let stage = dir.join(format!(".flowmix-eq-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos(),
+        STAGE_SEQ.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir(&stage).map_err(|e| format!("Cannot create atomic EQ staging directory: {e}"))?;
+    // Do not expose recovery files as selectable APO presets.
+    let staged = stage.join("new.stage");
+    let displaced = stage.join("displaced.bak");
+    let intervening = stage.join("intervening.bak");
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let replace = |source: &Path, backup: &Path| -> Result<(), String> {
+        let (dst, src, bak) = (wide(file), wide(source), wide(backup));
+        // No ignore-ACL-merge flag, MoveFileEx fallback, or in-place write.
+        unsafe {
+            ReplaceFileW(PCWSTR(dst.as_ptr()), PCWSTR(src.as_ptr()), PCWSTR(bak.as_ptr()),
+                Default::default(), None, None)
+        }.map_err(|e| format!("Cannot atomically replace Equalizer APO config.txt: {e}"))
+    };
+    let conflict = || unconfirmed_eq_error(format!(
+        "Equalizer APO replacement could not be verified or safely restored. Close any external EQ editor and review config.txt and the retained recovery files before retrying: {}",
+        stage.display()
+    ));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&staged)
+            .map_err(|e| format!("Cannot stage Equalizer APO config: {e}"))?;
+        f.write_all(contents.as_bytes()).and_then(|_| f.sync_all())
+            .map_err(|e| format!("Cannot finish staging Equalizer APO config: {e}"))?;
+        drop(f);
+        if independent_read(file)? != expected {
+            return Err("Equalizer APO config changed; retry".into());
+        }
+        if let Err(e) = replace(&staged, &displaced) {
+            // Certain Windows failures move the original before returning an
+            // error. Never remove this backup or try a blind overwrite.
+            if displaced.try_exists().unwrap_or(true) {
+                disputed.set(true);
+                // ReplaceFileW can move the original to its backup and then
+                // fail (ERROR_UNABLE_TO_MOVE_REPLACEMENT_2). Restore a missing
+                // pathname without REPLACE_EXISTING: a new external file wins.
+                if matches!(file.try_exists(), Ok(false)) {
+                    if let Ok((_backup_guard, previous)) = read_without_writers(&displaced, true) {
+                        let (src, dst) = (wide(&displaced), wide(file));
+                        if unsafe { MoveFileExW(PCWSTR(src.as_ptr()), PCWSTR(dst.as_ptr()),
+                            MOVEFILE_WRITE_THROUGH) }.is_ok()
+                        {
+                            if fs::read(file).is_ok_and(|bytes| bytes == previous) {
+                                return Err(format!("{e}; displaced original restored at config.txt"));
+                            }
+                            return Err(unconfirmed_eq_error(format!("{e}; original moved back to config.txt but read-back failed; inspect {}", stage.display())));
+                        }
+                    }
+                }
+                return Err(format!("{e}; {}", conflict()));
+            }
+            return Err(e);
+        }
+        let (backup_guard, previous) = match read_without_writers(&displaced, true) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                // The swap succeeded, but a writer may still hold (and
+                // modify) the old file across rename. Restoring any snapshot
+                // now would be blind. Keep its bytes; report the indeterminate
+                // audible/file state, and never write settings or retry here.
+                disputed.set(true);
+                return Err(format!("{e}; {}", conflict()));
+            }
+        };
+        if previous == expected.as_bytes() {
+            // No writer can acquire a write handle before deletion, so the
+            // inspected backup cannot be edited out from under that check.
+            if let Err(e) = fs::remove_file(&displaced) {
+                tracing::warn!("EQ: could not dispose of verified backup: {e}");
+            }
+            return Ok(());
+        }
+        drop(backup_guard);
+        // The displaced file is authoritative, even when it is binary. If
+        // ours is still live, swap the real original back. Capture anything
+        // moved by a second simultaneous edit rather than deleting it.
+        disputed.set(true);
+        if independent_read(file).is_ok_and(|s| s == contents)
+            && replace(&displaced, &intervening).is_ok()
+        {
+            if let Ok((_guard, intervening_bytes)) = read_without_writers(&intervening, true) {
+                if intervening_bytes == contents.as_bytes() &&
+                    read_without_writers(file, false).is_ok_and(|(_f, bytes)| bytes == previous)
+                {
+                    // Confirm both the displaced bytes and the restored
+                    // bytes before deleting our now-obsolete copy.
+                    let _ = fs::remove_file(&intervening);
+                    drop(_guard);
+                    let _ = fs::remove_dir(&stage);
+                    return Err("External Equalizer APO edit detected and restored; retry".into());
+                }
+            }
+        }
+        Err(conflict())
+    })();
+    if !disputed.get() {
+        let _ = fs::remove_file(&staged);
+        // The backup was already checked and deleted while denying write
+        // access; don't delete a retained backup after releasing that guard.
+        let _ = fs::remove_dir(&stage);
+    }
+    result
 }
 
 /// Equalizer APO reloads `config.txt` as soon as it changes; a truncate-then-write would let it
@@ -1126,6 +1627,280 @@ mod tests {
             let db = l.strip_prefix("Preamp: ")?.strip_suffix(" dB")?;
             Some((db.parse::<f64>().unwrap() * 100.0).round() as i32)
         }).collect()
+    }
+
+    const OUT_A: &str = "{0.0.0.00000000}.{12345678-90ab-cdef-1234-567890abcdef}";
+    const OUT_B: &str = "{0.0.0.00000000}.{87654321-4321-4321-4321-0987654321ab}";
+
+    fn independent_fixture() -> crate::output_eq::IndependentOutputPlan {
+        use crate::output_eq::{IndependentOutputPlan, OutputEqLayer};
+        let mut plan = IndependentOutputPlan::default();
+        for (id, freq, gain) in [(OUT_B, 2400.0_f32, -4.0_f32), (OUT_A, 400.4, 3.2)] {
+            let mut c = correction(); // Same model on two independent outputs.
+            c.bands = vec![band("PK", freq.round(), gain * 2.0, 1.0)];
+            plan.outputs.insert(id.into(), OutputEqLayer {
+                manual_enabled: true,
+                bands: vec![band("PK", freq, gain, 0.758)],
+                auto_preamp: true,
+                correction: Some(c),
+                before: false,
+            });
+        }
+        plan
+    }
+
+    fn device_section<'a>(text: &'a str, id: &str) -> &'a str {
+        let marker = format!("Device: {}\n", endpoint_guid(id).unwrap());
+        text.split_once(&marker).unwrap().1.split("Device: ").next().unwrap()
+            .split(END_MARKER).next().unwrap()
+    }
+
+    #[test]
+    fn independent_render_isolated_even_for_identical_model_names() {
+        let mut plan = independent_fixture();
+        let (raw, receipt) = independent_config("", &plan).unwrap();
+        assert_eq!(verify_independent_snapshot(&raw, &plan).unwrap(), receipt);
+        assert!(raw.find(endpoint_guid(OUT_A).unwrap()).unwrap()
+            < raw.find(endpoint_guid(OUT_B).unwrap()).unwrap());
+        assert_eq!(raw.matches("Device: ").count(), 2);
+        assert!(!raw.contains("Device: all") && !raw.contains("Include:"));
+        assert!(!raw.contains("Test headphones")); // Labels don't become directives.
+        for id in [OUT_A, OUT_B] {
+            let section = device_section(&raw, id);
+            assert!(section.starts_with("Channel: all\n"));
+            assert_eq!(section.matches("Preamp: ").count(), 1);
+            assert_eq!(section.matches("Filter: ").count(), 2);
+            let out = &receipt.outputs[id];
+            assert!(out.manual_written && out.correction_written);
+        }
+        assert!(device_section(&raw, OUT_A).contains("400 Hz Gain +3.20 dB Q 0.76"));
+        assert!(!device_section(&raw, OUT_A).contains("2400 Hz"));
+        assert!(receipt.outputs[OUT_A].preamp_db < -9.5);
+        assert_eq!(receipt.outputs[OUT_B].preamp_db, -5.25);
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.before = true;
+        a.correction = None;
+        let (bypassed, after) = independent_config(&raw, &plan).unwrap();
+        assert_eq!(device_section(&raw, OUT_B), device_section(&bypassed, OUT_B));
+        assert_eq!(receipt.outputs[OUT_B], after.outputs[OUT_B]);
+        assert!(after.outputs[OUT_A].manual_written && !after.outputs[OUT_A].correction_written);
+        assert!(after.outputs[OUT_A].preamp_db > receipt.outputs[OUT_A].preamp_db);
+        assert_eq!(device_section(&bypassed, OUT_A).matches("Filter: ").count(), 1);
+        assert!(verify_independent_snapshot(&raw, &plan).is_err());
+    }
+
+    #[test]
+    fn independent_bypass_disabled_and_unresolved_never_become_global() {
+        let mut plan = independent_fixture();
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.correction = None;
+        a.manual_enabled = false;
+        a.before = true;
+        let b = plan.outputs.get_mut(OUT_B).unwrap();
+        b.correction = None;
+        plan.unresolved_corrections.insert(OUT_B.into());
+        let (raw, receipt) = independent_config("", &plan).unwrap();
+        assert_eq!(raw.matches("Device: ").count(), 1);
+        assert!(!raw.contains(endpoint_guid(OUT_A).unwrap()));
+        assert!(!raw.contains(CORRECTION_MARKER));
+        assert!(receipt.outputs[OUT_B].manual_written);
+        assert!(!receipt.outputs[OUT_B].correction_written);
+        assert!(!receipt.outputs.contains_key(OUT_A));
+        plan.outputs.get_mut(OUT_B).unwrap().manual_enabled = false;
+        assert_eq!(independent_config(&raw, &plan).unwrap(), (String::new(), Default::default()));
+    }
+
+    #[test]
+    fn independent_preamp_uses_rendered_bands_and_no_legacy_minus_24_cap() {
+        let mut plan = independent_fixture();
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.correction = None;
+        a.bands = vec![band("PK", 1000.0, 15.0, 0.71); 3];
+        let (raw, receipt) = independent_config("", &plan).unwrap();
+        assert!(receipt.outputs[OUT_A].preamp_db <= -45.0);
+        assert_eq!(device_section(&raw, OUT_A).matches("Preamp: ").count(), 1);
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.auto_preamp = false;
+        a.correction = Some(correction());
+        let (raw, receipt) = independent_config("", &plan).unwrap();
+        assert_eq!(receipt.outputs[OUT_A].preamp_db, -5.25);
+        assert_eq!(device_section(&raw, OUT_A).matches("Preamp: ").count(), 1);
+    }
+
+    #[test]
+    fn independent_refuses_unsafe_ids_layers_and_ambiguous_activation() {
+        let mut plan = independent_fixture();
+        let a = plan.outputs.remove(OUT_A).unwrap();
+        for invalid in [GUID_A, "all", "Headphones", "", &OUT_A.to_ascii_uppercase(),
+            &OUT_A.replace("0.0.0.", "0.0.1."), &format!("{OUT_A}\nDevice: all")] {
+            plan.outputs.insert(invalid.to_string(), a.clone());
+            assert!(independent_config("unmodified", &plan).is_err(), "{invalid:?}");
+            plan.outputs.remove(invalid);
+        }
+        plan.outputs.insert(OUT_A.into(), a);
+        plan.outputs.get_mut(OUT_A).unwrap().before = true;
+        assert!(independent_config("", &plan).is_err());
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.before = false;
+        a.bands[0].kind = "PK\nInclude: external.txt".into();
+        assert!(independent_config("", &plan).is_err());
+        let a = plan.outputs.get_mut(OUT_A).unwrap();
+        a.bands.clear();
+        a.correction.as_mut().unwrap().bands[0].gain_db = f32::NAN;
+        assert!(independent_config("", &plan).is_err());
+    }
+
+    #[test]
+    fn independent_preserves_external_bytes_and_refuses_a_nonfinal_block() {
+        let plan = independent_fixture();
+        for external in ["", "\u{feff}", "# user's filter", "\u{feff}Include: external.txt\r\n#   note  ",
+            "Device: all\nFilter: ON PK Fc 250 Hz Gain -1 dB Q 1\n"] {
+            let legacy = updated_config(external, Some("legacy.txt"), &[], false, None, None).unwrap();
+            let (new, receipt) = independent_config(&legacy, &plan).unwrap();
+            assert!(new.starts_with(external));
+            assert!(!new.contains("Include: legacy.txt"));
+            if external.contains("\r\n") { assert!(!new.replace("\r\n", "").contains('\n')); }
+            assert_eq!(verify_independent_snapshot(&new, &plan).unwrap(), receipt);
+            let (removed, _) = independent_config(&new, &Default::default()).unwrap();
+            assert_eq!(removed, external);
+            let suffix = "Filter: ON PK Fc 500 Hz Gain 3 dB Q 1\n";
+            let middle = format!("{new}{suffix}");
+            assert!(independent_config(&middle, &plan).is_err());
+            assert!(updated_config(&middle, None, &[], true, None, None).is_err());
+            assert!(independent_config(&format!("{legacy}{suffix}"), &plan).is_err());
+            assert!(verify_independent_snapshot(&new.replace("Q 0.76", "Q 2.0"), &plan).is_err());
+        }
+        assert!(independent_config("user\rDevice: all", &plan).is_err());
+        assert!(independent_config("user\0binary", &plan).is_err());
+        assert!(independent_config(BEGIN_MARKER, &plan).is_err());
+    }
+
+    #[test]
+    fn independent_transaction_stale_or_contested_never_commits_settings() {
+        use std::cell::{Cell, RefCell};
+        let (new, _) = independent_config("user", &independent_fixture()).unwrap();
+        let state = RefCell::new("edited before transaction".to_owned());
+        let saves = Cell::new(0);
+        let saved = || { saves.set(saves.get() + 1); Ok(()) };
+        let read = || Ok(state.borrow().clone());
+        let write = |s: &str| { *state.borrow_mut() = s.into(); Ok(()) };
+        assert!(commit_eq_file_with_policy("user", &new, false, read, write, saved).is_err());
+        assert_eq!(saves.get(), 0);
+        assert_eq!(&*state.borrow(), "edited before transaction");
+        *state.borrow_mut() = "user".into();
+        // Another writer may already have copied our proposed bytes. A
+        // failed conditional write must not trigger a blind second write.
+        let writes = Cell::new(0);
+        let denied = |_s: &str| {
+            writes.set(writes.get() + 1);
+            *state.borrow_mut() = new.clone();
+            Err(unconfirmed_eq_error("displaced backup still in use; retained recovery copy".into()))
+        };
+        let ambiguous = commit_eq_file_with_policy("user", &new, false, read, denied, saved).unwrap_err();
+        assert!(ambiguous.contains(EQ_STATE_UNCONFIRMED));
+        assert!(ambiguous.contains("retained recovery copy"));
+        assert_eq!(writes.get(), 1);
+        assert_eq!(&*state.borrow(), &new);
+        assert_eq!(saves.get(), 0);
+        *state.borrow_mut() = "user".into();
+        assert!(commit_eq_file_with_policy("user", &new, false, read, write,
+            || Err::<(), _>("settings revision changed after rendering".into())).is_err());
+        assert_eq!(&*state.borrow(), "user");
+        assert_eq!(saves.get(), 0);
+        let denied_without_swap = commit_eq_file_with_policy("user", &new, false, read,
+            |_| Err("write refused before replacement".into()), saved).unwrap_err();
+        assert!(!denied_without_swap.contains(EQ_STATE_UNCONFIRMED));
+        let pre_swap_conflict = commit_eq_file_with_policy("user", &new, false, read,
+            |_| {
+                *state.borrow_mut() = "external edit before swap".into();
+                Err("Equalizer APO config changed; retry".into())
+            }, saved).unwrap_err();
+        assert!(!pre_swap_conflict.contains(EQ_STATE_UNCONFIRMED));
+        assert_eq!(&*state.borrow(), "external edit before swap");
+        *state.borrow_mut() = "user".into();
+        // Preserve the writer's explicit warning even if subsequent read-back
+        // happens to see the old bytes; an external writer may still be open.
+        let warning = unconfirmed_eq_error("retained backup".into());
+        let err = commit_eq_file_with_policy("user", &new, false, read,
+            |_| Err(warning.clone()), saved).unwrap_err();
+        assert_eq!(err, warning);
+        assert_eq!(saves.get(), 0);
+    }
+
+    #[test]
+    fn legacy_transition_refuses_appended_rules_without_committing_settings() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("flowmix-transition-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.txt");
+        let plans = [
+            independent_config("# user\n", &independent_fixture()).unwrap().0,
+            updated_config("# user\n", None, &[band("PK", 100.0, -3.0, 1.0)], true, None, None).unwrap(),
+        ];
+        for managed in plans {
+            let previous = format!("{managed}Filter: ON PK Fc 250 Hz Gain 4 dB Q 1\n");
+                    fs::write(&file, &previous).unwrap();
+            let saved = Cell::new(false);
+            // Other unit tests reserve generations in parallel. Retry a
+            // superseded request only, not a trailing-rule refusal.
+            let error = (0..16).find_map(|_| {
+                let generation = EQ_WRITE_REQUESTED.load(Ordering::Acquire);
+                let result = apply_legacy_transition(CorrectionTransaction {
+                    generation, config_dir: &dir, preset_rel: None, bands: &[],
+                    auto_preamp: true, active_output_id: None, correction: None,
+                    require_attached: false,
+                }, || { saved.set(true); Ok(()) });
+                let err = result.unwrap_err();
+                (!err.contains("superseded")).then_some(err)
+            }).expect("generation stabilized during test");
+            assert!(error.contains("must be last"), "{error}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), previous);
+            assert!(!saved.get());
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn verified_snapshot_denies_writers_until_settings_are_saved() {
+        let dir = std::env::temp_dir().join(format!("flowmix-snapshot-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.txt");
+        fs::write(&file, b"verified").unwrap();
+        let (guard, snapshot) = read_without_writers(&file, false).unwrap();
+        assert_eq!(snapshot, b"verified");
+        assert!(fs::OpenOptions::new().write(true).open(&file).is_err());
+        assert_eq!(independent_read(&file).unwrap(), "verified");
+        drop(guard);
+        write_independent_if_unchanged(&file, "verified", "new").unwrap();
+        assert_eq!(independent_read(&file).unwrap(), "new");
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_atomic_writer_uses_only_owned_staging_and_keeps_stale_config() {
+        let dir = std::env::temp_dir().join(format!("flowmix-independent-test-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.txt");
+        let unrelated = dir.join("config.txt.flowmix-tmp");
+        fs::write(&unrelated, b"not ours").unwrap();
+        fs::write(&file, b"external").unwrap();
+        assert!(write_independent_if_unchanged(&file, "old", "new").is_err());
+        assert_eq!(independent_read(&file).unwrap(), "external");
+        write_independent_if_unchanged(&file, "external", "new").unwrap();
+        assert_eq!(independent_read(&file).unwrap(), "new");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"not ours");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_file(file).unwrap();
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -1303,6 +2078,48 @@ mod tests {
     }
 
     #[test]
+    fn automatic_headroom_covers_high_rate_overlap_and_no_legacy_cap() {
+        let high = [band("PK", 15000.0, 12.0, 2.0), band("PK", 19000.0, 12.0, 2.0)];
+        let headroom = compute_summed_auto_preamp_db(&high);
+        assert!(headroom < -18.57 && headroom > -21.0, "{headroom}");
+        let high_legacy = updated_config("", None, &high, true, None, None).unwrap();
+        assert!(preamps(&high_legacy)[0] < -1857);
+        let coincident = vec![band("PK", 1000.0, 15.0, 1.0); 3];
+        assert!(compute_summed_auto_preamp_db(&coincident) <= -45.0);
+        assert!(preamps(&updated_config("", None, &coincident, true, None, None).unwrap())[0] <= -4500);
+        let mut plan = independent_fixture();
+        let layer = plan.outputs.get_mut(OUT_A).unwrap();
+        layer.bands = high.to_vec();
+        layer.correction = None;
+        let (_, receipt) = independent_config("", &plan).unwrap();
+        assert!(receipt.outputs[OUT_A].preamp_db < -18.57);
+    }
+
+    #[test]
+    fn robust_bound_covers_sample_rates_and_preserves_reasonable_separation() {
+        let examples = vec![
+            vec![band("PK", 15000.0, 12.0, 2.0), band("PK", 19000.0, 12.0, 2.0)],
+            vec![band("LSC", 33.0, -12.0, 20.0), band("HSC", 18000.0, 12.0, 12.0),
+                 band("PK", 16000.0, 5.0, 3.0)],
+            vec![band("PK", 20.0, 12.0, 4.0), band("PK", 19000.0, 12.0, 4.0)],
+            vec![band("PK", 1000.0, 15.0, 1.0), band("PK", 1000.0, -15.0, 1.0)],
+        ];
+        for bands in &examples {
+            let attenuation = rate_robust_auto_preamp_db(bands) as f64;
+            for fs in [44100.0_f64, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0, 384000.0] {
+                // Independent direct biquad response, valid centres below Nyquist.
+                for i in 0..=8192 {
+                    let f = (fs * 0.499).powf(i as f64 / 8192.0);
+                    let db: f64 = bands.iter().map(|b| eval_band_db_at(b, f, fs)).sum();
+                    assert!(db + attenuation < 1e-4, "fs={fs} f={f} db={db} attenuation={attenuation}");
+                }
+            }
+        }
+        assert!(rate_robust_auto_preamp_db(&examples[2]) > -13.0); // not blanket -24 dB
+        assert_eq!(rate_robust_auto_preamp_db(&examples[3]), 0.0); // exact inverse pair
+    }
+
+    #[test]
     fn summed_curve_auto_preamp_accounts_for_overlapping_adjacent_boosts() {
         let bands = vec![
             EqBandConfig {
@@ -1376,6 +2193,26 @@ mod tests {
         }];
         let p = compute_summed_auto_preamp_db(&narrow);
         assert!(p <= -9.0, "narrow peak preamp {p}");
+    }
+
+    #[test]
+    fn strict_restore_refusal_and_final_readback_do_not_report_success() {
+        use std::cell::RefCell;
+        let disk = RefCell::new("Before".to_owned());
+        let refused = commit_eq_file_with_policy("Before", "After", false,
+            || Ok(disk.borrow().clone()), |_| Err("read-only mock".into()), || Ok(()));
+        assert_eq!(refused, Err("read-only mock".into()));
+        assert_eq!(&*disk.borrow(), "Before");
+        let raced = commit_eq_file_with_policy("Before", "After", false,
+            || Ok(disk.borrow().clone()), |data| { *disk.borrow_mut() = data.to_owned(); Ok(()) },
+            || { *disk.borrow_mut() = "External edit".into(); Err::<(), _>("final readback superseded".into()) });
+        assert!(raced.unwrap_err().contains(EQ_STATE_UNCONFIRMED));
+        assert_eq!(&*disk.borrow(), "External edit");
+        *disk.borrow_mut() = "Before".into();
+        let verified = commit_eq_file_with_policy("Before", "After", false,
+            || Ok(disk.borrow().clone()), |data| { *disk.borrow_mut() = data.to_owned(); Ok(()) }, || Ok(()));
+        assert_eq!(verified, Ok(()));
+        assert_eq!(&*disk.borrow(), "After");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { installDialogFocus } from "../lib/appearance";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowRight, BookOpen, ExternalLink, Search, X } from "lucide-react";
@@ -131,14 +132,14 @@ export function HelpPanel({ open, language, articleId, onNavigate, onClose }: He
     contentRef.current?.scrollTo({ top: 0 });
   }, [selected]);
 
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    if (!open || !dialogRef.current) return;
+    return installDialogFocus(dialogRef.current, () => closeRef.current());
+  }, [open]);
+
 
   const searching = query.trim() !== "";
   const visible = useMemo(() => {
@@ -154,8 +155,11 @@ export function HelpPanel({ open, language, articleId, onNavigate, onClose }: He
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-studio-scrim/60 p-4" onClick={onClose}>
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
+        aria-label={tx.title}
         className="w-full max-w-[860px] h-[min(640px,100%)] bg-studio-strip border border-studio-border rounded-lg shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -168,7 +172,7 @@ export function HelpPanel({ open, language, articleId, onNavigate, onClose }: He
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={language === "ru" ? "Закрыть" : "Close"}
             className="shrink-0 w-7 h-7 flex items-center justify-center rounded text-studio-muted hover:text-studio-text hover:bg-studio-active"
           >
             <X className="w-4 h-4" />

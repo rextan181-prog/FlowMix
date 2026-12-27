@@ -501,6 +501,10 @@ mod tests {
             vec![],
             None,
             std::sync::Arc::new(parking_lot::Mutex::new(super::super::AppMeterContext::new(&DuckingConfig { isolated_app_meter:false, ..engine(CHAT).config }))),
+            #[cfg(feature="recovery-v2-native")]
+            std::sync::Arc::new(parking_lot::Mutex::new(crate::recovery_runtime::unavailable_review())),
+            #[cfg(feature="recovery-v2-native")]
+            false,
         );
         let mut raw_max = 0.0_f32;
         let mut trigger_max = 0.0_f32;

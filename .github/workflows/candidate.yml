@@ -1,0 +1,111 @@
+name: Candidate package (manual, no release)
+
+# A successful run only uploads an Actions artifact and provenance, never a GitHub Release.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: Exact reviewed candidate version tag (e.g. v2.4.0-beta.4)
+        required: true
+        type: string
+      source_commit:
+        description: Exact approved 40-character checkout commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  candidate:
+    if: github.repository == 'rextan181-prog/FlowMix' && github.ref_type == 'branch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate approved source commit and candidate version
+        id: source
+        shell: pwsh
+        env:
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+          CANDIDATE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $env:CANDIDATE_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+              $actual -cne $env:CANDIDATE_COMMIT -or $actual -cne $env:GITHUB_SHA) { throw 'Checkout does not match approved commit' }
+          python -B tools/check_release.py $env:CANDIDATE_TAG --candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -c "from pathlib import Path; import sys; sys.path.insert(0,'tools'); import check_candidate_assets as c; c.require_manual_overlay(Path('.'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "name=FlowMix_$($env:CANDIDATE_TAG.Substring(1))_x64-setup.exe" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Source and hermetic test gates
+        shell: pwsh
+        run: ./tools/run_source_gates.ps1
+
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Build manual candidate installer (no updater artifact or signing secrets)
+        run: npm run tauri build -- --config tools/tauri.candidate.conf.json -- --locked
+
+      - name: Stage and validate candidate-only assets
+        shell: pwsh
+        env:
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+          CANDIDATE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          $app = 'src-tauri/target/release/flowmix.exe'
+          $version = $env:CANDIDATE_TAG.Substring(1)
+          $info = (Get-Item -LiteralPath $app -ErrorAction Stop).VersionInfo
+          if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw 'Built application version does not match candidate' }
+          $assets = Join-Path $env:RUNNER_TEMP 'flowmix-manual-candidate'
+          python -B tools/check_candidate_assets.py $env:CANDIDATE_TAG --commit $env:CANDIDATE_COMMIT --stage-from src-tauri/target/release/bundle/nsis --assets $assets --app-exe $app --app-version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/check_candidate_assets.py $env:CANDIDATE_TAG --commit $env:CANDIDATE_COMMIT --assets $assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attest all exact candidate assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/flowmix-manual-candidate/${{ steps.source.outputs.name }}
+            ${{ runner.temp }}/flowmix-manual-candidate/CANDIDATE.json
+            ${{ runner.temp }}/flowmix-manual-candidate/CANDIDATE-SHA256SUMS.txt
+
+      - name: Upload exact candidate-only package
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowmix-manual-candidate-${{ inputs.candidate_tag }}
+          path: |
+            ${{ runner.temp }}/flowmix-manual-candidate/${{ steps.source.outputs.name }}
+            ${{ runner.temp }}/flowmix-manual-candidate/CANDIDATE.json
+            ${{ runner.temp }}/flowmix-manual-candidate/CANDIDATE-SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7

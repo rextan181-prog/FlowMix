@@ -1,6 +1,6 @@
 [package]
 name = "flowmix"
-version = "2.3.0"
+version = "2.5.0-beta.1"
 description = "FlowMix — Professional Windows Audio Mixer, Router, Auto-Ducking & OSD Utility"
 authors = ["FlowMix"]
 license = "GPL-3.0-or-later"
@@ -13,10 +13,18 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+local-control-v1 = ["dep:flowmix-local-control"]
+midi-surface-v2 = ["dep:midi-surface"]
+recovery-v2-native = ["dep:recovery-v2"]
+
 [dependencies]
+flowmix-local-control = { path = "../local-control", optional = true }
+midi-surface = { package = "flowmix-midi-surface-lab", path = "midi-surface-lab", optional = true }
+recovery-v2 = { package = "flowmix-recovery-v2-foundation", path = "recovery-v2", optional = true }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["sync", "rt", "macros", "time"] }
 windows-core = "0.62"
@@ -27,12 +35,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "registry"] }
 tracing-appender = "0.2"
 tauri-plugin-updater = "2"
+# Already locked by Tauri; native WebView2 process failure metadata only.
+webview2-com = "=0.39.1"
 # Same locked HTTP/TLS stack already used by the updater; only explicit AutoEq fetches.
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "stream"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring"] }
 
-[dev-dependencies]
-# In-memory opt-in verification of one pinned public fixture; already locked.
+# Recovery identity/journal and pinned fixture use the already locked digest implementation.
 sha2 = { version = "=0.11.3", default-features = false }
 
 [dependencies.windows]
