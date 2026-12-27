@@ -97,6 +97,8 @@ jobs:
 
       - name: CLI tests and locked sidecar build
         shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: |
           cargo test --manifest-path local-control/Cargo.toml --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

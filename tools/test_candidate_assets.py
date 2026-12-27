@@ -14,13 +14,24 @@ COMMIT = "a" * 40
 INSTALLER = "FlowMix_2.5.0-beta.1_x64-setup.exe"
 
 
-def pe_bytes(marker, x64=True):
-    p = bytearray(128)
+def pe_bytes(marker, x64=True, imports=("kernel32.dll",)):
+    p = bytearray(1024)
     p[:2] = b"MZ"
     struct.pack_into("<I", p, 60, 64)
     p[64:68] = b"PE\0\0"
     struct.pack_into("<H", p, 68, 0x8664 if x64 else 0x14C)
+    struct.pack_into("<H", p, 70, 1)
+    struct.pack_into("<H", p, 84, 240)
     struct.pack_into("<H", p, 88, 0x20B if x64 else 0x10B)
+    struct.pack_into("<I", p, 88+108, 16)
+    struct.pack_into("<II", p, 88+120, 0x1000, 20*(len(imports)+1))
+    struct.pack_into("<8sIIII", p, 88+240, b".idata", 512, 0x1000, 512, 512)
+    name_pos = 768
+    for i, dll in enumerate(imports):
+        name = dll.encode("ascii") + b"\0"
+        struct.pack_into("<IIIII", p, 512+i*20, 1, 0, 0, 0x1000+name_pos-512, 1)
+        p[name_pos:name_pos+len(name)] = name
+        name_pos += len(name)
     return bytes(p) + marker
 
 
@@ -130,6 +141,24 @@ class CandidateAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sidecar differs"):
             self.stage()
         self.assertFalse(self.assets.exists())
+
+    def test_cli_import_gate_rejects_redist_delay_and_invalid_table(self):
+        for dll in ("VCRUNTIME140.dll", "MSVCP140.dll", "concrt140.dll", "ucrtbased.dll"):
+            self.cli.write_bytes(pe_bytes(b"cli", imports=("kernel32.dll", dll)))
+            with self.subTest(dll=dll), self.assertRaisesRegex(ValueError, "Redistributable"):
+                candidate.require_cli_no_redistributable(self.cli)
+        data = bytearray(pe_bytes(b"cli"))
+        struct.pack_into("<II", data, 88+112+13*8, 0x1000, 20)
+        self.cli.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "delay imports"):
+            candidate.require_cli_no_redistributable(self.cli)
+        data = bytearray(pe_bytes(b"cli"))
+        struct.pack_into("<II", data, 88+120, 0x2000, 40)
+        self.cli.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "import RVA"):
+            candidate.require_cli_no_redistributable(self.cli)
+        self.cli.write_bytes(pe_bytes(b"cli", imports=("api-ms-win-crt-runtime-l1-1-0.dll", "kernel32.dll")))
+        self.assertIn("kernel32.dll", candidate.require_cli_no_redistributable(self.cli))
 
     def test_nsis_requires_exact_cli_inclusion_uninstall_and_app(self):
         self.write_script(extra_copy=True)

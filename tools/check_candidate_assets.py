@@ -62,6 +62,59 @@ def pe_header(path, *, x64=False):
                        "candidate app/CLI must be x64 PE32+")
 
 
+def require_cli_no_redistributable(path):
+    """Reject VC++ Redistributable DLL imports in the installed CLI.
+    OS-provided Windows/API-set imports are allowed. Fail closed on malformed
+    import tables or delay imports, which this standalone locked CLI does not use.
+    """
+    pe_header(path, x64=True)
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 60)[0]
+    sections = struct.unpack_from("<H", data, pe + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe + 20)[0]
+    opt = pe + 24
+    sec = opt + opt_size
+    stable.require(opt_size >= 240 and 0 < sections <= 96 and sec + sections * 40 <= len(data),
+                   "invalid CLI PE optional header/sections")
+    n_dirs = struct.unpack_from("<I", data, opt + 108)[0]
+    stable.require(n_dirs >= 14, "missing CLI PE data directories")
+    imp_rva, imp_size = struct.unpack_from("<II", data, opt + 120)
+    delay_rva, delay_size = struct.unpack_from("<II", data, opt + 112 + 13 * 8)
+    stable.require(delay_rva == 0 and delay_size == 0, "CLI delay imports are unsupported")
+    table = []
+    for i in range(sections):
+        _, virtual_size, rva, raw_size, file_offset = struct.unpack_from("<8sIIII", data, sec + i * 40)
+        stable.require(file_offset + raw_size <= len(data), "invalid CLI PE section range")
+        table.append((rva, min(virtual_size or raw_size, raw_size), file_offset))
+
+    def resolve(rva, count):
+        matches = [file_offset + rva - start for start, size, file_offset in table
+                   if start <= rva and rva + count <= start + size]
+        stable.require(len(matches) == 1, "invalid or overlapping CLI import RVA")
+        return matches[0]
+
+    stable.require(imp_rva and 20 <= imp_size <= 20 * 1024, "invalid CLI import directory")
+    start = resolve(imp_rva, imp_size)
+    dlls = []
+    terminated = False
+    for pos in range(start, start + imp_size - 19, 20):
+        entry = struct.unpack_from("<IIIII", data, pos)
+        if not any(entry):
+            terminated = True
+            break
+        name_pos = resolve(entry[3], 1)
+        end = data.find(b"\0", name_pos, min(name_pos + 256, len(data)))
+        stable.require(end > name_pos, "invalid CLI import name")
+        resolve(entry[3], end - name_pos + 1)
+        name = data[name_pos:end].decode("ascii").lower()
+        stable.require(re.fullmatch(r"[a-z0-9._-]+\.dll", name), "invalid CLI import DLL name")
+        dlls.append(name)
+        stable.require(not re.match(r"^(?:vcruntime|msvcp|msvcr|concrt|vcomp|ucrtbased)", name),
+                       f"CLI requires unbundled VC++ Redistributable DLL: {name}")
+    stable.require(terminated and dlls, "unterminated/empty CLI import directory")
+    return dlls
+
+
 def cli_sidecar(root):
     return root / "src-tauri" / "binaries" / CLI_TRIPLE_FILE
 
@@ -69,7 +122,7 @@ def cli_sidecar(root):
 def stage_cli(root, cli):
     require_manual_overlay(root)
     stable.require(cli.name == CLI_NAME, "expected built flowmixctl.exe")
-    pe_header(cli, x64=True)
+    require_cli_no_redistributable(cli)
     dest = cli_sidecar(root)
     parent = dest.parent
     parent.mkdir(exist_ok=True)
@@ -87,7 +140,7 @@ def nsis_contract(root, script, app, cli, version):
     This is recipe evidence, NOT extraction/installation or payload attestation.
     """
     side = cli_sidecar(root)
-    pe_header(side, x64=True)
+    require_cli_no_redistributable(side)
     expected = stable.digest(cli)
     stable.require(stable.digest(side) == expected, "CLI sidecar differs from built executable")
     text = script.read_text(encoding="utf-8-sig")
@@ -150,7 +203,7 @@ def stage(tag, commit, source, output, app_exe, app_version, cli_exe, root, nsis
     pe_header(source / name)
     pe_header(app_exe, x64=True)
     stable.require(cli_exe.name == CLI_NAME, "expected built flowmixctl.exe")
-    pe_header(cli_exe, x64=True)
+    require_cli_no_redistributable(cli_exe)
     script_sha = nsis_contract(root, nsis_script, app_exe, cli_exe, version)
     compiled_sha, app_sha, app_bytes = expected_nsis_app(app_exe)
     cli_sha = stable.digest(cli_exe)

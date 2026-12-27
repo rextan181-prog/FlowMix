@@ -13,6 +13,8 @@ class CandidateWorkflowContractTests(unittest.TestCase):
         self.assertIn(f'cargo test --release --locked --features {feature_text}', workflow)
         build_text = ','.join(candidate.FEATURES[1:])
         self.assertIn(f'--no-sign --bundles nsis --config tools/tauri.candidate.conf.json --features {build_text}', workflow)
+        self.assertIn('RUSTFLAGS: "-C target-feature=+crt-static"', workflow)
+        self.assertLess(workflow.index('RUSTFLAGS: "-C target-feature=+crt-static"'), workflow.index('tools/stage_candidate_cli.py'))
         self.assertLess(workflow.index('tools/stage_candidate_cli.py'), workflow.index('build -- --ci --no-sign'))
         self.assertIn('tools/verify_fusion_embed.cjs src-tauri/target/release', workflow)
         self.assertIn('--cli-exe local-control/target/release/flowmixctl.exe --nsis-script src-tauri/target/release/nsis/x64/installer.nsi', workflow)
