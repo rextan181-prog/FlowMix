@@ -15,6 +15,15 @@ jobs:
     if: github.repository == 'rextan181-prog/FlowMix' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: windows-latest
     steps:
+      # PROPOSAL GUARD: 2.5.0 uses reviewed signed-stage + exact-byte promotion.
+      # Never rebuild and publish this version automatically before native acceptance.
+      - name: Block unaccepted automatic publication of stable 2.5.0
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -ceq 'v2.5.0') {
+            throw 'FlowMix 2.5.0 is not armed for automatic tag publication. Review signed staged artifact and native acceptance before explicit promotion.'
+          }
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5

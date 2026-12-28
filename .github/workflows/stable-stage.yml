@@ -1,0 +1,191 @@
+# PROPOSED ONLY: kept OUTSIDE .github/workflows until reviewed.
+# Register only after the owner has created and independently verified a protected
+# stable-release-signing GitHub environment, required reviewer, allowed reviewed branch,
+# and the existing legitimate updater signing credential's availability in that context.
+# This stages signed bytes, never tags, writes a release or changes Latest.
+name: Stable signed stage (manual, no release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stable_tag:
+        description: Exact proposed stable v2.5.0 tag
+        required: true
+        type: string
+      source_commit:
+        description: Exact reviewed stable source commit SHA
+        required: true
+        type: string
+
+concurrency:
+  group: flowmix-stable-stage-v2.5.0
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  signed-stage:
+    if: github.repository == 'rextan181-prog/FlowMix' && github.ref_type == 'branch' && github.ref_name == 'review/flowmix-2.5.0-stable-stage'
+    environment: stable-release-signing
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # verified v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate approved stable source commit, version, profile and trust anchor
+        id: source
+        shell: pwsh
+        env:
+          STABLE_TAG: ${{ inputs.stable_tag }}
+          STABLE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $env:GITHUB_REF -cne 'refs/heads/review/flowmix-2.5.0-stable-stage' -or
+              $env:STABLE_TAG -cne 'v2.5.0' -or
+              $env:STABLE_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+              $actual -cne $env:STABLE_COMMIT -or $actual -cne $env:GITHUB_SHA) { throw 'Checkout does not match approved stable source' }
+          python -B tools/check_stable_profile.py --tag $env:STABLE_TAG source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "name=FlowMix_$($env:STABLE_TAG.Substring(1))_x64-setup.exe" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # verified v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # verified master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Stable source and hermetic test gates
+        shell: pwsh
+        env:
+          STABLE_TAG: ${{ inputs.stable_tag }}
+        run: ./tools/run_source_gates.ps1 -ReleaseTag $env:STABLE_TAG
+
+      - name: Verify native x64 toolchain and build frontend
+        shell: pwsh
+        run: |
+          $hostTriple = (rustc -vV | Select-String '^host: ').Line
+          if ($hostTriple -cne 'host: x86_64-pc-windows-msvc') { throw 'Expected x64 Windows host toolchain' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: MIDI UI and synthetic HUD checks
+        shell: pwsh
+        run: |
+          node --test tools/test-midi-surface-panel.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/test_measure_flowmix_tree.ps1
+
+      - name: Exact feature host Clippy
+        working-directory: src-tauri
+        run: cargo clippy --release --all-targets --locked --features tauri/custom-protocol,recovery-v2-native,local-control-v1,midi-surface-v2 -- -D warnings
+
+      - name: Exact feature host tests
+        working-directory: src-tauri
+        run: cargo test --release --locked --features tauri/custom-protocol,recovery-v2-native,local-control-v1,midi-surface-v2
+
+      - name: Recovery foundation tests
+        working-directory: src-tauri/recovery-v2
+        run: cargo test --release --locked
+
+      - name: MIDI foundation tests
+        working-directory: src-tauri/midi-surface-lab
+        run: cargo test --release --locked
+
+      - name: CLI tests and locked sidecar build
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          STABLE_TAG: ${{ inputs.stable_tag }}
+        run: |
+          ./tools/test_candidate_cli_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --manifest-path local-control/Cargo.toml --release --bin flowmixctl --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/check_stable_profile.py --tag $env:STABLE_TAG stage-cli --cli-exe local-control/target/release/flowmixctl.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & src-tauri/binaries/flowmixctl-x86_64-pc-windows-msvc.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Existing legitimate updater key only; do not generate, export, print or rotate it.
+      # This job must be blocked by the verified protected signing environment.
+      - name: Build signed stable installer for isolated acceptance only
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run tauri build -- --ci --bundles nsis --config src-tauri/tauri.release.conf.json --features recovery-v2-native,local-control-v1,midi-surface-v2 -- --locked
+
+      - name: Verify exact features and embedded UI
+        run: node tools/verify_fusion_embed.cjs src-tauri/target/release
+
+      - name: Stage and verify signed four-file updater assets and separate build evidence
+        shell: pwsh
+        env:
+          STABLE_TAG: ${{ inputs.stable_tag }}
+          STABLE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          $app = 'src-tauri/target/release/flowmix.exe'
+          $version = $env:STABLE_TAG.Substring(1)
+          $setup = "src-tauri/target/release/bundle/nsis/FlowMix_${version}_x64-setup.exe"
+          $info = (Get-Item -LiteralPath $app -ErrorAction Stop).VersionInfo
+          $setupInfo = (Get-Item -LiteralPath $setup -ErrorAction Stop).VersionInfo
+          if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version -or
+              $setupInfo.FileVersion -cne $version -or $setupInfo.ProductVersion -cne $version) { throw 'Actual PE versions differ' }
+          $appAuth = (Get-AuthenticodeSignature -LiteralPath $app).Status.ToString()
+          $setupAuth = (Get-AuthenticodeSignature -LiteralPath $setup).Status.ToString()
+          $zip = Join-Path $env:RUNNER_TEMP 'minisign-2.0.1-win64.zip'
+          # Existing check_release verifies SHA-pinned official verifier archive before running it.
+          Invoke-WebRequest 'https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip' -OutFile $zip
+          $assets = Join-Path $env:RUNNER_TEMP 'flowmix-stable-stage-assets'
+          $evidence = Join-Path $env:RUNNER_TEMP 'flowmix-stable-stage-evidence'
+          if (Test-Path -LiteralPath $evidence) { throw 'Use fresh evidence directory' }
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          python -B tools/check_release.py $env:STABLE_TAG --stage-from src-tauri/target/release/bundle/nsis --assets $assets --minisign-zip $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Join-Path $evidence 'embedding.json'
+          Copy-Item -LiteralPath '_qa25/logs/embedding.json' -Destination $report
+          $receipt = Join-Path $evidence 'STABLE_BUILD_RECEIPT.json'
+          python -B tools/check_stable_profile.py --tag $env:STABLE_TAG receipt --commit $env:STABLE_COMMIT --branch $env:GITHUB_REF_NAME --assets $assets --minisign-zip $zip --embedding-report $report --receipt $receipt --app-exe $app --cli-exe local-control/target/release/flowmixctl.exe --nsis-script src-tauri/target/release/nsis/x64/installer.nsi --app-file-version $info.FileVersion --app-product-version $info.ProductVersion --setup-file-version $setupInfo.FileVersion --setup-product-version $setupInfo.ProductVersion --app-authenticode $appAuth --setup-authenticode $setupAuth
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/check_stable_profile.py --tag $env:STABLE_TAG verify --commit $env:STABLE_COMMIT --branch $env:GITHUB_REF_NAME --assets $assets --minisign-zip $zip --embedding-report $report --receipt $receipt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attest four signed stage files and separate evidence
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # verified v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/flowmix-stable-stage-assets/${{ steps.source.outputs.name }}
+            ${{ runner.temp }}/flowmix-stable-stage-assets/${{ steps.source.outputs.name }}.sig
+            ${{ runner.temp }}/flowmix-stable-stage-assets/latest.json
+            ${{ runner.temp }}/flowmix-stable-stage-assets/SHA256SUMS.txt
+            ${{ runner.temp }}/flowmix-stable-stage-evidence/STABLE_BUILD_RECEIPT.json
+            ${{ runner.temp }}/flowmix-stable-stage-evidence/embedding.json
+
+      - name: Upload signed pre-acceptance artifacts only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # verified v4
+        with:
+          name: flowmix-signed-stage-v2.5.0
+          path: |
+            ${{ runner.temp }}/flowmix-stable-stage-assets/${{ steps.source.outputs.name }}
+            ${{ runner.temp }}/flowmix-stable-stage-assets/${{ steps.source.outputs.name }}.sig
+            ${{ runner.temp }}/flowmix-stable-stage-assets/latest.json
+            ${{ runner.temp }}/flowmix-stable-stage-assets/SHA256SUMS.txt
+            ${{ runner.temp }}/flowmix-stable-stage-evidence/STABLE_BUILD_RECEIPT.json
+            ${{ runner.temp }}/flowmix-stable-stage-evidence/embedding.json
+          if-no-files-found: error
+          retention-days: 14

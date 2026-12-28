@@ -1,6 +1,6 @@
 [package]
 name = "flowmix"
-version = "2.5.0-beta.1"
+version = "2.5.0"
 description = "FlowMix — Professional Windows Audio Mixer, Router, Auto-Ducking & OSD Utility"
 authors = ["FlowMix"]
 license = "GPL-3.0-or-later"
