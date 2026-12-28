@@ -1,0 +1,83 @@
+param([Parameter(Mandatory=$true)][ValidateSet('stable','denied','upgrade')][string]$Mode,
+      [Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)][string]$ExpectedSid,
+      [Parameter(Mandatory=$true)][string]$ExpectedCommit)
+$ErrorActionPreference='Stop'
+$identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+if($identity.User.Value -cne $ExpectedSid -or ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Not exact limited CI account'}
+$marker=Get-Content -Raw -LiteralPath (Join-Path $Root 'marker.json') | ConvertFrom-Json
+if($marker.sid -cne $ExpectedSid -or $marker.commit -cne $ExpectedCommit -or $marker.schema -cne 'flowmix.nsis-ci.v1'){throw 'Not exact CI test input'}
+$receiptPath=Join-Path $Root "out\$Mode.json"
+if(Test-Path -LiteralPath $receiptPath){throw 'Receipt must be fresh'}
+function Require([bool]$Condition,[string]$Message){if(!$Condition){throw $Message}}
+function Sha([string]$Path){(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+$r=Get-Content -Raw -LiteralPath (Join-Path $Root 'CANDIDATE.json')|ConvertFrom-Json
+$beta=Join-Path $Root 'FlowMix_2.5.0-beta.1_x64-setup.exe';$stable=Join-Path $Root 'FlowMix_2.3.0_x64-setup.exe'
+$appDir=Join-Path $env:LOCALAPPDATA 'FlowMix';$app=Join-Path $appDir 'flowmix.exe';$cli=Join-Path $appDir 'flowmixctl.exe';$un=Join-Path $appDir 'uninstall.exe'
+$probeDir=Join-Path $env:APPDATA 'com.flowmix.desktop';$sentinel=Join-Path $probeDir 'FlowMix-CI-Install-Sentinel.txt'
+$regPath="HKCU:\Software\$($marker.manufacturer)\FlowMix"
+$unPath='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FlowMix'
+function Snapshot {
+ $product=Get-Item -LiteralPath $regPath -ErrorAction SilentlyContinue
+ $entry=Get-Item -LiteralPath $unPath -ErrorAction SilentlyContinue
+ [ordered]@{
+   defaultLocation=if($product){$product.GetValue('')}else{$null}
+   displayVersion=if($entry){$entry.GetValue('DisplayVersion')}else{$null}
+   installLocation=if($entry){$entry.GetValue('InstallLocation')}else{$null}
+   uninstallString=if($entry){$entry.GetValue('UninstallString')}else{$null}
+   mainBinary=if($entry){$entry.GetValue('MainBinaryName')}else{$null}
+   appSha=if(Test-Path -LiteralPath $app){Sha $app}else{$null}
+   appVersion=if(Test-Path -LiteralPath $app){(Get-Item -LiteralPath $app).VersionInfo.FileVersion}else{$null}
+   cliSha=if(Test-Path -LiteralPath $cli){Sha $cli}else{$null}
+   uninstallerExists=(Test-Path -LiteralPath $un -PathType Leaf)
+   sentinelSha=if(Test-Path -LiteralPath $sentinel){Sha $sentinel}else{$null}
+ }
+}
+function RunInstaller([string]$Exe,[string]$Arguments){
+ # Wait includes the process tree; the host separately verifies actual payload and receipt.
+ $p=Start-Process -FilePath $Exe -ArgumentList $Arguments -Wait -PassThru
+ [int]$p.ExitCode
+}
+$d=[ordered]@{mode=$Mode;status='FAILED';commit=$ExpectedCommit;sid=$ExpectedSid;localAppData=$env:LOCALAPPDATA;roamingAppData=$env:APPDATA}
+try{
+ Require ($r.source_commit -ceq $ExpectedCommit -and $r.tag -ceq 'v2.5.0-beta.1' -and !$r.updater_artifacts -and $r.cli.bundled) 'wrong candidate receipt'
+ Require ((Sha $beta) -ceq $r.installer.sha256) 'candidate hash mismatch'
+ Require ((Sha $stable) -ceq '7e6d637cfb756d470663404cf0181e54b941b73b3756e7f6d3a7a4a97b43216d') 'stable installer hash mismatch'
+ Require (@(Get-Process flowmix -ErrorAction SilentlyContinue).Count -eq 0) 'unexpected live FlowMix app'
+ if($Mode -eq 'stable'){
+  Require (!(Test-Path -LiteralPath $app) -and !(Test-Path -LiteralPath $cli) -and !(Test-Path -LiteralPath $sentinel)) 'fixture not fresh'
+  $d.installerExit=RunInstaller $stable '/S'
+  Require ($d.installerExit -eq 0) 'stable installer failed'
+  New-Item -ItemType Directory -Path $probeDir -Force|Out-Null
+  $marker.nonce|Set-Content -LiteralPath $sentinel -Encoding ASCII
+  $d.after=Snapshot
+  Require ($d.after.appVersion -ceq '2.3.0' -and $d.after.cliSha -eq $null -and $d.after.uninstallerExists) 'stable actual payload incorrect'
+  Require ($d.after.displayVersion -ceq '2.3.0' -and $d.after.defaultLocation -ceq $appDir -and $d.after.installLocation.Trim('"') -ceq $appDir) 'stable actual registration incorrect'
+ }elseif($Mode -eq 'denied'){
+  $d.before=Snapshot
+  Require ($d.before.appVersion -ceq '2.3.0' -and $d.before.sentinelSha -and !$d.before.cliSha) 'pre-denial stable missing'
+  $target=Join-Path $Root 'denied';Require (@(Get-ChildItem -LiteralPath $target -Force).Count -eq 0) 'protected destination not empty'
+  $testPath=Join-Path $target 'test-write.tmp';$denied=$false
+  try {$handle=[IO.File]::Open($testPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$handle.Dispose()}
+  catch {$errorObject=$_.Exception;while($errorObject.InnerException){$errorObject=$errorObject.InnerException};if($errorObject -is [UnauthorizedAccessException] -or $errorObject.HResult -eq -2147024891){$denied=$true}else{throw}}
+  Require ($denied -and !(Test-Path -LiteralPath (Join-Path $target 'test-write.tmp'))) 'protected write did not fail as expected'
+  $d.installerExit=RunInstaller $beta "/S /D=$target"
+  $d.after=Snapshot
+  $d.protectedEntries=@(Get-ChildItem -LiteralPath $target -Force).Count
+  Require ($d.installerExit -eq 2) 'guarded installer must return explicit failure 2'
+  Require ($d.protectedEntries -eq 0) 'protected path changed'
+  Require (($d.before|ConvertTo-Json -Compress) -ceq ($d.after|ConvertTo-Json -Compress)) 'payload, registry, or sentinel changed after denial'
+ }else{
+  $d.before=Snapshot
+  Require ($d.before.appVersion -ceq '2.3.0' -and !$d.before.cliSha -and $d.before.sentinelSha) 'pre-upgrade stable missing'
+  $d.installerExit=RunInstaller $beta '/S'
+  Require ($d.installerExit -eq 0) 'normal candidate install failed'
+  $d.after=Snapshot
+  Require ($d.after.appVersion -ceq '2.5.0-beta.1' -and $d.after.appSha -ceq $r.application.sha256 -and $d.after.cliSha -ceq $r.cli.sha256 -and $d.after.uninstallerExists) 'actual exact app/CLI/uninstaller incorrect'
+  Require ($d.after.sentinelSha -ceq $d.before.sentinelSha -and $d.after.displayVersion -ceq '2.5.0-beta.1' -and $d.after.defaultLocation -ceq $appDir -and $d.after.installLocation.Trim('"') -ceq $appDir) 'upgrade registration or sentinel incorrect'
+ }
+ $d.status='PASS';$d|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $receiptPath -Encoding UTF8
+ exit 0
+}catch{
+ $d.error=$_.Exception.Message;$d|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $receiptPath -Encoding UTF8
+ exit 1
+}
