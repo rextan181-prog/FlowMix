@@ -1,6 +1,7 @@
 """Static guard contract only, not a native installer test."""
 from pathlib import Path
 import unittest, re, sys
+from check_nsis_rendered_guards import require_sidecar_guard
 TEMPLATE = Path(sys.argv.pop(1)) if len(sys.argv)>1 and sys.argv[1].endswith('.nsi') else Path(__file__).resolve().parents[1]/'src-tauri/windows/installer.nsi'
 SOURCE=TEMPLATE.read_text(encoding='utf-8-sig')
 SECTION=SOURCE.split('Section Install\n',1)[1].split('SectionEnd',1)[0]
@@ -28,10 +29,39 @@ class InstallGuards(unittest.TestCase):
             self.assertIsNotNone(m)
             self.assertIn(jump,m[0]); self.assertIn('SetErrorLevel 2\n  Abort',m[0]);self.assertNotIn('MessageBox',m[0]);self.assertNotIn('Exec',m[0])
     def test_payload_presence_before_registration(self):
-        for name in ('${MAINBINARYNAME}.exe','{{this}}','uninstall.exe'):
-            check='!insertmacro FlowMixRequireFile "$INSTDIR\\'+name+'"'
-            self.assertIn(check,SECTION)
-            self.assertLess(SECTION.index(check),SECTION.index('Create file associations'))
+        checks = (
+            '!insertmacro FlowMixRequireFile "$INSTDIR' + chr(92) + '${MAINBINARYNAME}.exe"',
+            '!insertmacro FlowMixRequireFile "$INSTDIR' + chr(92) * 2 + '{{this}}"',
+            '!insertmacro FlowMixRequireFile "$INSTDIR' + chr(92) + 'uninstall.exe"',
+        )
+        for check in checks:
+            self.assertIn(check, SECTION)
+            self.assertLess(SECTION.index(check), SECTION.index('Create file associations'))
+    def test_sidecar_interpolation_not_escaped(self):
+        # Rust Handlebars uses one backslash before {{...}} to escape interpolation.
+        # The upstream sidecar Delete uses two, so the guard must do the same.
+        prefix = '!insertmacro FlowMixRequireFile "$INSTDIR'
+        self.assertIn('Delete "$INSTDIR' + chr(92) * 2 + '{{this}}"', SOURCE)
+        self.assertNotIn(prefix + chr(92) + '{{this}}"', SECTION)
+        self.assertIn(prefix + chr(92) * 2 + '{{this}}"', SECTION)
+    def test_rendered_sidecar_guard_matches_copy(self):
+        # Deliberately synthetic: actual bundler-rendered integration runs in CI.
+        g='!insertmacro FlowMixRequireFile "$INSTDIR' + chr(92)
+        file='File /a "/oname=flowmixctl.exe" "C:/fixtures/flowmixctl.exe"'
+        status='!insertmacro FlowMixRequireSuccess "FlowMix: sidecar extraction failed."'
+        good=g+'flowmixctl.exe" "FlowMix: sidecar missing."'
+        section="\n".join((file,status,good))
+        require_sidecar_guard(section)
+        invalid=(
+            "\n".join((file,status,g+'{{this}}" "FlowMix: sidecar missing."')),
+            "\n".join((file,status,g+'wrong.exe" "FlowMix: sidecar missing."')),
+            "\n".join((file,status,"; guard elsewhere",good)),
+            "\n".join((file,status,good,file,status,good)),
+            "\n".join((file,good)),
+        )
+        for candidate in invalid:
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                require_sidecar_guard(candidate)
     def test_core_registry_writes_checked(self):
         lines=SECTION.splitlines()
         for pattern in ('"${MANUPRODUCTKEY}" "" $INSTDIR','"MainBinaryName" "${MAINBINARYNAME}.exe"','"DisplayVersion" "${VERSION}"','"InstallLocation"','"UninstallString"'):

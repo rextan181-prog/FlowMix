@@ -455,7 +455,7 @@ Section Install
     ClearErrors
     File /a "/oname={{this}}" "{{no-escape @key}}"
     !insertmacro FlowMixRequireSuccess "FlowMix: sidecar extraction failed."
-    !insertmacro FlowMixRequireFile "$INSTDIR\{{this}}" "FlowMix: sidecar missing."
+    !insertmacro FlowMixRequireFile "$INSTDIR\\{{this}}" "FlowMix: sidecar missing."
   {{/each}}
 
   ; Create and verify uninstaller before associations or install-location writes.

@@ -5,9 +5,24 @@ from pathlib import Path
 def require(c,msg):
     if not c: raise ValueError(msg)
 
+def require_sidecar_guard(section):
+    """Check the guard for the same actual oname, adjacent to the File operation."""
+    lines=section.splitlines()
+    copies=[i for i,line in enumerate(lines) if re.fullmatch(
+        r'\s*File /a "/oname=flowmixctl\.exe" "[^"\r\n]+"',line)]
+    require(len(copies)==1,'missing or ambiguous exact flowmixctl.exe copy')
+    i=copies[0]
+    require(i+2<len(lines),'missing sidecar guard')
+    require(lines[i+1].strip()=='!insertmacro FlowMixRequireSuccess "FlowMix: sidecar extraction failed."',
+            'sidecar extraction not checked directly')
+    expected='!insertmacro FlowMixRequireFile "$INSTDIR' + chr(92) + 'flowmixctl.exe" "FlowMix: sidecar missing."'
+    require(lines[i+2].strip()==expected,'missing exact rendered flowmixctl.exe guard')
+
 def check(s):
     require('{{#each' not in s and '{{no-escape' not in s,'recipe not rendered')
     section=s.split('Section Install\n',1)[1].split('SectionEnd',1)[0]
+    require('{{' not in section,'unresolved Handlebars expression in install section')
+    require_sidecar_guard(section)
     require('AllowSkipFiles off\n  SetOverwrite on' in section,'strict overwrite missing')
     require(re.search(r'ClearErrors\n  SetOutPath \$INSTDIR\n  !insertmacro FlowMixRequireSuccess',section),'unchecked actual path')
     require(re.search(r'GetTempFileName \$0 "\$INSTDIR"\n  !insertmacro FlowMixRequireSuccess .*?\n  ClearErrors\n  Delete "\$0"\n  !insertmacro FlowMixRequireSuccess',section),'actual probe missing')
