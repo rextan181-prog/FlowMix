@@ -11,6 +11,7 @@ function SamePath([string]$A,[string]$B){
 }
 $summaryPath=Join-Path $env:RUNNER_TEMP 'flowmix-nsis-failclosed-receipt.json'
 Require (!(Test-Path -LiteralPath $summaryPath)) 'stale receipt'
+$pw=$null
 $summary=[ordered]@{schema='flowmix.nsis-ci.v1';commit=$ExpectedCommit;status='BLOCKED';scope='GitHub-hosted Windows Server, standard disposable account; no Win10/11 desktop or audio acceptance';steps=@()}
 try{
  $candidate=Get-Content -Raw -LiteralPath (Join-Path $CandidateAssets 'CANDIDATE.json')|ConvertFrom-Json
@@ -48,7 +49,6 @@ try{
  Invoke-WebRequest -Uri 'https://github.com/rextan181-prog/FlowMix/releases/download/v2.3.0/FlowMix_2.3.0_x64-setup.exe' -OutFile $stable
  Require ((Sha $stable) -ceq '7e6d637cfb756d470663404cf0181e54b941b73b3756e7f6d3a7a4a97b43216d') 'stable baseline hash mismatch'
  @{schema='flowmix.nsis-ci.v1';sid=$created.SID.Value;commit=$ExpectedCommit;nonce=$nonce;manufacturer=$manufacturerMatch[0].Groups[1].Value}|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $root 'marker.json') -Encoding UTF8
- $credential=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$username",$pw)
  $psExe=Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
  $initial=$null
  $verifiedProfile=$null
@@ -60,7 +60,24 @@ try{
    Require (SamePath $verifiedProfile $verifiedProfile) 'independent preflight was not complete'
    $args+=" -ExpectedProfile `"$verifiedProfile`""
   }
-  $child=Start-Process -FilePath $psExe -ArgumentList $args -Credential $credential -LoadUserProfile -PassThru -Wait -WindowStyle Hidden
+  # Match the proven short probe: OS-generated user environment, never the runner's.
+  $start=[Diagnostics.ProcessStartInfo]::new($psExe,$args)
+  $start.WorkingDirectory=$root;$start.Domain=$env:COMPUTERNAME;$start.UserName=$username
+  $start.Password=$pw;$start.LoadUserProfile=$true;$start.UseShellExecute=$false
+  $start.WindowStyle=[Diagnostics.ProcessWindowStyle]::Hidden
+  # Do not access Environment / EnvironmentVariables: keep the environment block null.
+  $child=[Diagnostics.Process]::Start($start)
+  try {
+   Require ($null -ne $child) 'missing standard-user child process'
+   # The child RunInstaller already waits for its install process tree. A bounded
+   # host wait is only for the child; timeouts fail closed, never attest payload.
+   $timeout=if($mode -eq 'profile'){60000}else{120000}
+   if(!$child.WaitForExit($timeout)){
+    try{$child.Kill($true);[void]$child.WaitForExit(5000)}catch{}
+    throw "standard user phase timeout: $mode"
+   }
+   $childExit=$child.ExitCode
+  }finally{if($null -ne $child){$child.Dispose()}}
   $receipt=Join-Path $out "$mode.json";Require (Test-Path -LiteralPath $receipt -PathType Leaf) "missing child receipt: $mode"
   $data=Get-Content -Raw -LiteralPath $receipt|ConvertFrom-Json
   # Independently observe payload files under the actual isolated account's profile, not the installer exit alone.
@@ -68,10 +85,10 @@ try{
   $profile=if($profiles.Count -eq 1){$profiles[0].LocalPath}else{$null}
   Require ($profile -and $profiles[0].SID -ceq $created.SID.Value) 'no unique independently observed fixture profile'
   $checks=[ordered]@{sid=($data.sid -ceq $created.SID.Value);commit=($data.commit -ceq $ExpectedCommit);mode=($data.mode -ceq $mode);profile=(SamePath $data.profilePath $profile);local=(SamePath $data.localAppData (Join-Path $profile 'AppData\Local'));roaming=(SamePath $data.roamingAppData (Join-Path $profile 'AppData\Roaming'));notRunnerProfile=(!(SamePath $profile $runnerProfile));childPreflight=($data.profilePreflight.registeredMatches -and $data.profilePreflight.localMatches -and $data.profilePreflight.roamingMatches)}
-  $summary.profileDiagnostics=[ordered]@{mode=$mode;checks=$checks;child=$data.profilePreflight;childExit=$child.ExitCode;childStatus=$data.status;childError=$data.error}
+  $summary.profileDiagnostics=[ordered]@{mode=$mode;checks=$checks;child=$data.profilePreflight;childExit=$childExit;childStatus=$data.status;childError=$data.error}
   Require ($checks.sid -and $checks.commit -and $checks.mode -and $checks.profile -and $checks.local -and $checks.roaming -and $checks.notRunnerProfile -and $checks.childPreflight) 'receipt identity/profile mismatch (see profileDiagnostics)'
   if($mode -eq 'profile'){
-   Require ($child.ExitCode -eq 0 -and $data.status -ceq 'PASS') 'standard user profile preflight failed'
+   Require ($childExit -eq 0 -and $data.status -ceq 'PASS') 'standard user profile preflight failed'
    $verifiedProfile=$profile
    $summary.profilePreflight='PASS'
    continue
@@ -79,8 +96,8 @@ try{
   Require (SamePath $profile $verifiedProfile) 'fixture profile changed after independent preflight'
   $actualDir=Join-Path $profile 'AppData\Local\FlowMix';$actualApp=Join-Path $actualDir 'flowmix.exe';$actualCli=Join-Path $actualDir 'flowmixctl.exe';$actualSentinel=Join-Path $profile 'AppData\Roaming\com.flowmix.desktop\FlowMix-CI-Install-Sentinel.txt'
   $independent=[ordered]@{appSha=if(Test-Path -LiteralPath $actualApp){Sha $actualApp}else{$null};cliSha=if(Test-Path -LiteralPath $actualCli){Sha $actualCli}else{$null};sentinelSha=if(Test-Path -LiteralPath $actualSentinel){Sha $actualSentinel}else{$null};uninstallerExists=(Test-Path -LiteralPath (Join-Path $actualDir 'uninstall.exe') -PathType Leaf);protectedEntries=@(Get-ChildItem -LiteralPath $target -Force).Count}
-  $summary.steps+=@([ordered]@{mode=$mode;childExit=$child.ExitCode;installerExit=$data.installerExit;status=$data.status;before=$data.before;after=$data.after;independent=$independent;error=$data.error})
-  Require ($child.ExitCode -eq 0 -and $data.status -ceq 'PASS') "standard user phase failed: $mode"
+  $summary.steps+=@([ordered]@{mode=$mode;childExit=$childExit;installerExit=$data.installerExit;status=$data.status;before=$data.before;after=$data.after;independent=$independent;error=$data.error})
+  Require ($childExit -eq 0 -and $data.status -ceq 'PASS') "standard user phase failed: $mode"
   Require ($independent.appSha -ceq $data.after.appSha -and $independent.cliSha -ceq $data.after.cliSha -and $independent.sentinelSha -ceq $data.after.sentinelSha -and $independent.uninstallerExists -and $independent.protectedEntries -eq 0) 'independent payload mismatch'
   if($mode -eq 'stable'){$initial=$independent}
   if($mode -eq 'denied'){Require ($data.installerExit -eq 2 -and ($initial|ConvertTo-Json -Compress) -ceq ($independent|ConvertTo-Json -Compress)) 'independent denied phase changed baseline'}
@@ -88,5 +105,5 @@ try{
  }
  $summary.status='PASS'
 }catch{$summary.error=$_.Exception.Message}
-finally{$summary|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $summaryPath -Encoding utf8}
+finally{if($null -ne $pw){$pw.Dispose()};$summary|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $summaryPath -Encoding utf8}
 if($summary.status -ne 'PASS'){throw 'NSIS limited account gate blocked/failed; see receipt'}

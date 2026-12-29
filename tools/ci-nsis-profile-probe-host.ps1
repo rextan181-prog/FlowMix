@@ -91,17 +91,15 @@ try{
   }finally{if($null -ne $child){$child.Dispose()}}
   return $result
  }
- # The baseline runs on the fresh account first. Both read target/default values before any
- # known-folder initialization of their own; the managed trial may observe profile warmup.
- # The baseline is the only result that can enable the unchanged installer job.
- $baseline=Invoke-Probe 'baseline';$summary.trials+=@($baseline)
+ # The actual installer host now uses the managed launcher. Test this launch on
+ # the fresh account FIRST; a subsequent baseline trial is diagnostic only.
  $managed=Invoke-Probe 'managed';$summary.trials+=@($managed)
- $summary.baselinePassed=$baseline.passed;$summary.managedPassed=$managed.passed
- if(!$summary.baselinePassed -and $summary.managedPassed){
-  $repeat=Invoke-Probe 'baseline-repeat';$summary.trials+=@($repeat)
-  # A warmed account does not retroactively pass the baseline fresh profile gate.
+ $summary.managedPassed=($managed.passed -and $managed.childChecks.inheritedProfileMatches -eq $true -and $managed.childChecks.inheritedLocalMatches -eq $true -and $managed.childChecks.inheritedRoamingMatches -eq $true)
+ if($summary.managedPassed){
+  $summary.status='MANAGED_FRESH_PASS'
+  $baseline=Invoke-Probe 'baseline';$summary.trials+=@($baseline)
+  $summary.baselinePassed=$baseline.passed
  }
- if($summary.baselinePassed){$summary.status='BASELINE_PASS'}elseif($summary.managedPassed){$summary.status='MANAGED_ONLY_PASS'}
 }catch{
  $summary.errorType=$_.Exception.GetType().Name
  if($_.Exception.Message -cmatch '^[A-Z_]{1,60}$'){$summary.errorCode=$_.Exception.Message}
@@ -109,7 +107,7 @@ try{
  if($null -ne $pw){$pw.Dispose()}
  $summary|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $summaryPath -Encoding utf8
 }
-"baseline_passed=$($summary.baselinePassed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+"managed_passed=$($summary.managedPassed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 # A blocked diagnosis deliberately fails the job and never enables the candidate.
 Write-Host "Profile diagnosis: $($summary.status); no installer was run."
-if(!$summary.baselinePassed){throw 'Baseline profile preflight not proved; candidate disabled. Review diagnostic receipt.'}
+if(!$summary.managedPassed){throw 'Fresh managed profile preflight not proved; candidate disabled. Review diagnostic receipt.'}

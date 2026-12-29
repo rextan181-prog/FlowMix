@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 8
     outputs:
       diagnostic_only: ${{ steps.classify.outputs.diagnostic_only }}
-      baseline_passed: ${{ steps.probe.outputs.baseline_passed }}
+      managed_passed: ${{ steps.probe.outputs.managed_passed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -59,7 +59,7 @@ jobs:
 
   candidate:
     needs: profile
-    if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci' && needs.profile.outputs.diagnostic_only == 'false' && needs.profile.outputs.baseline_passed == 'true'
+    if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci' && needs.profile.outputs.diagnostic_only == 'false' && needs.profile.outputs.managed_passed == 'true'
     runs-on: windows-2022
     timeout-minutes: 45
     concurrency:
