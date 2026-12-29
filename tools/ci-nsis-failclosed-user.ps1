@@ -40,6 +40,28 @@ function SamePath([string]$A,[string]$B){
  if([string]::IsNullOrWhiteSpace($A) -or [string]::IsNullOrWhiteSpace($B) -or $A -notmatch '^[A-Za-z]:[\\/]' -or $B -notmatch '^[A-Za-z]:[\\/]'){return $false}
  try{return [string]::Equals([IO.Path]::GetFullPath($A).TrimEnd([char]92),[IO.Path]::GetFullPath($B).TrimEnd([char]92),[StringComparison]::OrdinalIgnoreCase)}catch{return $false}
 }
+function AssertPlainDirectoryChain([string]$Path,[bool]$AllowMissing=$false){
+ # The fixture's registered path must be a rooted drive directory, not a UNC, relative path or ADS.
+ Require ($Path -match '^[A-Za-z]:[\\/]' -and $Path.Substring(2) -notmatch ':') 'fixture directory is not a rooted drive path'
+ $dir=[IO.DirectoryInfo]::new([IO.Path]::GetFullPath($Path))
+ $chain=[Collections.Generic.List[string]]::new()
+ while($null -ne $dir){$chain.Insert(0,$dir.FullName);$dir=$dir.Parent}
+ $parent=$null
+ foreach($entry in $chain){
+  try{$item=Get-Item -LiteralPath $entry -Force -ErrorAction Stop}
+  catch [System.Management.Automation.ItemNotFoundException] {
+   # Only accept a proven absent child of the previously verified plain directory.
+   # Listing the parent also detects dangling links that Get-Item may not resolve.
+   if(!$AllowMissing -or $null -eq $parent){throw 'fixture directory chain missing'}
+   $name=[IO.Path]::GetFileName($entry.TrimEnd([char]92))
+   $matches=@(Get-ChildItem -LiteralPath $parent -Force -ErrorAction Stop|Where-Object {[string]::Equals($_.Name,$name,[StringComparison]::OrdinalIgnoreCase)})
+   Require ($matches.Count -eq 0) 'fixture directory name exists but cannot be resolved'
+   return
+  }
+  Require ($item -is [IO.DirectoryInfo] -and $item.PSIsContainer -and !($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (SamePath $item.FullName $entry)) 'fixture directory chain includes a non-plain directory'
+  $parent=$entry
+ }
+}
 try{
  # Alternate credentials can inherit the launching process environment. Before any installer,
  # validate the actual limited SID's registered profile against the Windows known folders.
@@ -47,14 +69,46 @@ try{
  $registered=[Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $key -Name ProfileImagePath).ProfileImagePath)
  Require (![string]::IsNullOrWhiteSpace($registered)) 'limited SID registered profile missing'
  $profile=[Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+ $originalLocal=$env:LOCALAPPDATA;$originalRoaming=$env:APPDATA;$originalProfile=$env:USERPROFILE
+ $d.profilePath=$profile
+ Require (SamePath $profile $registered) 'limited SID registered profile mismatch'
+ if($Mode -ne 'profile'){Require (SamePath $profile $ExpectedProfile) 'limited SID profile differs from independent host preflight'}
+ # Alternate-credential process may inherit the runner's USERPROFILE. Reconcile only the
+ # independently authenticated fixture profile before asking the OS for known folders.
+ $env:USERPROFILE=$profile
+ $expectedLocal=Join-Path $registered 'AppData\Local';$expectedRoaming=Join-Path $registered 'AppData\Roaming'
+ $initialLocal=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+ $initialRoaming=[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+ $localTarget=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData,[Environment+SpecialFolderOption]::DoNotVerify)
+ $roamingTarget=[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData,[Environment+SpecialFolderOption]::DoNotVerify)
+ $d.profilePreflight=[ordered]@{registeredMatches=$true;localMatches=$false;roamingMatches=$false;inheritedLocalMatches=(SamePath $originalLocal $expectedLocal);inheritedRoamingMatches=(SamePath $originalRoaming $expectedRoaming);inheritedProfileMatches=(SamePath $originalProfile $profile);initialLocalEmpty=[string]::IsNullOrWhiteSpace($initialLocal);initialRoamingEmpty=[string]::IsNullOrWhiteSpace($initialRoaming);unverifiedLocalMatches=(SamePath $localTarget $expectedLocal);unverifiedRoamingMatches=(SamePath $roamingTarget $expectedRoaming);initialLocalMatches=(SamePath $initialLocal $expectedLocal);initialRoamingMatches=(SamePath $initialRoaming $expectedRoaming)}
+ # Never accept redirected/other-user folders, even if a default lookup fails.
+ Require ($d.profilePreflight.unverifiedLocalMatches -and $d.profilePreflight.unverifiedRoamingMatches) 'known folder target differs from registered fixture profile'
+ Require (($d.profilePreflight.initialLocalEmpty -or $d.profilePreflight.initialLocalMatches) -and ($d.profilePreflight.initialRoamingEmpty -or $d.profilePreflight.initialRoamingMatches)) 'default known folder target mismatch'
+ # The profile root and all its ancestors must already exist and be plain directories.
+ # Only beneath this authenticated profile may fresh AppData directories be absent.
+ $d.profilePreflight.plainProfileChain=$false;$d.profilePreflight.plainInitialKnownFolderChains=$false
+ AssertPlainDirectoryChain $profile
+ $d.profilePreflight.plainProfileChain=$true
+ AssertPlainDirectoryChain $expectedLocal $true;AssertPlainDirectoryChain $expectedRoaming $true
+ $d.profilePreflight.plainInitialKnownFolderChains=$true
+ # Only a missing already validated local/roaming directory may be created by the OS.
+ $createdLocal=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData,[Environment+SpecialFolderOption]::Create)
+ $d.profilePreflight.createdLocalMatches=(SamePath $createdLocal $expectedLocal)
+ Require $d.profilePreflight.createdLocalMatches 'local known-folder initialization failed'
+ AssertPlainDirectoryChain $createdLocal;AssertPlainDirectoryChain $expectedRoaming $true
+ $createdRoaming=[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData,[Environment+SpecialFolderOption]::Create)
+ $d.profilePreflight.createdRoamingMatches=(SamePath $createdRoaming $expectedRoaming)
+ Require $d.profilePreflight.createdRoamingMatches 'roaming known-folder initialization failed'
+ # Read back the default OS result (no creation or DoNotVerify) and attest plain chains again.
  $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
  $roaming=[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
- $d.profilePath=$profile;$d.localAppData=$local;$d.roamingAppData=$roaming
- $d.profilePreflight=[ordered]@{registeredMatches=(SamePath $profile $registered);localMatches=(SamePath $local (Join-Path $registered 'AppData\Local'));roamingMatches=(SamePath $roaming (Join-Path $registered 'AppData\Roaming'));inheritedLocalMatches=(SamePath $env:LOCALAPPDATA $local);inheritedRoamingMatches=(SamePath $env:APPDATA $roaming);inheritedProfileMatches=(SamePath $env:USERPROFILE $profile)}
- Require ($d.profilePreflight.registeredMatches -and $d.profilePreflight.localMatches -and $d.profilePreflight.roamingMatches) 'limited SID profile known-folder preflight failed'
- if($Mode -ne 'profile'){Require (SamePath $profile $ExpectedProfile) 'limited SID profile differs from independent host preflight'}
- # Reconcile only the process-local profile variables with the independently validated paths.
- $env:USERPROFILE=$profile;$env:LOCALAPPDATA=$local;$env:APPDATA=$roaming
+ $d.localAppData=$local;$d.roamingAppData=$roaming
+ $d.profilePreflight.localMatches=(SamePath $local $expectedLocal);$d.profilePreflight.roamingMatches=(SamePath $roaming $expectedRoaming)
+ Require ($d.profilePreflight.localMatches -and $d.profilePreflight.roamingMatches) 'limited SID profile default known-folder readback failed'
+ AssertPlainDirectoryChain $local;AssertPlainDirectoryChain $roaming
+ $d.profilePreflight.plainFinalKnownFolderChains=$true
+ $env:LOCALAPPDATA=$local;$env:APPDATA=$roaming
  $appDir=Join-Path $local 'FlowMix';$app=Join-Path $appDir 'flowmix.exe';$cli=Join-Path $appDir 'flowmixctl.exe';$un=Join-Path $appDir 'uninstall.exe'
  $probeDir=Join-Path $roaming 'com.flowmix.desktop';$sentinel=Join-Path $probeDir 'FlowMix-CI-Install-Sentinel.txt'
 
