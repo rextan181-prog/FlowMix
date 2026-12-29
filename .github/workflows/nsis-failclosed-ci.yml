@@ -10,8 +10,56 @@ permissions:
   contents: read
 
 jobs:
-  candidate:
+  profile:
     if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    outputs:
+      diagnostic_only: ${{ steps.classify.outputs.diagnostic_only }}
+      baseline_passed: ${{ steps.probe.outputs.baseline_passed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Identify exact one-time profile diagnosis
+        id: classify
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Exact checkout required' }
+          $parent = (git rev-parse HEAD^).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Parent required' }
+          $diagnostic = $false
+          if ($parent -ceq 'b5ebee75dcc524d3036a6f932b2378b0abe77768' -and $env:BEFORE -ceq $parent) {
+            $changed = @(git diff --name-only $parent HEAD | Sort-Object)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect changed paths' }
+            $allowed = @(@('.github/workflows/nsis-failclosed-ci.yml','tools/ci-nsis-profile-probe-host.ps1','tools/ci-nsis-profile-probe-user.ps1') | Sort-Object)
+            $diagnostic = (($changed -join '|') -ceq ($allowed -join '|'))
+          }
+          "diagnostic_only=$($diagnostic.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Diagnose isolated standard-user Windows profile (no installer)
+        id: probe
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./tools/ci-nsis-profile-probe-host.ps1 -ExpectedCommit $env:GITHUB_SHA
+
+      - name: Upload profile diagnosis only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flowmix-nsis-profile-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/flowmix-nsis-profile-probe-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  candidate:
+    needs: profile
+    if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci' && needs.profile.outputs.diagnostic_only == 'false' && needs.profile.outputs.baseline_passed == 'true'
     runs-on: windows-2022
     timeout-minutes: 45
     concurrency:
