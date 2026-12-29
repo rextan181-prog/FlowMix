@@ -25,7 +25,14 @@ function fileNameFor(name: string): string {
   return `${safe}.flowmix`;
 }
 
-export function SceneShareModal({
+export function SceneShareModal(props: SceneShareModalProps) {
+  // A new dialog session must decode even byte-identical incoming files.
+  // Unmounting on close also retires the previous session's async work.
+  if (!props.open) return null;
+  return <SceneShareDialog key={JSON.stringify([props.initialTab, props.initialImportText])} {...props} />;
+}
+
+function SceneShareDialog({
   open,
   language,
   initialTab,
@@ -40,20 +47,22 @@ export function SceneShareModal({
   const [shareError, setShareError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [savedPath, setSavedPath] = useState<string | null>(null);
-  const [importText, setImportText] = useState("");
-  const [preview, setPreview] = useState<{ json: string; info: ScenePreview } | null>(null);
+  const [importText, setImportText] = useState(initialImportText ?? "");
+  const [decoded, setPreview] = useState<{ text: string; json: string; info: ScenePreview } | null>(null);
+  const preview = decoded?.text === importText.trim() ? decoded : null;
   const [importError, setImportError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const fileRequest = useRef(0);
+  const mounted = useRef(true);
   useEffect(() => {
-    if (!open) return;
-    setTab(initialTab);
-    setCopied(false);
-    setImportText(initialImportText ?? "");
-    setImportError(null);
-    setPreview(null);
-  }, [open, initialTab, initialImportText]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      fileRequest.current++;
+    };
+  }, []);
 
   // The code for the active scene, made fresh each time the dialog opens.
   useEffect(() => {
@@ -83,11 +92,13 @@ export function SceneShareModal({
       return;
     }
     let alive = true;
+    setPreview(null);
+    setImportError(null);
     decodeSceneText(text)
       .then((json) => {
         const info = previewScene(json);
         if (alive) {
-          setPreview({ json, info });
+          setPreview({ text, json, info });
           setImportError(null);
         }
       })
@@ -147,11 +158,11 @@ export function SceneShareModal({
     setBusy(true);
     try {
       await onImport(preview.json);
-      onClose();
+      if (mounted.current) onClose();
     } catch (err) {
-      setImportError(String(err));
+      if (mounted.current) setImportError(String(err));
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -248,7 +259,10 @@ export function SceneShareModal({
             <p className="text-studio-muted">{t(language, "importIntro")}</p>
             <textarea
               value={importText}
-              onChange={(e) => setImportText(e.target.value)}
+              onChange={(e) => {
+                fileRequest.current++;
+                setImportText(e.target.value);
+              }}
               placeholder="FMX1-…"
               rows={4}
               className="w-full resize-none bg-studio-bg border border-studio-border rounded p-2 mono-num text-[11px] text-studio-text break-all focus:border-studio-accent outline-none"
@@ -271,11 +285,18 @@ export function SceneShareModal({
                   const file = e.target.files?.[0];
                   e.target.value = "";
                   if (!file) return;
+                  const request = ++fileRequest.current;
                   if (file.size > 256 * 1024) {
                     setImportError(t(language, "importTooLarge"));
                     return;
                   }
-                  void file.text().then(setImportText);
+                  void file.text().then((text) => {
+                    if (mounted.current && fileRequest.current === request) setImportText(text);
+                  }).catch(() => {
+                    if (mounted.current && fileRequest.current === request) {
+                      setImportError(t(language, "importBadCode"));
+                    }
+                  });
                 }}
               />
             </div>
