@@ -50,6 +50,20 @@ pub(crate) enum Change {
 }
 
 impl Change {
+    // All changes to the EQ scope/master and all imports take the EQ mutex.
+    // Marker presence and a writable shared config are not proof that this
+    // profile owns anything. A background refresh is not a request to disable.
+    fn for_sync_state(self, enabled: bool, restoring_comparison: bool) -> Self {
+        match self {
+            Self::Sync | Self::ResetComparison if !enabled && !restoring_comparison => Self::Probe,
+            other => other,
+        }
+    }
+
+    fn writes_legacy_plan(&self) -> bool {
+        !matches!(self, Self::Probe | Self::Headphones(_, HeadphoneAction::Dismiss))
+    }
+
     fn persists(&self) -> bool {
         !matches!(
             self,
@@ -177,8 +191,11 @@ fn prepare(
 }
 
 fn write_and_probe(revision: u64, output: Option<String>, plan: Plan, write: bool) -> EqApoStatus {
-    let dir = eq_apo::default_eq_apo_dir();
-    let probe = || eq_apo::probe_eq_apo_dir_for_device(&dir, output.as_deref());
+    write_and_probe_in(&eq_apo::default_eq_apo_dir(), revision, output, plan, write)
+}
+
+fn write_and_probe_in(dir: &std::path::Path, revision: u64, output: Option<String>, plan: Plan, write: bool) -> EqApoStatus {
+    let probe = || eq_apo::probe_eq_apo_dir_for_device(dir, output.as_deref());
     let present = if write { dir.join("config.txt").try_exists() } else { Ok(false) };
     let mut status = if let Err(error) = &present {
         let mut status = probe();
@@ -187,7 +204,7 @@ fn write_and_probe(revision: u64, output: Option<String>, plan: Plan, write: boo
     } else if matches!(present, Ok(true)) {
         match eq_apo::apply_profile_if_latest(
             revision,
-            &dir,
+            dir,
             plan.preset.as_deref(),
             &plan.bands,
             plan.auto_preamp,
@@ -265,7 +282,10 @@ pub(crate) async fn run(
     }
     // The old entry points must never produce a Device: all overlay while
     // independent mode is selected, including background resyncs and shutdown.
-    let scope = { st.store.lock().config.eq_scope };
+    let (scope, enabled) = {
+        let store = st.store.lock();
+        (store.config.eq_scope, store.config.eq_apo_enabled)
+    };
     // A strict mode transition can be indeterminate while saved scope is
     // still legacy. Never let a subsequent legacy sync overwrite that file.
     let disputed = runtime.independent.blocked_error().map(str::to_owned);
@@ -284,6 +304,8 @@ pub(crate) async fn run(
         let _ = app.emit("eq://status", &legacy);
         return Ok(legacy);
     }
+    let change = change.for_sync_state(enabled,
+        runtime.before_for.is_some() || runtime.legacy_reset_pending);
     let strict_reset = matches!(&change, Change::ResetComparison)
         || (runtime.legacy_reset_pending && matches!(&change, Change::Sync));
     if runtime.legacy_reset_pending && !strict_reset && !matches!(&change, Change::Probe) {
@@ -319,6 +341,36 @@ pub(crate) async fn run(
     }
     let output = st.audio.default_output().await?;
     let was_before = !runtime.legacy_reset_pending && output.is_some() && runtime.before_for == output;
+    if matches!(&change, Change::Master(false)) {
+        let store = st.store.clone();
+        let (mut status, failure) = tokio::task::spawn_blocking(move || {
+            let mut store = store.lock();
+            let mut proposed = store.config.clone();
+            proposed.eq_apo_enabled = false;
+            let dir = eq_apo::default_eq_apo_dir();
+            match independent::commit_legacy_disable(&mut store, proposed, &dir, output.as_deref()) {
+                Ok(status) => (status, None),
+                Err(error) => {
+                    let mut status = eq_apo::probe_eq_apo_dir_for_device(&dir, output.as_deref());
+                    status.output_id = output;
+                    status.revision = eq_apo::next_write_generation();
+                    status.before = was_before;
+                    (status, Some(error))
+                }
+            }
+        }).await.map_err(|e| e.to_string())?;
+        if let Some(error) = failure {
+            let error = runtime.independent.record_failure(error);
+            runtime.write_error = Some(error.clone());
+            status.error = Some(error.clone());
+            let _ = app.emit("eq://status", &status);
+            return Err(error);
+        }
+        runtime.before_for = None;
+        runtime.write_error.clone_from(&status.error);
+        let _ = app.emit("eq://status", &status);
+        return Ok(status);
+    }
     // Explicit, infrequent correction edits use one transaction, including the settings
     // save. Holding the store only during this blocking job prevents another config edit
     // from committing an unverified correction. Audio and shared-config workers are separate.
@@ -370,10 +422,7 @@ pub(crate) async fn run(
         let _ = app.emit("eq://status", &status);
         return match error { Some(e) => Err(e), None => Ok(status) };
     }
-    let write = !matches!(
-        change,
-        Change::Probe | Change::Headphones(_, HeadphoneAction::Dismiss)
-    );
+    let write = change.writes_legacy_plan();
     let (revision, plan) = {
         let mut store = st.store.lock();
         let plan = prepare(&mut store, output.as_deref(), change, was_before)?;
@@ -464,8 +513,11 @@ pub(crate) async fn import_config(
         return Err("Equalizer APO comparison restoration pending; recheck EQ before importing settings".into());
     }
     let cfg = independent::import_config(app, st, &mut runtime.independent, raw_json).await?;
-    if cfg.eq_scope == crate::output_eq::EqScope::PerOutput {
+    if cfg.eq_scope == crate::output_eq::EqScope::PerOutput || !cfg.eq_apo_enabled {
         runtime.before_for = None;
+    }
+    if !cfg.eq_apo_enabled {
+        runtime.write_error = None;
     }
     Ok(cfg)
 }
@@ -496,6 +548,49 @@ mod tests {
             "Test.txt".into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn disabled_background_is_not_an_explicit_master_off() {
+        let _generation_guard = eq_apo::generation_test_guard();
+        let dir = std::env::temp_dir().join(format!("flowmix-disabled-sync-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.txt");
+        std::fs::write(dir.join("night.txt"), "# fixture").unwrap();
+        let user = "\u{feff}# pre-existing user configuration\r\n";
+        std::fs::write(&file, user).unwrap();
+        let apply = |change: Change, enabled, preset: Option<&str>| {
+            let change = change.for_sync_state(enabled, false);
+            let revision = eq_apo::next_write_generation();
+            let plan = Plan { preset: preset.map(str::to_owned), ..Plan::default() };
+            let status = write_and_probe_in(&dir, revision, None, plan, change.writes_legacy_plan());
+            assert!(status.error.is_none(), "{:?}", status.error);
+        };
+        // Same user explicitly enables a preset; a fresh disabled observer
+        // must not erase that result on startup, endpoint changes or idle reset.
+        apply(Change::Master(true), false, Some("night.txt"));
+        let mine = std::fs::read(&file).unwrap();
+        assert_ne!(mine, user.as_bytes());
+        // Non-default timestamp detects replacing the file with identical bytes too.
+        let stamped = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(stamped).unwrap();
+        for change in [Change::Sync, Change::Sync, Change::ResetComparison] {
+            apply(change, false, None);
+            assert_eq!(std::fs::read(&file).unwrap(), mine);
+            assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), stamped);
+        }
+        // An enabled owner's restart can still reconcile its saved plan,
+        // and a deliberate disable may still remove its own block.
+        assert!(matches!(Change::Sync.for_sync_state(true, false), Change::Sync));
+        assert!(matches!(Change::ResetComparison.for_sync_state(false, true), Change::ResetComparison));
+        std::fs::write(dir.join("day.txt"), "# second fixture").unwrap();
+        apply(Change::Sync, true, Some("day.txt"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("Include: day.txt"));
+        apply(Change::Master(false), true, None);
+        assert_eq!(std::fs::read(&file).unwrap(), user.as_bytes());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

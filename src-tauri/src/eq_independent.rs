@@ -33,7 +33,7 @@ impl Runtime {
         self.blocked_error().map_or(Ok(()), |error| Err(error.to_owned()))
     }
 
-    fn record_failure(&mut self, error: String) -> String {
+    pub(super) fn record_failure(&mut self, error: String) -> String {
         if let Some(blocked) = &self.indeterminate_error {
             return blocked.clone();
         }
@@ -171,6 +171,13 @@ pub(super) enum Operation {
 }
 
 impl Operation {
+    fn for_sync_state(self, enabled: bool, restoring_comparison: bool) -> Self {
+        match self {
+            Self::Sync | Self::ResetComparison if !enabled && !restoring_comparison => Self::Probe,
+            other => other,
+        }
+    }
+
     fn requires_success(&self) -> bool {
         matches!(self, Self::Mutate(_) | Self::ResetComparison)
     }
@@ -443,6 +450,60 @@ fn save_config(store: &mut ProfileStore, next: AppConfig) -> Result<(), String> 
     replace_and_save(store, next, |s, cfg| std::mem::replace(&mut s.config, cfg), ProfileStore::save)
 }
 
+/// A deliberate enabled -> disabled legacy transition must remove the old EQ
+/// before publishing new settings. A fresh disabled profile importing another
+/// disabled backup has no removal intent: persist preferences without touching APO.
+/// Callers serialize with the EQ mutex and hold the profile store lock.
+pub(super) fn commit_legacy_disable(
+    store: &mut ProfileStore,
+    proposed: AppConfig,
+    dir: &Path,
+    output: Option<&str>,
+) -> Result<EqApoStatus, String> {
+    if store.config.eq_scope != EqScope::LegacyGlobal || proposed.eq_scope != EqScope::LegacyGlobal
+        || proposed.eq_apo_enabled
+    {
+        return Err("invalid legacy EQ disable transition".into());
+    }
+    let generation = eq_apo::next_write_generation();
+    let file = dir.join("config.txt");
+    let mut status = if !store.config.eq_apo_enabled {
+        save_config(store, proposed)?;
+        eq_apo::probe_eq_apo_dir_for_device(dir, output)
+    } else if file.try_exists().map_err(|e| format!("Cannot verify Equalizer APO config: {e}"))? {
+        eq_apo::apply_legacy_disable(generation, dir, output, || save_config(store, proposed))?
+    } else {
+        let status = eq_apo::probe_eq_apo_dir_for_device(dir, output);
+        if status.installed || !matches!(file.try_exists(), Ok(false)) {
+            return Err("Equalizer APO configuration appeared during disable; retry".into());
+        }
+        eq_apo::ensure_current_generation(generation)?;
+        save_config(store, proposed)?;
+        status
+    };
+    status.output_id = output.map(str::to_owned);
+    status.revision = generation;
+    Ok(status)
+}
+
+// Return whether a legacy import reconciled the APO file transactionally.
+fn commit_legacy_import(
+    store: &mut ProfileStore,
+    proposed: AppConfig,
+    dir: &Path,
+    output: Option<&str>,
+) -> Result<bool, String> {
+    if store.config.eq_apo_enabled && !proposed.eq_apo_enabled {
+        commit_legacy_disable(store, proposed, dir, output)?;
+        Ok(true)
+    } else {
+        // Disabled -> disabled has no cleanup intent. Enabled legacy
+        // imports still resync the selected profile via ResetComparison.
+        save_config(store, proposed)?;
+        Ok(false)
+    }
+}
+
 /// The EQ coordinator has already serialized the operation and the settings
 /// lock is held. This is the same lock order as legacy correction edits:
 /// EQ runtime -> store -> APO write lock -> settings persistence.
@@ -621,6 +682,10 @@ pub(super) async fn execute(
         let dir = eq_apo::default_eq_apo_dir();
         let mut store = shared.lock();
         state.observe(&store.config);
+        // Both normal background sync and the independent status/resync IPC
+        // enter here. Do not prepare an empty write plan for an inactive user.
+        let operation = operation.for_sync_state(store.config.eq_apo_enabled,
+            !state.before.is_empty() || state.restore_pending || state.reset_pending);
         let (reset_attempt, next_selection) = match &operation {
             Operation::ResetComparison => state.sync_selection(true),
             Operation::Sync => state.sync_selection(false),
@@ -713,18 +778,16 @@ pub(super) async fn import_config(
         let mut store = shared.lock();
         state.observe(&store.config);
         let proposed = store.prepare_import_json(&raw_json)?;
-        let writes_eq = store.config.eq_scope != EqScope::LegacyGlobal || proposed.eq_scope != EqScope::LegacyGlobal;
-        let result = if !writes_eq {
-            // Preserve legacy import behavior; subsequent ResetComparison
-            // synchronizes the selected legacy profile as before.
-            save_config(&mut store, proposed)
+        let non_legacy = store.config.eq_scope != EqScope::LegacyGlobal || proposed.eq_scope != EqScope::LegacyGlobal;
+        let result = if !non_legacy {
+            commit_legacy_import(&mut store, proposed, &dir, inventory.default_output_id.as_deref())
         } else {
             let proposal = Proposal { config: proposed, before: BTreeSet::new(),
                 persist: true, write: true, required_attachments: BTreeSet::new() };
-            commit_proposal(&mut store, &proposal, &dir, &inventory)
+            commit_proposal(&mut store, &proposal, &dir, &inventory).map(|_| true)
         };
-        if result.is_ok() {
-            state.accepted(&store.config, BTreeSet::new(), writes_eq);
+        if let Ok(writes_eq) = &result {
+            state.accepted(&store.config, BTreeSet::new(), *writes_eq);
         }
         let cfg = store.config.clone();
         drop(store);
@@ -742,6 +805,136 @@ pub(super) async fn import_config(
 mod tests {
     use super::*;
     use crate::models::{EqBandConfig, HeadphoneCorrection};
+
+    fn disable_fixture(label: &str, enabled: bool) -> (std::path::PathBuf, ProfileStore, String) {
+        let root = std::env::temp_dir().join(format!("flowmix-legacy-disable-{label}-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = root.join("apo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = ProfileStore::load_or_default(root.join("settings"));
+        store.config.eq_scope = EqScope::LegacyGlobal;
+        store.config.eq_apo_enabled = enabled;
+        store.save().unwrap();
+        let raw = "\u{feff}# user-owned rule\r\n# --- BEGIN FLOWMIX MANAGED EQ ---\r\nDevice: all\r\nChannel: all\r\nPreamp: -3 dB\r\n# --- END FLOWMIX MANAGED EQ ---\r\n".to_owned();
+        std::fs::write(dir.join("config.txt"), &raw).unwrap();
+        (root, store, raw)
+    }
+
+    #[test]
+    fn legacy_disabled_import_does_not_acquire_another_users_block() {
+        let _generation_guard = eq_apo::generation_test_guard();
+        let (root, mut store, raw) = disable_fixture("observer", false);
+        let dir = root.join("apo");
+        let file = dir.join("config.txt");
+        let stamped = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1577836800);
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(stamped).unwrap();
+        let mut proposed = store.config.clone();
+        proposed.language = "ru".into();
+        assert!(!commit_legacy_import(&mut store, proposed, &dir, None).unwrap());
+        // Repeated master-off in an already disabled profile is also passive.
+        let proposed = store.config.clone();
+        commit_legacy_disable(&mut store, proposed, &dir, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), stamped);
+        let loaded = ProfileStore::load_or_default(store.path.parent().unwrap().to_path_buf());
+        assert!(!loaded.config.eq_apo_enabled);
+        assert_eq!(loaded.config.language, "ru");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_enabled_import_clears_previous_block_before_return() {
+        let _generation_guard = eq_apo::generation_test_guard();
+        let (root, mut store, _) = disable_fixture("backup", true);
+        let dir = root.join("apo");
+        let file = dir.join("config.txt");
+        let backup = r#"{"eq_apo_enabled":false,"language":"ru"}"#;
+        let proposed = store.prepare_import_json(backup).unwrap();
+        let written = commit_legacy_import(&mut store, proposed, &dir, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "\u{feff}# user-owned rule\r\n");
+        assert!(written);
+        let loaded = ProfileStore::load_or_default(store.path.parent().unwrap().to_path_buf());
+        assert!(!loaded.config.eq_apo_enabled);
+        assert_eq!(loaded.config.language, "ru");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_disable_and_import_retain_previous_state_until_verified() {
+        let _generation_guard = eq_apo::generation_test_guard();
+        use std::os::windows::fs::OpenOptionsExt;
+        // Both actual persistence paths: Master(false) and full backup import.
+        for import in [false, true] {
+            let label = if import { "import" } else { "master" };
+            let (root, mut store, raw) = disable_fixture(label, true);
+            let dir = root.join("apo");
+            let file = dir.join("config.txt");
+            let settings = store.path.clone();
+            let original_settings = std::fs::read(&settings).unwrap();
+            let mut proposed = store.config.clone();
+            proposed.eq_apo_enabled = false;
+            proposed.language = "ru".into();
+            let commit = |store: &mut ProfileStore| {
+                if import {
+                    commit_legacy_import(store, proposed.clone(), &dir, None).map(|w| assert!(w))
+                } else {
+                    commit_legacy_disable(store, proposed.clone(), &dir, None).map(|_| ())
+                }
+            };
+            // APO failure: deny writes and atomic replacement with a read handle.
+            let denied = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+            let error = commit(&mut store).unwrap_err();
+            assert!(!error.contains("Failed to commit config file"), "{error}");
+            assert!(store.config.eq_apo_enabled);
+            assert_eq!(std::fs::read(&settings).unwrap(), original_settings);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
+            drop(denied);
+            // Settings failure AFTER the file changed: exact rollback is mandatory.
+            let denied = std::fs::OpenOptions::new().read(true).share_mode(1).open(&settings).unwrap();
+            let error = commit(&mut store).unwrap_err();
+            // The save callback is reached only after verified APO replacement;
+            // this error proves the rollback, not a refusal before the write.
+            assert!(error.contains("Failed to commit config file"), "{error}");
+            assert!(!error.contains(eq_apo::EQ_STATE_UNCONFIRMED), "{error}");
+            assert!(store.config.eq_apo_enabled);
+            assert_eq!(std::fs::read(&settings).unwrap(), original_settings);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), raw);
+            drop(denied);
+            // A restart reads the previous enabled preference, never a false Off.
+            let mut restarted = ProfileStore::load_or_default(settings.parent().unwrap().to_path_buf());
+            assert!(restarted.config.eq_apo_enabled);
+            commit(&mut restarted).unwrap();
+            assert!(!restarted.config.eq_apo_enabled);
+            assert!(!ProfileStore::load_or_default(settings.parent().unwrap().to_path_buf()).config.eq_apo_enabled);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "\u{feff}# user-owned rule\r\n");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_disable_when_apo_absent_does_not_create_shared_files() {
+        let _generation_guard = eq_apo::generation_test_guard();
+        let (root, mut store, _) = disable_fixture("absent", true);
+        let dir = root.join("apo");
+        let file = dir.join("config.txt");
+        std::fs::remove_file(&file).unwrap();
+        let mut proposed = store.config.clone();
+        proposed.eq_apo_enabled = false;
+        commit_legacy_disable(&mut store, proposed, &dir, None).unwrap();
+        assert!(!ProfileStore::load_or_default(store.path.parent().unwrap().to_path_buf()).config.eq_apo_enabled);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disabled_background_only_probes_unless_comparison_needs_restoration() {
+        for op in [Operation::Sync, Operation::ResetComparison] {
+            assert!(matches!(op.for_sync_state(false, false), Operation::Probe));
+        }
+        assert!(matches!(Operation::Sync.for_sync_state(true, false), Operation::Sync));
+        assert!(matches!(Operation::ResetComparison.for_sync_state(false, true), Operation::ResetComparison));
+    }
 
     const A: &str = "{0.0.0.00000000}.{12345678-90ab-cdef-1234-567890abcdef}";
     const B: &str = "{0.0.0.00000000}.{87654321-4321-4321-4321-0987654321ab}";
