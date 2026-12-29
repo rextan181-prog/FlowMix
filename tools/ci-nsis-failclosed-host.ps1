@@ -5,6 +5,10 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
 if(!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Hosted runner cannot create isolated limited account; gate blocked'}
 function Require([bool]$Condition,[string]$Message){if(!$Condition){throw $Message}}
 function Sha([string]$Path){(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+function SamePath([string]$A,[string]$B){
+ if([string]::IsNullOrWhiteSpace($A) -or [string]::IsNullOrWhiteSpace($B) -or $A -notmatch '^[A-Za-z]:[\\/]' -or $B -notmatch '^[A-Za-z]:[\\/]'){return $false}
+ try{return [string]::Equals([IO.Path]::GetFullPath($A).TrimEnd([char]92),[IO.Path]::GetFullPath($B).TrimEnd([char]92),[StringComparison]::OrdinalIgnoreCase)}catch{return $false}
+}
 $summaryPath=Join-Path $env:RUNNER_TEMP 'flowmix-nsis-failclosed-receipt.json'
 Require (!(Test-Path -LiteralPath $summaryPath)) 'stale receipt'
 $summary=[ordered]@{schema='flowmix.nsis-ci.v1';commit=$ExpectedCommit;status='BLOCKED';scope='GitHub-hosted Windows Server, standard disposable account; no Win10/11 desktop or audio acceptance';steps=@()}
@@ -47,14 +51,32 @@ try{
  $credential=[Management.Automation.PSCredential]::new("$env:COMPUTERNAME\$username",$pw)
  $psExe=Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
  $initial=$null
- foreach($mode in 'stable','denied','upgrade'){
+ $verifiedProfile=$null
+ $runnerProfile=[Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+ Require (SamePath $runnerProfile $runnerProfile) 'runner profile unavailable for isolation comparison'
+ foreach($mode in 'profile','stable','denied','upgrade'){
   $args="-NoProfile -NonInteractive -File `"$script`" -Mode $mode -Root `"$root`" -ExpectedSid $($created.SID.Value) -ExpectedCommit $ExpectedCommit"
+  if($mode -ne 'profile'){
+   Require (SamePath $verifiedProfile $verifiedProfile) 'independent preflight was not complete'
+   $args+=" -ExpectedProfile `"$verifiedProfile`""
+  }
   $child=Start-Process -FilePath $psExe -ArgumentList $args -Credential $credential -LoadUserProfile -PassThru -Wait -WindowStyle Hidden
   $receipt=Join-Path $out "$mode.json";Require (Test-Path -LiteralPath $receipt -PathType Leaf) "missing child receipt: $mode"
   $data=Get-Content -Raw -LiteralPath $receipt|ConvertFrom-Json
   # Independently observe payload files under the actual isolated account's profile, not the installer exit alone.
-  $profile=(Get-CimInstance Win32_UserProfile -Filter "SID='$($created.SID.Value)'").LocalPath
-  Require ($profile -and $data.localAppData -ceq (Join-Path $profile 'AppData\Local') -and $data.roamingAppData -ceq (Join-Path $profile 'AppData\Roaming') -and $data.sid -ceq $created.SID.Value -and $data.commit -ceq $ExpectedCommit -and $data.mode -ceq $mode) 'receipt identity/profile mismatch'
+  $profiles=@(Get-CimInstance Win32_UserProfile -Filter "SID='$($created.SID.Value)'")
+  $profile=if($profiles.Count -eq 1){$profiles[0].LocalPath}else{$null}
+  Require ($profile -and $profiles[0].SID -ceq $created.SID.Value) 'no unique independently observed fixture profile'
+  $checks=[ordered]@{sid=($data.sid -ceq $created.SID.Value);commit=($data.commit -ceq $ExpectedCommit);mode=($data.mode -ceq $mode);profile=(SamePath $data.profilePath $profile);local=(SamePath $data.localAppData (Join-Path $profile 'AppData\Local'));roaming=(SamePath $data.roamingAppData (Join-Path $profile 'AppData\Roaming'));notRunnerProfile=(!(SamePath $profile $runnerProfile));childPreflight=($data.profilePreflight.registeredMatches -and $data.profilePreflight.localMatches -and $data.profilePreflight.roamingMatches)}
+  $summary.profileDiagnostics=[ordered]@{mode=$mode;checks=$checks;child=$data.profilePreflight;childExit=$child.ExitCode;childStatus=$data.status;childError=$data.error}
+  Require ($checks.sid -and $checks.commit -and $checks.mode -and $checks.profile -and $checks.local -and $checks.roaming -and $checks.notRunnerProfile -and $checks.childPreflight) 'receipt identity/profile mismatch (see profileDiagnostics)'
+  if($mode -eq 'profile'){
+   Require ($child.ExitCode -eq 0 -and $data.status -ceq 'PASS') 'standard user profile preflight failed'
+   $verifiedProfile=$profile
+   $summary.profilePreflight='PASS'
+   continue
+  }
+  Require (SamePath $profile $verifiedProfile) 'fixture profile changed after independent preflight'
   $actualDir=Join-Path $profile 'AppData\Local\FlowMix';$actualApp=Join-Path $actualDir 'flowmix.exe';$actualCli=Join-Path $actualDir 'flowmixctl.exe';$actualSentinel=Join-Path $profile 'AppData\Roaming\com.flowmix.desktop\FlowMix-CI-Install-Sentinel.txt'
   $independent=[ordered]@{appSha=if(Test-Path -LiteralPath $actualApp){Sha $actualApp}else{$null};cliSha=if(Test-Path -LiteralPath $actualCli){Sha $actualCli}else{$null};sentinelSha=if(Test-Path -LiteralPath $actualSentinel){Sha $actualSentinel}else{$null};uninstallerExists=(Test-Path -LiteralPath (Join-Path $actualDir 'uninstall.exe') -PathType Leaf);protectedEntries=@(Get-ChildItem -LiteralPath $target -Force).Count}
   $summary.steps+=@([ordered]@{mode=$mode;childExit=$child.ExitCode;installerExit=$data.installerExit;status=$data.status;before=$data.before;after=$data.after;independent=$independent;error=$data.error})

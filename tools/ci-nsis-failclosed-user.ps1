@@ -1,6 +1,6 @@
-param([Parameter(Mandatory=$true)][ValidateSet('stable','denied','upgrade')][string]$Mode,
+param([Parameter(Mandatory=$true)][ValidateSet('profile','stable','denied','upgrade')][string]$Mode,
       [Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)][string]$ExpectedSid,
-      [Parameter(Mandatory=$true)][string]$ExpectedCommit)
+      [Parameter(Mandatory=$true)][string]$ExpectedCommit,[string]$ExpectedProfile)
 $ErrorActionPreference='Stop'
 $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
 if($identity.User.Value -cne $ExpectedSid -or ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Not exact limited CI account'}
@@ -12,8 +12,6 @@ function Require([bool]$Condition,[string]$Message){if(!$Condition){throw $Messa
 function Sha([string]$Path){(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
 $r=Get-Content -Raw -LiteralPath (Join-Path $Root 'CANDIDATE.json')|ConvertFrom-Json
 $beta=Join-Path $Root 'FlowMix_2.5.0-beta.1_x64-setup.exe';$stable=Join-Path $Root 'FlowMix_2.3.0_x64-setup.exe'
-$appDir=Join-Path $env:LOCALAPPDATA 'FlowMix';$app=Join-Path $appDir 'flowmix.exe';$cli=Join-Path $appDir 'flowmixctl.exe';$un=Join-Path $appDir 'uninstall.exe'
-$probeDir=Join-Path $env:APPDATA 'com.flowmix.desktop';$sentinel=Join-Path $probeDir 'FlowMix-CI-Install-Sentinel.txt'
 $regPath="HKCU:\Software\$($marker.manufacturer)\FlowMix"
 $unPath='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FlowMix'
 function Snapshot {
@@ -37,12 +35,38 @@ function RunInstaller([string]$Exe,[string]$Arguments){
  $p=Start-Process -FilePath $Exe -ArgumentList $Arguments -Wait -PassThru
  [int]$p.ExitCode
 }
-$d=[ordered]@{mode=$Mode;status='FAILED';commit=$ExpectedCommit;sid=$ExpectedSid;localAppData=$env:LOCALAPPDATA;roamingAppData=$env:APPDATA}
+$d=[ordered]@{mode=$Mode;status='FAILED';commit=$ExpectedCommit;sid=$identity.User.Value;localAppData=$null;roamingAppData=$null;profilePath=$null;profilePreflight=$null}
+function SamePath([string]$A,[string]$B){
+ if([string]::IsNullOrWhiteSpace($A) -or [string]::IsNullOrWhiteSpace($B) -or $A -notmatch '^[A-Za-z]:[\\/]' -or $B -notmatch '^[A-Za-z]:[\\/]'){return $false}
+ try{return [string]::Equals([IO.Path]::GetFullPath($A).TrimEnd([char]92),[IO.Path]::GetFullPath($B).TrimEnd([char]92),[StringComparison]::OrdinalIgnoreCase)}catch{return $false}
+}
 try{
+ # Alternate credentials can inherit the launching process environment. Before any installer,
+ # validate the actual limited SID's registered profile against the Windows known folders.
+ $key='HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\'+$ExpectedSid
+ $registered=[Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $key -Name ProfileImagePath).ProfileImagePath)
+ Require (![string]::IsNullOrWhiteSpace($registered)) 'limited SID registered profile missing'
+ $profile=[Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+ $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+ $roaming=[Environment]::GetFolderPath([Environment+SpecialFolder]::ApplicationData)
+ $d.profilePath=$profile;$d.localAppData=$local;$d.roamingAppData=$roaming
+ $d.profilePreflight=[ordered]@{registeredMatches=(SamePath $profile $registered);localMatches=(SamePath $local (Join-Path $registered 'AppData\Local'));roamingMatches=(SamePath $roaming (Join-Path $registered 'AppData\Roaming'));inheritedLocalMatches=(SamePath $env:LOCALAPPDATA $local);inheritedRoamingMatches=(SamePath $env:APPDATA $roaming);inheritedProfileMatches=(SamePath $env:USERPROFILE $profile)}
+ Require ($d.profilePreflight.registeredMatches -and $d.profilePreflight.localMatches -and $d.profilePreflight.roamingMatches) 'limited SID profile known-folder preflight failed'
+ if($Mode -ne 'profile'){Require (SamePath $profile $ExpectedProfile) 'limited SID profile differs from independent host preflight'}
+ # Reconcile only the process-local profile variables with the independently validated paths.
+ $env:USERPROFILE=$profile;$env:LOCALAPPDATA=$local;$env:APPDATA=$roaming
+ $appDir=Join-Path $local 'FlowMix';$app=Join-Path $appDir 'flowmix.exe';$cli=Join-Path $appDir 'flowmixctl.exe';$un=Join-Path $appDir 'uninstall.exe'
+ $probeDir=Join-Path $roaming 'com.flowmix.desktop';$sentinel=Join-Path $probeDir 'FlowMix-CI-Install-Sentinel.txt'
+
  Require ($r.source_commit -ceq $ExpectedCommit -and $r.tag -ceq 'v2.5.0-beta.1' -and !$r.updater_artifacts -and $r.cli.bundled) 'wrong candidate receipt'
  Require ((Sha $beta) -ceq $r.installer.sha256) 'candidate hash mismatch'
  Require ((Sha $stable) -ceq '7e6d637cfb756d470663404cf0181e54b941b73b3756e7f6d3a7a4a97b43216d') 'stable installer hash mismatch'
  Require (@(Get-Process flowmix -ErrorAction SilentlyContinue).Count -eq 0) 'unexpected live FlowMix app'
+ if($Mode -eq 'profile'){
+  # Only attest the profile; the independent host must accept this before stable setup.
+  $d.status='PASS';$d|ConvertTo-Json -Depth 6|Set-Content -LiteralPath $receiptPath -Encoding UTF8
+  exit 0
+ }
  if($Mode -eq 'stable'){
   Require (!(Test-Path -LiteralPath $app) -and !(Test-Path -LiteralPath $cli) -and !(Test-Path -LiteralPath $sentinel)) 'fixture not fresh'
   $d.installerExit=RunInstaller $stable '/S'
