@@ -17,7 +17,7 @@ import check_candidate_assets as candidate
 SCHEMA = "flowmix.stable-preacceptance.v1"
 PLANNED_TAG = "v2.5.0"
 STAGE_BRANCH = "review/flowmix-2.5.0-stable-stage"
-REVIEWED_BASE = "c3444e8d68400cf739e8d7fa109f96f161063ae0"
+REVIEWED_BASE = "3297dfe4a9d388a737b30ffd504b05c91cd1cce2"
 RECEIPT = "STABLE_BUILD_RECEIPT.json"
 FEATURES = tuple(candidate.FEATURES)
 RELEASE_OVERLAY = {"bundle": {"createUpdaterArtifacts": True, "externalBin": [candidate.CLI_SIDECAR]}}

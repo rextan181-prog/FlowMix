@@ -1336,6 +1336,21 @@ pub(crate) fn apply_legacy_transition(
     apply_legacy_verified(request, true, save_settings)
 }
 
+/// Explicit master-off from an enabled legacy configuration: commit the
+/// settings only after exact file readback. Never leave a disabled preference
+/// claiming success if the old filters could not be removed.
+pub(crate) fn apply_legacy_disable(
+    generation: u64,
+    config_dir: &Path,
+    active_output_id: Option<&str>,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<EqApoStatus, String> {
+    apply_legacy_verified(CorrectionTransaction {
+        generation, config_dir, preset_rel: None, bands: &[], auto_preamp: true,
+        active_output_id, correction: None, require_attached: false,
+    }, false, save_settings)
+}
+
 /// Restore legacy A/B with exact readback and conditional atomic replacement.
 /// Legacy mode historically permits user rules below its managed block. A reset
 /// does not migrate the scope or impose independent-mode layout restrictions.
@@ -1601,6 +1616,15 @@ pub fn apply_profile_if_latest(
         .map(Some)
 }
 
+/// Unit tests with real APO write generations must isolate each complete
+/// request sequence from other fixture tests. Do not acquire EQ_WRITE_LOCK
+/// here: the real transactions acquire it themselves.
+#[cfg(test)]
+pub(crate) fn generation_test_guard() -> parking_lot::MutexGuard<'static, ()> {
+    static TEST_GENERATIONS: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    TEST_GENERATIONS.lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1829,6 +1853,7 @@ mod tests {
 
     #[test]
     fn legacy_transition_refuses_appended_rules_without_committing_settings() {
+        let _generation_guard = generation_test_guard();
         use std::cell::Cell;
         let dir = std::env::temp_dir().join(format!("flowmix-transition-test-{}-{}",
             std::process::id(), std::time::SystemTime::now()
@@ -1843,18 +1868,12 @@ mod tests {
             let previous = format!("{managed}Filter: ON PK Fc 250 Hz Gain 4 dB Q 1\n");
                     fs::write(&file, &previous).unwrap();
             let saved = Cell::new(false);
-            // Other unit tests reserve generations in parallel. Retry a
-            // superseded request only, not a trailing-rule refusal.
-            let error = (0..16).find_map(|_| {
-                let generation = EQ_WRITE_REQUESTED.load(Ordering::Acquire);
-                let result = apply_legacy_transition(CorrectionTransaction {
-                    generation, config_dir: &dir, preset_rel: None, bands: &[],
-                    auto_preamp: true, active_output_id: None, correction: None,
-                    require_attached: false,
-                }, || { saved.set(true); Ok(()) });
-                let err = result.unwrap_err();
-                (!err.contains("superseded")).then_some(err)
-            }).expect("generation stabilized during test");
+            let generation = next_write_generation();
+            let error = apply_legacy_transition(CorrectionTransaction {
+                generation, config_dir: &dir, preset_rel: None, bands: &[],
+                auto_preamp: true, active_output_id: None, correction: None,
+                require_attached: false,
+            }, || { saved.set(true); Ok(()) }).unwrap_err();
             assert!(error.contains("must be last"), "{error}");
             assert_eq!(fs::read_to_string(&file).unwrap(), previous);
             assert!(!saved.get());
@@ -2272,6 +2291,7 @@ mod tests {
 
     #[test]
     fn stale_eq_write_generation_is_skipped() {
+        let _generation_guard = generation_test_guard();
         let tmp = std::env::temp_dir().join(format!(
             "flowmix-eq-gen-{}",
             std::time::SystemTime::now()

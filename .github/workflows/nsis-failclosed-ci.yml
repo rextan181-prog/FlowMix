@@ -1,0 +1,201 @@
+name: NSIS fail-closed validation (unsigned review only)
+
+# Review branch ONLY. No release, no signing key, no public installer artifact.
+on:
+  push:
+    branches:
+      - review/flowmix-nsis-failclosed-ci
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    outputs:
+      diagnostic_only: ${{ steps.classify.outputs.diagnostic_only }}
+      managed_passed: ${{ steps.probe.outputs.managed_passed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Identify exact one-time profile diagnosis
+        id: classify
+        shell: pwsh
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Exact checkout required' }
+          $parent = (git rev-parse HEAD^).Trim()
+          if ($LASTEXITCODE -ne 0) { throw 'Parent required' }
+          $diagnostic = $false
+          if ($parent -ceq 'b5ebee75dcc524d3036a6f932b2378b0abe77768' -and $env:BEFORE -ceq $parent) {
+            $changed = @(git diff --name-only $parent HEAD | Sort-Object)
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect changed paths' }
+            $allowed = @(@('.github/workflows/nsis-failclosed-ci.yml','tools/ci-nsis-profile-probe-host.ps1','tools/ci-nsis-profile-probe-user.ps1') | Sort-Object)
+            $diagnostic = (($changed -join '|') -ceq ($allowed -join '|'))
+          }
+          "diagnostic_only=$($diagnostic.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Diagnose isolated standard-user Windows profile (no installer)
+        id: probe
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./tools/ci-nsis-profile-probe-host.ps1 -ExpectedCommit $env:GITHUB_SHA
+
+      - name: Upload profile diagnosis only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flowmix-nsis-profile-probe-${{ github.sha }}
+          path: ${{ runner.temp }}/flowmix-nsis-profile-probe-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  candidate:
+    needs: profile
+    if: github.repository == 'rextan181-prog/FlowMix' && github.event_name == 'push' && github.ref == 'refs/heads/review/flowmix-nsis-failclosed-ci' && needs.profile.outputs.diagnostic_only == 'false' && needs.profile.outputs.managed_passed == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    concurrency:
+      group: flowmix-nsis-failclosed-ci
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+
+      - name: Validate approved source commit and candidate version
+        id: source
+        shell: pwsh
+        env:
+          CANDIDATE_TAG: v2.5.0-beta.1
+          CANDIDATE_COMMIT: ${{ github.sha }}
+        run: |
+          $actual = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $env:CANDIDATE_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+              $actual -cne $env:CANDIDATE_COMMIT -or $actual -cne $env:GITHUB_SHA) { throw 'Checkout does not match approved commit' }
+          if ($env:GITHUB_REF -cne 'refs/heads/review/flowmix-nsis-failclosed-ci' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Refuse non-review or non-hosted runner' }
+          git merge-base --is-ancestor c3444e8d68400cf739e8d7fa109f96f161063ae0 HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Reviewed candidate must be ancestor' }
+          python -B tools/check_release.py $env:CANDIDATE_TAG --candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -c "from pathlib import Path; import sys; sys.path.insert(0,'tools'); import check_candidate_assets as c; c.require_manual_overlay(Path('.'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "name=FlowMix_$($env:CANDIDATE_TAG.Substring(1))_x64-setup.exe" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Source and hermetic test gates
+        shell: pwsh
+        run: ./tools/run_source_gates.ps1
+
+      - name: Verify native x64 toolchain and build frontend
+        shell: pwsh
+        run: |
+          $hostTriple = (rustc -vV | Select-String '^host: ').Line
+          if ($hostTriple -cne 'host: x86_64-pc-windows-msvc') { throw 'Expected x64 Windows host toolchain' }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: MIDI UI and synthetic HUD checks
+        shell: pwsh
+        run: |
+          node --test tools/test-midi-surface-panel.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tools/test_measure_flowmix_tree.ps1
+
+      - name: Exact feature host Clippy
+        working-directory: src-tauri
+        run: cargo clippy --release --all-targets --locked --features tauri/custom-protocol,recovery-v2-native,local-control-v1,midi-surface-v2 -- -D warnings
+
+      - name: Exact feature host tests
+        working-directory: src-tauri
+        run: cargo test --release --locked --features tauri/custom-protocol,recovery-v2-native,local-control-v1,midi-surface-v2
+
+      - name: Recovery foundation tests
+        working-directory: src-tauri/recovery-v2
+        run: cargo test --release --locked
+
+      - name: MIDI foundation tests
+        working-directory: src-tauri/midi-surface-lab
+        run: cargo test --release --locked
+
+      - name: CLI tests and locked sidecar build
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          ./tools/test_candidate_cli_windows.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --manifest-path local-control/Cargo.toml --release --bin flowmixctl --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/stage_candidate_cli.py --cli-exe local-control/target/release/flowmixctl.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & src-tauri/binaries/flowmixctl-x86_64-pc-windows-msvc.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build manual candidate installer (no updater artifact or signing secrets)
+        run: npm run tauri build -- --ci --no-sign --bundles nsis --config tools/tauri.candidate.conf.json --features recovery-v2-native,local-control-v1,midi-surface-v2 -- --locked
+
+      - name: Verify exact features and embedded UI
+        run: node tools/verify_fusion_embed.cjs src-tauri/target/release
+
+      - name: Stage and validate candidate-only assets
+        shell: pwsh
+        env:
+          CANDIDATE_TAG: v2.5.0-beta.1
+          CANDIDATE_COMMIT: ${{ github.sha }}
+        run: |
+          $app = 'src-tauri/target/release/flowmix.exe'
+          $version = $env:CANDIDATE_TAG.Substring(1)
+          $info = (Get-Item -LiteralPath $app -ErrorAction Stop).VersionInfo
+          if ($info.FileVersion -cne $version -or $info.ProductVersion -cne $version) { throw 'Built application version does not match candidate' }
+          $installer = "src-tauri/target/release/bundle/nsis/FlowMix_${version}_x64-setup.exe"
+          $setupInfo = (Get-Item -LiteralPath $installer -ErrorAction Stop).VersionInfo
+          if ($setupInfo.FileVersion -cne $version -or $setupInfo.ProductVersion -cne $version) { throw 'Installer version does not match candidate' }
+          $assets = Join-Path $env:RUNNER_TEMP 'flowmix-manual-candidate'
+          python -B tools/check_candidate_assets.py $env:CANDIDATE_TAG --commit $env:CANDIDATE_COMMIT --stage-from src-tauri/target/release/bundle/nsis --assets $assets --app-exe $app --app-version $version --cli-exe local-control/target/release/flowmixctl.exe --nsis-script src-tauri/target/release/nsis/x64/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/check_candidate_assets.py $env:CANDIDATE_TAG --commit $env:CANDIDATE_COMMIT --assets $assets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the actual rendered fail-closed recipe
+        shell: pwsh
+        run: python -B tools/check_nsis_rendered_guards.py src-tauri/target/release/nsis/x64/installer.nsi
+
+      - name: Isolated standard-user Windows Server installer gate
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./tools/ci-nsis-failclosed-host.ps1 -CandidateAssets (Join-Path $env:RUNNER_TEMP 'flowmix-manual-candidate') -Recipe src-tauri/target/release/nsis/x64/installer.nsi -ExpectedCommit $env:GITHUB_SHA
+
+      - name: Upload receipt only (never installer)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flowmix-nsis-failclosed-receipt-${{ github.sha }}
+          path: ${{ runner.temp }}/flowmix-nsis-failclosed-receipt.json
+          if-no-files-found: warn
+          retention-days: 7
