@@ -94,10 +94,27 @@ class StableEvidenceTests(unittest.TestCase):
         self.addCleanup(self._source_mock.stop)
         self.side = profile.stage_cli(self.root, self.cli)
         self.recipe = self.root / "installer.nsi"
-        self.recipe.write_text(f'!define VERSION "{VERSION}"\n!define MAINBINARYSRCPATH "{self.app}"\n'
-                               'Section Install\n  SetOutPath $INSTDIR\n  File "${MAINBINARYSRCPATH}"\n'
-                               f'  File /a "/oname=flowmixctl.exe" "{self.side}"\n'
-                               'SectionEnd\nSection Uninstall\n  Delete "$INSTDIR\\flowmixctl.exe"\nSectionEnd\n', encoding="utf8")
+        # Minimal synthetic rendered recipe fixture; real NSIS output is checked in CI.
+        self.recipe.write_text("\n".join((
+            f'!define VERSION "{VERSION}"', f'!define MAINBINARYSRCPATH "{self.app}"',
+            'IfErrors 0 +3', '  SetErrorLevel 2', '  Abort',
+            'IfFileExists "${file}" +3 0', '  SetErrorLevel 2', '  Abort',
+            'Section Install', '  AllowSkipFiles off', '  SetOverwrite on',
+            '  ClearErrors', '  SetOutPath $INSTDIR', '  !insertmacro FlowMixRequireSuccess "path"',
+            '  GetTempFileName $0 "$INSTDIR"', '  !insertmacro FlowMixRequireSuccess "probe"',
+            '  ClearErrors', '  Delete "$0"', '  !insertmacro FlowMixRequireSuccess "cleanup"',
+            '  Call CheckIfAppIsRunning',
+            '  ClearErrors', '  File "${MAINBINARYSRCPATH}"', '  !insertmacro FlowMixRequireSuccess "main"',
+            r'  !insertmacro FlowMixRequireFile "$INSTDIR\${MAINBINARYNAME}.exe" "main"',
+            '  ClearErrors', f'  File /a "/oname=flowmixctl.exe" "{self.side}"',
+            '  !insertmacro FlowMixRequireSuccess "FlowMix: sidecar extraction failed."',
+            r'  !insertmacro FlowMixRequireFile "$INSTDIR\flowmixctl.exe" "FlowMix: sidecar missing."',
+            '  ClearErrors', '  WriteUninstaller "$INSTDIR\\uninstall.exe"',
+            '  !insertmacro FlowMixRequireSuccess "uninstaller"',
+            r'  !insertmacro FlowMixRequireFile "$INSTDIR\uninstall.exe" "uninstaller"',
+            '  ; Create file associations', 'SectionEnd', 'Section Uninstall',
+            r'  Delete "$INSTDIR\flowmixctl.exe"', 'SectionEnd', '',
+        )), encoding="utf8")
         self.report = {"sha256": stable.digest(self.app), "bytes": self.app.stat().st_size,
                        "features": list(profile.FEATURES[1:]), "tauri": ["custom-protocol","compression"],
                        "frontendDist": "../dist", "resources": [{"route":"/index.html","sha256":"a"*64,"length":123}]}
@@ -196,6 +213,27 @@ class StableEvidenceTests(unittest.TestCase):
             (self.assets / NAME).write_bytes(pe_bytes(b"changed", x64=False))
             with self.assertRaisesRegex(ValueError, "asset bytes/hash"):
                 self.verify()
+
+    def test_bad_rendered_guards_block_stable_receipt(self):
+        good = self.recipe.read_text(encoding="utf8")
+        guard = r'!insertmacro FlowMixRequireFile "$INSTDIR\flowmixctl.exe" "FlowMix: sidecar missing."'
+        self.assertIn(guard, good)
+        variants = (
+            good.replace(guard, '; missing sidecar presence guard'),
+            good.replace(guard, guard.replace('flowmixctl.exe', 'wrong.exe')),
+            good.replace('AllowSkipFiles off', 'AllowSkipFiles on'),
+        )
+        for bad in variants:
+            with self.subTest(bad=bad), patch.object(profile, "verify_release_assets"), self.assertRaises(ValueError):
+                self.assertNotEqual(bad, good)
+                self.recipe.write_text(bad, encoding="utf8")
+                self.build()
+            self.assertFalse(self.output.exists())
+        self.recipe.write_text(good, encoding="utf8")
+        with patch.object(profile, "verify_release_assets"):
+            record = self.build()
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(record["nsis_recipe_sha256"], stable.digest(self.recipe))
 
     def test_nsis_sidecar_recipe_gate_still_exact(self):
         self.side.write_bytes(pe_bytes(b"wrong sidecar"))

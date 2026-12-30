@@ -13,6 +13,7 @@ from pathlib import Path
 
 import check_release as stable
 import check_candidate_assets as candidate
+import check_nsis_rendered_guards as rendered_guards
 
 SCHEMA = "flowmix.stable-preacceptance.v1"
 PLANNED_TAG = "v2.5.0"
@@ -132,6 +133,9 @@ def make_receipt(root, tag, commit, branch, assets, minisign_zip, app, cli, nsis
     candidate.pe_header(app, x64=True)
     candidate.require_cli_no_redistributable(cli)
     recipe_hash = candidate.nsis_contract(root, nsis_script, app, cli, version)
+    # The exact staged recipe must also retain the reviewed fail-closed installer guards.
+    rendered_guards.check(nsis_script.read_text(encoding="utf-8-sig"))
+    stable.require(stable.digest(nsis_script) == recipe_hash, "NSIS recipe changed during validation")
     compiled_sha, installed_sha, app_bytes = candidate.expected_nsis_app(app)
     embed = inspect_embedding(embedding_report, app)
     doc = {
